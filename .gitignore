@@ -13,6 +13,10 @@
 /project/deploy/verify_dev_browser_windows.mjs
 /project/deploy/verify_sample_config_browser_windows.mjs
 
+# 本机交接/协作说明：只留本地，不随仓库发布。
+/AGENTS.md
+/交接文档.md
+
 # 依赖、构建输出、数据库和缓存由使用者本机生成。
 **/.venv/
 **/.venv-*/
