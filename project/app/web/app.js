@@ -9,6 +9,8 @@ let metricTrendRequestId = 0;
 let faultHistoryRequestId = 0;
 let cachedBaselines = [];
 let baselineInitialized = false;
+let riskFilters = {state:'', device_id:'', from:'', to:''};
+const changeTypeNames = {first_observed:'首次观测', opened:'由关闭转为开放', closed:'由开放转为关闭', unavailable:'检查未能确认'};
 let currentHealth = null;
 let currentInterfaces = [];
 const tablePages = new Map();
@@ -132,6 +134,83 @@ function renderScanStatus(data) {
       `SYN ${counts.syn_packets ?? '未知'}；内核丢失 ${counts.kernel_drops ?? '未知'}；容量丢失 ${counts.capacity_drops ?? '未知'}；时钟/轮询中断 ${counts.clock_gaps ?? '未知'}`];
   }));
 }
+function shortTime(value) {
+  return value ? new Date(value).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}) : '未知';
+}
+function dashEmpty(id, text) {
+  const note = document.createElement('p');
+  note.className = 'dash-empty';
+  note.textContent = text;
+  $(id).replaceChildren(note);
+}
+function dashFact(term, value) {
+  const row = document.createElement('div');
+  const name = document.createElement('dt');
+  name.textContent = term;
+  const detail = document.createElement('dd');
+  detail.textContent = value;
+  row.append(name, detail);
+  return row;
+}
+function dashRow(href, badgeValue, title, meta, when) {
+  const link = document.createElement('a');
+  link.className = 'dash-row';
+  link.href = href;
+  const head = document.createElement('span');
+  head.className = 'dash-row-head';
+  head.append(badge(badgeValue));
+  const strong = document.createElement('strong');
+  strong.textContent = title;
+  head.append(strong);
+  const time = document.createElement('span');
+  time.className = 'dash-row-time';
+  time.textContent = shortTime(when);
+  const note = document.createElement('span');
+  note.className = 'dash-row-meta';
+  note.textContent = meta;
+  link.append(head, note, time);
+  return link;
+}
+function scanStatusLine(scan) {
+  if (!scan) return '读取失败，状态未知';
+  if (!scan.items.length) return '尚未接入，无法判断是否被扫描';
+  const liveSensors = scan.items.filter(item => item.data_source === 'live');
+  if (!liveSensors.length) return '仅有演示传感器，未接入真实监听';
+  const healthy = liveSensors.filter(item => item.effective_state === 'running').length;
+  return `真实监听 ${healthy}/${liveSensors.length} 个在线`;
+}
+function renderDashboard({health, overview, scan, devices, events, risks}) {
+  const status = $('dash-status');
+  status.replaceChildren();
+  const sources = [...new Set((devices || []).map(item => item.data_source).filter(Boolean))].map(named);
+  const run = overview?.latest_collector_run;
+  const mode = health ? (health.live_enabled ? '实时采集已启用' : '只读历史；实时采集未启用') : '运行状态读取失败';
+  status.append(
+    dashFact('采集模式', mode),
+    dashFact('最近采集', run ? `${localTime(run.started_at)} · ${named(run.state)}` : overview ? '尚无采集轮次' : '概览读取失败'),
+    dashFact('被动监听', scanStatusLine(scan)),
+    dashFact('数据来源', sources.length ? sources.join('、') : '未知'),
+  );
+
+  if (events === null) dashEmpty('dash-events', '告警读取失败，请刷新重试');
+  else if (!events.length) dashEmpty('dash-events', '暂无告警记录');
+  else {
+    const types = {ping_unreachable:'主机连续不可达', interface_oper_down:'接口运行状态异常'};
+    $('dash-events').replaceChildren(...events.slice(0, 5).map(item => dashRow(`/events/${item.event_id}`, item.state,
+      (types[item.type] || item.type) + ' · ' + (item.interface_id || item.device_id),
+      `#${item.event_id} · ${item.acknowledged_at ? '已确认' : '待确认'} · ${named(item.data_source)}`, item.last_seen)));
+  }
+
+  const unresolved = risks === null ? null : risks.filter(item => item.state !== 'resolved')
+    .sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen));
+  if (unresolved === null) dashEmpty('dash-risks', '风险读取失败，请刷新重试');
+  else if (!unresolved.length) dashEmpty('dash-risks', '暂无未解除风险');
+  else {
+    $('dash-risks').replaceChildren(...unresolved.slice(0, 5).map(item => dashRow(`/risks/${item.risk_id}`, item.level,
+      named(item.rule_id) + ' · ' + item.device_id,
+      `#${item.risk_id} · ${named(item.state)} · ${named(item.data_source)}`, item.last_seen)));
+  }
+}
 function table(id, headers, rows) {
   const root = $(id); root.replaceChildren();
   if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = '暂无记录'; root.append(p); return; }
@@ -143,7 +222,12 @@ function table(id, headers, rows) {
   tablePages.set(id, page);
   for (const cells of rows.slice(page * size, (page + 1) * size)) {
     const row = document.createElement('tr');
-    for (const value of cells) { const td = document.createElement('td'); td.append(value instanceof Node ? value : document.createTextNode(show(value))); row.append(td); }
+    for (const value of cells) {
+      const td = document.createElement('td');
+      if (typeof value === 'number' && Number.isFinite(value)) td.className = 'num';
+      td.append(value instanceof Node ? value : document.createTextNode(show(value)));
+      row.append(td);
+    }
     body.append(row);
   }
   t.append(body); root.append(t);
@@ -152,7 +236,7 @@ function table(id, headers, rows) {
     const prev = document.createElement('button'), next = document.createElement('button'), info = document.createElement('span');
     prev.textContent = '上一页'; next.textContent = '下一页';
     prev.disabled = page === 0; next.disabled = (page + 1) * size >= rows.length;
-    info.textContent = `${page * size + 1}–${Math.min((page + 1) * size, rows.length)} / 已载入 ${rows.length} 条`;
+    info.textContent = `第 ${page * size + 1}–${Math.min((page + 1) * size, rows.length)} 条 · 共 ${rows.length} 条`;
     for (const [button, step] of [[prev,-1],[next,1]]) button.addEventListener('click', () => {
       tablePages.set(id, page + step); table(id, headers, rows);
     });
@@ -160,6 +244,38 @@ function table(id, headers, rows) {
   }
 }
 function failed(id, error) { $(id).textContent = `读取失败：${error.message}`; }
+function riskQuery() {
+  const params = new URLSearchParams();
+  for (const key of ['state', 'device_id', 'from', 'to']) if (riskFilters[key]) params.set(key, riskFilters[key]);
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+function renderPolicy(data) {
+  const root = $('security-policy'); root.replaceChildren();
+  const cards = [
+    ['风险级别', data.risk_level_note || '所有线索固定为警告级；只表示需要核实，不代表已验证漏洞。'],
+    ['被动扫描阈值', `60 秒内 ≥${data.scan.fast_port_threshold} 个 TCP 端口，或 15 分钟内 ≥${data.scan.slow_port_threshold} 个端口且跨至少 ${data.scan.slow_active_minutes} 个分钟；采集恢复后安静 ${data.scan.quiet_seconds} 秒才解除。覆盖限制：${data.scan.limitations}`],
+    ['主动端口检查', `协议 ${data.service_probe.protocols.join('、')}；超时 ${data.service_probe.timeout_s} 秒；先保存基线才能检查；每次检查写入 ${data.service_probe.writes_history.join('、')}。`],
+    ['高利用率', `接口最近 ${data.utilization.consecutive_samples} 条真实样本均 ≥${data.utilization.threshold_pct}% 才提示；只表示链路饱和，不归属攻击来源。`],
+    ['状态写入方', `actor 记录 ${data.actors.map(x => `${x}`).join('、')}：${data.actor_note}`],
+  ];
+  for (const [title, text] of cards) {
+    const card = document.createElement('article'); card.className = 'rule-card';
+    const h4 = document.createElement('h4'); h4.textContent = title;
+    const p = document.createElement('p'); p.className = 'footer-note'; p.textContent = text;
+    card.append(h4, p); root.append(card);
+  }
+}
+function serviceState(value) {
+  return {open:'开放', closed:'关闭（连接被拒绝）', unavailable:'未知（未能确认）'}[value] || show(value);
+}
+function renderServiceChanges(result, failures) {
+  if (result.status === 'rejected') { failures.push('服务变化'); failed('service-changes', result.reason); return; }
+  renderResource(result, '服务变化', 'service-changes', ['编号', '设备', '端口', '协议', '变化', '状态', '观测时间', '来源'],
+    items => items.map(x => [x.change_id, x.device_id, x.port, x.protocol,
+      changeTypeNames[x.change_type] || show(x.change_type),
+      `${serviceState(x.from_state)} → ${serviceState(x.to_state)}`, localTime(x.observed_at), badge(x.data_source)]), failures);
+}
 function syncBaselineForm() {
   const deviceId = $('baseline-device').value;
   const port = Number($('baseline-port').value);
@@ -242,8 +358,11 @@ function formatAxisValue(value, unit) {
   }
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${unit}`;
 }
-function chartTime(value) {
-  return value ? new Date(value).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}) : '未知';
+function chartTime(value, withSeconds = false) {
+  if (!value) return '未知';
+  const options = {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'};
+  if (withSeconds) options.second = '2-digit';
+  return new Date(value).toLocaleString('zh-CN', options);
 }
 function renderLineChart(containerId, samples, series) {
   const root = $(containerId);
@@ -260,7 +379,7 @@ function renderLineChart(containerId, samples, series) {
     return;
   }
 
-  const width = 720, height = 270, left = 96, right = 18, top = 18, bottom = 46;
+  const width = 1000, height = 300, left = 104, right = 24, top = 22, bottom = 54;
   const plotWidth = width - left - right, plotHeight = height - top - bottom;
   const maxValue = Math.max(0, ...values);
   const scaleMax = maxValue > 0 ? maxValue * 1.08 : 1;
@@ -268,6 +387,7 @@ function renderLineChart(containerId, samples, series) {
   const validTimes = sampleTimes.filter(Number.isFinite);
   const firstTime = validTimes[0], lastTime = validTimes[validTimes.length - 1];
   const timeSpan = lastTime - firstTime;
+  const hasTime = Number.isFinite(firstTime) && Number.isFinite(lastTime);
   const xAt = index => {
     if (Number.isFinite(sampleTimes[index]) && timeSpan > 0) {
       return left + plotWidth * (sampleTimes[index] - firstTime) / timeSpan;
@@ -287,15 +407,26 @@ function renderLineChart(containerId, samples, series) {
   }
   svg.append(svgNode('line', {x1:left, y1:top, x2:left, y2:top+plotHeight, class:'chart-axis-line'}));
   svg.append(svgNode('line', {x1:left, y1:top+plotHeight, x2:width-right, y2:top+plotHeight, class:'chart-axis-line'}));
-  if (samples.length) {
-    svg.append(svgNode('text', {x:left, y:height-12, 'text-anchor':'start', class:'chart-axis'}, chartTime(samples[0].sampled_at)));
-    svg.append(svgNode('text', {x:width-right, y:height-12, 'text-anchor':'end', class:'chart-axis'}, chartTime(samples[samples.length-1].sampled_at)));
+  const axisTicks = hasTime && timeSpan > 0 ? 3 : 1;
+  // A ten-second window would otherwise repeat the same "hh:mm" label three
+  // times; add seconds whenever the whole window is shorter than an hour.
+  const axisSeconds = timeSpan > 0 && timeSpan < 3_600_000;
+  for (let tick = 0; tick < axisTicks; tick += 1) {
+    const fraction = axisTicks === 1 ? .5 : tick / (axisTicks - 1);
+    const x = left + plotWidth * fraction;
+    svg.append(svgNode('line', {x1:x, y1:top, x2:x, y2:top+plotHeight, class:'chart-gridline', 'stroke-dasharray':'2 5'}));
+    svg.append(svgNode('text', {x, y:height-14, 'text-anchor':axisTicks === 1 ? 'middle' : tick === 0 ? 'start' : tick === axisTicks - 1 ? 'end' : 'middle',
+      class:'chart-axis'}, hasTime ? chartTime(timeSpan > 0 ? firstTime + timeSpan * fraction : firstTime, axisSeconds) : '按采样顺序'));
   }
 
   for (const item of series) {
     let segment = [];
     const drawSegment = () => {
       if (segment.length > 1) {
+        const baseline = top + plotHeight;
+        const area = `M${segment[0].x},${baseline} ` + segment.map(point => `L${point.x},${point.y}`).join(' ')
+          + ` L${segment[segment.length-1].x},${baseline} Z`;
+        svg.append(svgNode('path', {d:area, fill:item.color, 'fill-opacity':'0.08', stroke:'none'}));
         svg.append(svgNode('polyline', {points:segment.map(point => `${point.x},${point.y}`).join(' '),
           fill:'none', stroke:item.color, 'stroke-width':2.5, 'stroke-linecap':'round', 'stroke-linejoin':'round'}));
       }
@@ -559,22 +690,26 @@ async function refresh(background = false) {
   $('refresh').disabled = true;
   try {
     const [healthResult, overviewResult, devicesResult, interfacesResult, routesResult, baselinesResult,
-      checksResult, risksResult, runsResult, snapshotsResult, topologyResult, tasksResult,
-      addressesResult, discoveriesResult, scanStatusResult, scanWindowsResult] = await Promise.allSettled([
+      checksResult, changesResult, risksResult, policyResult, runsResult, snapshotsResult, topologyResult, tasksResult,
+      addressesResult, discoveriesResult, scanStatusResult, scanWindowsResult, overviewEventsResult] = await Promise.allSettled([
       api('/health'), api('/overview'), api('/devices'), api('/interfaces?limit=500'), api('/routes?limit=500'),
-      api('/service-baselines'), api('/service-checks?limit=30'), api('/risks'),
+      api('/service-baselines'), api('/service-checks?limit=30'), api('/security/service-changes?limit=30'),
+      api('/risks' + riskQuery()), api('/security/policy'),
       api('/collector-runs?limit=10'), api('/config-snapshots?limit=10'), api('/topology'), api('/tasks?limit=10'),
       api('/interface-addresses?latest=true&limit=500'), api('/network-discoveries?latest=true&limit=500'),
-      api('/security/scan-status'), api('/security/scan-windows?matched=true&limit=30')
+      api('/security/scan-status'), api('/security/scan-windows?matched=true&limit=30'),
+      api('/events?limit=5&evidence_limit=0')
     ]);
     if (!isCurrent()) return;
     const failures = [];
     let liveEnabled = false;
     if (healthResult.status === 'fulfilled') {
       liveEnabled = healthResult.value.live_enabled;
+      $('health').className = 'chip ' + (liveEnabled ? 'ok' : 'muted');
       $('health').textContent = liveEnabled ? '实时采集已启用' : '实时采集未启用';
       updateNetworkControls(healthResult.value);
     } else {
+      $('health').className = 'chip warn';
       updateNetworkControls(null);
       failures.push('运行状态');
       failed('health', healthResult.reason);
@@ -599,6 +734,8 @@ async function refresh(background = false) {
     }
     const devices = renderResource(devicesResult, '设备', 'devices', ['标识', '地址', '角色', '身份', '来源'],
       items => items.map(x => [x.device_id, x.address, named(x.role), named(x.identity_status), badge(x.data_source)]), failures);
+    setOptions($('risk-filter-device'), [{value:'',label:'全部设备'}, ...devices.items.map(item => ({
+      value:item.device_id, label:`${item.device_id} · ${item.address}`}))], riskFilters.device_id, item => item.label);
     const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考速率', '采样时间', '状态', '来源'],
       items => items.map(x => [x.interface_id, x.description,
       `${named(x.admin_status)} / ${named(x.oper_status)}`, x.reference_speed_bps ? `${x.reference_speed_bps} bit/s` : '未知',
@@ -639,8 +776,28 @@ async function refresh(background = false) {
         x.result?.received_bps === null || x.result?.received_bps === undefined ? '未知' : `${x.result.received_bps.toFixed(0)} bit/s`,
         localTime(x.finished_at), x.error?.message || '—', badge(x.data_source), action];
     }), failures);
-    renderResource(baselinesResult, '服务基线', 'baselines', ['设备', '端口', '允许', '说明', '来源'],
-      items => items.map(x => [x.device_id, x.port, x.allowed ? '是' : '否', x.note, badge(x.data_source)]), failures);
+    renderResource(baselinesResult, '服务基线', 'baselines', ['设备', '端口', '协议', '允许', '说明', '来源', '操作'],
+      items => items.map(x => {
+        const remove = document.createElement('button');
+        remove.type = 'button'; remove.textContent = '删除基线';
+        remove.setAttribute('aria-label', `删除 ${x.device_id}:${x.port} 的服务基线`);
+        remove.addEventListener('click', async () => {
+          remove.disabled = true;
+          $('security-result').textContent = `正在删除 ${x.device_id}:${x.port} 的基线…`;
+          try {
+            const result = await api(`/service-baselines/${encodeURIComponent(x.device_id)}/${x.port}`, {
+              method:'DELETE', headers:{'X-Admin-Token':$('admin-token').value},
+            });
+            baselineInitialized = false;
+            $('security-result').textContent = result.note || '基线已删除。';
+            await refresh();
+          } catch (error) {
+            remove.disabled = false;
+            $('security-result').textContent = `删除基线失败：${error.message}`;
+          }
+        });
+        return [x.device_id, x.port, x.protocol || 'tcp', x.allowed ? '是' : '否', x.note, badge(x.data_source), remove];
+      }), failures);
     if (baselinesResult.status === 'fulfilled') {
       cachedBaselines = baselinesResult.value.items;
       if (!baselineInitialized) {
@@ -655,6 +812,9 @@ async function refresh(background = false) {
       const state = badge(x.state); state.textContent = labels[x.state] || show(x.state);
       return [x.device_id, x.port, localTime(x.observed_at), state, x.error || '—', badge(x.data_source)];
     }), failures);
+    renderServiceChanges(changesResult, failures);
+    if (policyResult.status === 'fulfilled') renderPolicy(policyResult.value);
+    else { $('security-policy').textContent = '规则口径读取失败；请重试或查阅接口文档。'; failures.push('安全规则口径'); }
     if (scanStatusResult.status === 'fulfilled') renderScanStatus(scanStatusResult.value);
     else {
       $('scan-sensors').replaceChildren();
@@ -675,6 +835,15 @@ async function refresh(background = false) {
       items => items.map(x => [x.risk_id, x.device_id, named(x.rule_id),
         named(x.level), badge(x.state), localTime(x.last_seen), alertSummary(riskSummary(x)), badge(x.data_source),
         alertLink('risks', x.risk_id)]), failures);
+    const activeFilters = [
+      riskFilters.state ? `状态 ${named(riskFilters.state)}` : '',
+      riskFilters.device_id ? `设备 ${riskFilters.device_id}` : '',
+      riskFilters.from ? `开始 ${localTime(riskFilters.from)}` : '',
+      riskFilters.to ? `结束 ${localTime(riskFilters.to)}` : '',
+    ].filter(Boolean);
+    $('risk-filter-note').textContent = activeFilters.length
+      ? `当前筛选：${activeFilters.join('；')}。未解除不等于已修复；确认只表示已查看线索。`
+      : '默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。';
     renderResource(runsResult, '采集记录', 'runs', ['开始', '完成', '状态', '详情'], items => items.map(x => [localTime(x.started_at), localTime(x.finished_at),
       badge(x.state), x.details.map(y => `${y.device_id || '系统'}: ${named(y.status)}`).join('；')]), failures);
     const snapshots = renderResource(snapshotsResult, '配置快照', 'snapshots', ['编号', '对象', '时间', '接口数', '路由数', '来源'],
@@ -720,6 +889,15 @@ async function refresh(background = false) {
       $('topology-diagram').replaceChildren();
       $('topology-edges').replaceChildren();
     }
+    renderDashboard({
+      health: healthResult.status === 'fulfilled' ? healthResult.value : null,
+      overview: overviewResult.status === 'fulfilled' ? overviewResult.value : null,
+      scan: scanStatusResult.status === 'fulfilled' ? scanStatusResult.value : null,
+      devices: devices.items,
+      events: overviewEventsResult.status === 'fulfilled' ? overviewEventsResult.value.items : null,
+      risks: risksResult.status === 'fulfilled' ? risksResult.value.items : null,
+    });
+    if (overviewEventsResult.status !== 'fulfilled') failures.push('最近告警');
     const select = $('traffic-interface'), current = select.value; select.replaceChildren();
     if (!interfaces.items.length) {
       const option = document.createElement('option'); option.value = '';
@@ -853,6 +1031,22 @@ $('baseline-form').addEventListener('submit', async event => {
   } catch (error) { $('security-result').textContent = `保存失败：${error.message}`; }
 });
 $('baseline-device').addEventListener('change', syncBaselineForm);
+$('risk-filter-apply').addEventListener('click', () => {
+  const toIso = value => value ? new Date(value).toISOString() : '';
+  const from = $('risk-filter-from').value, to = $('risk-filter-to').value;
+  if (from && to && new Date(from) >= new Date(to)) {
+    $('risk-filter-note').textContent = '开始时间必须早于结束时间。'; return;
+  }
+  riskFilters = {state:$('risk-filter-state').value, device_id:$('risk-filter-device').value,
+    from:toIso(from), to:toIso(to)};
+  refresh();
+});
+$('risk-filter-reset').addEventListener('click', () => {
+  $('risk-filter-state').value = ''; $('risk-filter-device').value = '';
+  $('risk-filter-from').value = ''; $('risk-filter-to').value = '';
+  riskFilters = {state:'', device_id:'', from:'', to:''};
+  refresh();
+});
 $('baseline-port').addEventListener('change', syncBaselineForm);
 $('probe-service').addEventListener('click', async () => {
   const reason = networkActionReason('probe');

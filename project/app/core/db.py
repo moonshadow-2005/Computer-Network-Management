@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS collector_runs (
 );
 CREATE TABLE IF NOT EXISTS service_baselines (
   device_id TEXT NOT NULL REFERENCES devices(device_id), port INTEGER NOT NULL,
+  protocol TEXT NOT NULL DEFAULT 'tcp',
   allowed INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
   data_source TEXT NOT NULL DEFAULT 'configured',
   PRIMARY KEY(device_id,port)
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS service_baselines (
 CREATE TABLE IF NOT EXISTS service_checks (
   check_id INTEGER PRIMARY KEY AUTOINCREMENT,
   device_id TEXT NOT NULL REFERENCES devices(device_id), port INTEGER NOT NULL,
+  protocol TEXT NOT NULL DEFAULT 'tcp',
   observed_at TEXT NOT NULL, state TEXT NOT NULL, error TEXT,
   data_source TEXT NOT NULL
 );
@@ -172,7 +174,32 @@ SCAN_TABLES = (
 )
 SCHEMA += "\n" + ";\n".join(SCAN_TABLES) + ";\n"
 
-CURRENT_SCHEMA_VERSION = 4
+# Schema v5 keeps two append-only histories next to the current-state tables:
+# service_changes records every observed state transition of a probed service,
+# risk_events records every state transition of a risk together with the
+# technical actor that caused it. Neither replaces the state tables; both are
+# needed to answer "what changed and when" without overwriting evidence.
+AUDIT_TABLES = (
+    """CREATE TABLE IF NOT EXISTS service_changes (
+      change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL REFERENCES devices(device_id), port INTEGER NOT NULL,
+      protocol TEXT NOT NULL DEFAULT 'tcp', change_type TEXT NOT NULL,
+      from_state TEXT, to_state TEXT NOT NULL, observed_at TEXT NOT NULL,
+      data_source TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS risk_events (
+      event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      risk_id INTEGER NOT NULL REFERENCES risks(risk_id), action TEXT NOT NULL,
+      from_state TEXT, to_state TEXT NOT NULL, actor TEXT NOT NULL,
+      at TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_service_changes_device_time ON service_changes(device_id,observed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_service_changes_port ON service_changes(device_id,port,observed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_risk_events_risk ON risk_events(risk_id,event_id)",
+)
+SCHEMA += "\n" + ";\n".join(AUDIT_TABLES) + ";\n"
+
+CURRENT_SCHEMA_VERSION = 5
 
 
 DOCUMENT_DEVICES = (
@@ -297,6 +324,19 @@ class Database:
             for statement in SCAN_TABLES:
                 db.execute(statement)
             version = 4
+        if version < 5:
+            # The tables are created by SCHEMA already; repeating the
+            # idempotent statements here keeps the migration explicit for
+            # databases that only run _migrate and to document the v5 step.
+            for statement in AUDIT_TABLES:
+                db.execute(statement)
+            for table in ("service_baselines", "service_checks"):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if "protocol" not in columns:
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN protocol TEXT NOT NULL DEFAULT 'tcp'"
+                    )
+            version = 5
         if version != CURRENT_SCHEMA_VERSION:
             raise RuntimeError(f"no migration path from database schema {version}")
 

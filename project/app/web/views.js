@@ -5,7 +5,9 @@
   function navigate() {
     const requested = location.hash.slice(1);
     const active = views.includes(requested) ? requested : 'overview';
-    for (const id of views) $(id).hidden = id !== active;
+    // Panel ids are prefixed so a "#security" URL has no matching element and
+    // the browser does not scroll before navigate() positions the view.
+    for (const id of views) $('view-' + id).hidden = id !== active;
     for (const link of document.querySelectorAll('nav a')) {
       if (link.hash === '#' + active) link.setAttribute('aria-current','page');
       else link.removeAttribute('aria-current');

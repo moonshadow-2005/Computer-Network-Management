@@ -39,8 +39,11 @@
       }
     } catch { /* Direct connections retain the manual token input. */ }
     const status = document.getElementById('auth-status');
-    if (status) status.textContent = state.local ? '本机管理员已连接'
-      : state.available ? '本机授权暂不可用' : '手动管理授权';
+    if (status) {
+      status.className = 'chip ' + (state.local ? 'ok' : state.available ? 'warn' : 'muted');
+      status.textContent = state.local ? '本机管理员已连接'
+        : state.available ? '本机授权暂不可用' : '手动管理授权';
+    }
     for (const id of ['admin-token','detail-token']) {
       const input = document.getElementById(id);
       if (input && state.available) input.closest('label').hidden = true;

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -23,12 +24,24 @@ from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavaila
 from app.modules.perf_accounting import pair_traffic_report, traffic_report
 from app.modules.discovery import topology as discovered_topology
 from app.modules.diagnostics import diagnose
-from app.modules.security import check_tcp, record_service_check
+from app.modules.security import SERVICE_PROTOCOLS, check_tcp, record_service_check
 from app.modules.scan_detection import scan_status
+from app.modules.risk_audit import ACTORS, risk_events as risk_event_rows, record_risk_event
 from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
+APP_VERSION = "0.5.0"
+
+# The application pages load only same-origin CSS/JS and no inline scripts.
+# Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
+# get a relaxed policy instead of breaking the API documentation.
+APP_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+           "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+DOCS_CSP = ("default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "frame-ancestors 'none'; base-uri 'none'")
 
 
 def _source(data: object) -> str:
@@ -104,6 +117,7 @@ class CollectRequest(BaseModel):
 class BaselineRequest(BaseModel):
     device_id: str
     port: int = Field(ge=1, le=65535)
+    protocol: str = "tcp"
     allowed: bool
     note: str = Field(default="", max_length=200)
 
@@ -111,6 +125,7 @@ class BaselineRequest(BaseModel):
 class ProbeRequest(BaseModel):
     device_id: str
     port: int = Field(ge=1, le=65535)
+    protocol: str = "tcp"
 
 
 class IperfRequest(BaseModel):
@@ -133,10 +148,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         service.stop()
 
-    app = FastAPI(title="第 2 组网络管理系统", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="第 2 组网络管理系统", version=APP_VERSION, lifespan=lifespan)
     app.state.database = database
     app.state.collector = service
     app.state.tasks = tasks
+
+    # Compress large static assets and JSON payloads when the client supports
+    # gzip. The security headers are added in one place so every response,
+    # including error responses produced by the exception handlers, carries
+    # them. Static assets are versioned by the pages and can be cached for a
+    # year; HTML and API responses must always be revalidated.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        documentation = path in ("/docs", "/redoc")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", DOCS_CSP if documentation else APP_CSP)
+        response.headers.setdefault("Cache-Control",
+                                    "public, max-age=31536000, immutable"
+                                    if path.startswith("/static/") else "no-store")
+        return response
 
     @app.exception_handler(HTTPException)
     async def http_error(_: Request, exc: HTTPException):
@@ -174,6 +211,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/")
     async def index():
         return HTMLResponse((WEB / "index.html").read_text(encoding="utf-8"))
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        # The pages declare an inline SVG icon; this route keeps direct
+        # /favicon.ico requests from turning into 404 noise in the logs.
+        return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
 
     @app.get("/static/style.css", include_in_schema=False)
     async def style():
@@ -522,22 +565,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/service-baselines", dependencies=[Depends(require_write)])
     async def put_baseline(body: BaselineRequest):
+        if body.protocol not in SERVICE_PROTOCOLS:
+            raise HTTPException(422, "only tcp service baselines are supported")
         if not database.row("SELECT device_id FROM devices WHERE device_id=?", (body.device_id,)):
             raise HTTPException(404, "device not found")
         with database.connect() as db:
             db.execute(
-                """INSERT INTO service_baselines(device_id,port,allowed,note,data_source)
-                   VALUES (?,?,?,?,'configured')
-                   ON CONFLICT(device_id,port) DO UPDATE SET allowed=excluded.allowed,
-                   note=excluded.note,data_source=excluded.data_source""",
-                (body.device_id, body.port, int(body.allowed), body.note),
+                """INSERT INTO service_baselines(device_id,port,protocol,allowed,note,data_source)
+                   VALUES (?,?,?,?,?,'configured')
+                   ON CONFLICT(device_id,port) DO UPDATE SET protocol=excluded.protocol,
+                   allowed=excluded.allowed,note=excluded.note,data_source=excluded.data_source""",
+                (body.device_id, body.port, body.protocol, int(body.allowed), body.note),
             )
         return reply(body.model_dump(), data_source="configured")
+
+    @app.delete("/api/v1/service-baselines/{device_id}/{port}", dependencies=[Depends(require_write)])
+    async def delete_baseline(device_id: str, port: int):
+        if not 1 <= port <= 65535:
+            raise HTTPException(422, "port must be between 1 and 65535")
+        with database.connect() as db:
+            found = db.execute(
+                "SELECT * FROM service_baselines WHERE device_id=? AND port=?", (device_id, port)
+            ).fetchone()
+            if found is None:
+                raise HTTPException(404, "service baseline not found")
+            db.execute("DELETE FROM service_baselines WHERE device_id=? AND port=?", (device_id, port))
+        return reply({"device_id": device_id, "port": port, "protocol": found["protocol"],
+                      "deleted": True,
+                      "note": "只删除期望配置；历史检查、服务变化记录和风险记录保留，"
+                              "未确认的风险不会因删除基线而自动解除"},
+                     data_source="configured")
 
     @app.get("/api/v1/service-checks")
     async def service_checks(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
                        offset: int = Query(0, ge=0)):
         return reply(_list(database, "service_checks", {"device_id": device_id}, limit, offset, "check_id DESC"))
+
+    CHANGE_TYPES = ("first_observed", "opened", "closed", "unavailable")
+
+    @app.get("/api/v1/security/service-changes")
+    async def service_changes(device_id: str | None = None,
+                              port: int | None = Query(default=None, ge=1, le=65535),
+                              change_type: str | None = None,
+                              from_time: str | None = Query(default=None, alias="from"),
+                              to_time: str | None = Query(default=None, alias="to"),
+                              limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+        if change_type not in (None, *CHANGE_TYPES):
+            raise HTTPException(422, "invalid service change type")
+        start, end = _window(from_time, to_time)
+        data = _list(database, "service_changes",
+                     {"device_id": device_id, "port": port, "change_type": change_type},
+                     limit, offset, "change_id DESC",
+                     time_column="observed_at", start=start, end=end)
+        data["note"] = ("只记录已登记基线端口在连续两次检查之间的状态变化；"
+                        "不表示发现了未登记的新服务，也不证明端口对应的实际应用。")
+        return reply(data)
+
+    @app.get("/api/v1/security/policy")
+    async def security_policy():
+        def env_int(name: str, default: int) -> int:
+            try:
+                return int(os.environ.get(name, default))
+            except ValueError:
+                return default
+        return reply({
+            "risk_level": "warning",
+            "risk_level_note": "本项目只输出 warning 级别线索，不写“高危/中危”，以免把启发式线索说成已确认漏洞。",
+            "scan": {
+                "fast_window_seconds": 60,
+                "fast_port_threshold": env_int("NMS_SCAN_FAST_PORTS", 8),
+                "slow_window_seconds": 900,
+                "slow_port_threshold": env_int("NMS_SCAN_SLOW_PORTS", 20),
+                "slow_active_minutes": 3,
+                "quiet_seconds": 300,
+                "coverage": "仅配置的本机目标 IP 入站 TCP SYN；不代表整个实验网络。",
+                "limitations": "未检测 UDP、无 SYN 的扫描、分布式扫描或低于阈值的探测；不确认漏洞和入侵。",
+            },
+            "service_probe": {
+                "protocols": list(SERVICE_PROTOCOLS), "timeout_s": 1.0,
+                "requires_baseline": True, "writes_history": ["service_checks", "service_changes"],
+            },
+            "utilization": {"threshold_pct": 80.0, "consecutive_samples": 3,
+                            "basis": "接口利用率，不归属攻击来源"},
+            "actors": list(ACTORS),
+            "actor_note": "actor 只是技术写入方：token=管理令牌接口，local-gateway=本机回环网关，"
+                          "system=采集器或被动传感器；它不是经过验证的操作人身份。",
+        }, data_source="configured")
 
     @app.get("/api/v1/security/scan-status")
     async def scan_sensor_status():
@@ -577,6 +690,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if item is None:
             raise HTTPException(404, "risk not found")
         item["evidence"] = decode(item["evidence"], {})
+        item["events"] = risk_event_rows(database, risk_id)
+        item["event_note"] = ("events 中的 actor 只是技术写入方（token/local-gateway/system），"
+                              "不是经过验证的操作人身份；事件按写入顺序排列。")
         return reply(item, data_source=item["data_source"])
 
     @app.post("/api/v1/risks/{risk_id}/acknowledge", dependencies=[Depends(require_write)])
@@ -587,6 +703,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, "risk not found")
             if found["state"] == "open":
                 db.execute("UPDATE risks SET state='acknowledged' WHERE risk_id=?", (risk_id,))
+                record_risk_event(db, risk_id, "acknowledged", "open", "acknowledged", "token",
+                                  note="通过管理令牌接口确认；确认表示已看过线索，不代表已修复")
         result = database.row("SELECT * FROM risks WHERE risk_id=?", (risk_id,))
         result["evidence"] = decode(result["evidence"], {})
         return reply(result, data_source=result["data_source"])
@@ -595,14 +713,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def security_probe(body: ProbeRequest):
         if not settings.enable_live or not settings.enable_service_probe:
             raise HTTPException(503, "service probe is disabled")
+        if body.protocol not in SERVICE_PROTOCOLS:
+            raise HTTPException(422, "only tcp service probes are supported")
         device = database.row("SELECT * FROM devices WHERE device_id=?", (body.device_id,))
         if not device or device["role"] not in ("router-candidate", "test-host"):
             raise HTTPException(404, "managed target not found")
-        if not database.row("SELECT port FROM service_baselines WHERE device_id=? AND port=?",
-                            (body.device_id, body.port)):
+        if not database.row(
+            "SELECT port FROM service_baselines WHERE device_id=? AND port=? AND protocol=?",
+            (body.device_id, body.port, body.protocol),
+        ):
             raise HTTPException(422, "configure a service baseline before probing")
         state, error = await asyncio.to_thread(check_tcp, device["address"], body.port)
-        return reply(record_service_check(database, body.device_id, body.port, state, error),
+        return reply(record_service_check(database, body.device_id, body.port, state, error,
+                                          protocol=body.protocol, actor="token"),
                      data_source="live")
 
     @app.get("/api/v1/collector-runs")

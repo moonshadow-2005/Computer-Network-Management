@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#12304c">
   <title>告警详情 · 第 2 组网络管理</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script defer src="/static/auth.js"></script>
-  <script defer src="/static/alert-detail.js"></script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css?v=0.5.0">
+  <script defer src="/static/auth.js?v=0.5.0"></script>
+  <script defer src="/static/alert-detail.js?v=0.5.0"></script>
 </head>
 <body class="detail-page">
   <header><div class="head-inner">
@@ -20,6 +22,10 @@
     <section id="detail-overview" class="panel" hidden>
       <div class="section-head"><h2>告警信息</h2><p>确认表示已经查看；恢复或解除由后续有效观测决定。</p></div>
       <dl id="detail-fields" class="detail-grid"></dl>
+    </section>
+    <section id="detail-events" class="panel" hidden>
+      <div class="section-head"><h2>状态时间线</h2><p id="events-help">按写入顺序展示状态变化；actor 只是技术写入方，不是经过验证的操作人身份。</p></div>
+      <ol id="risk-events" class="timeline"></ol>
     </section>
     <section id="detail-evidence-panel" class="panel" hidden>
       <div class="section-head"><h2>关联证据</h2><p id="evidence-help"></p></div>

@@ -3,23 +3,37 @@ from __future__ import annotations
 import socket
 
 from app.core.db import Database, encode, utc_now
+from app.modules.risk_audit import record_risk_event
+
+# Probes only use TCP connect. The protocol column exists so baselines and
+# checks can be extended without another schema change, but accepting a value
+# that is never actually probed would overstate what the record proves.
+SERVICE_PROTOCOLS = ("tcp",)
 
 
 def _policy_risk(db, device_id: str, rule: str, observed_at: str, present: bool,
-                 evidence: dict, data_source: str) -> int | None:
-    previous = db.execute("SELECT risk_id FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
-                          (device_id, rule)).fetchone()
+                 evidence: dict, data_source: str, *, actor: str = "system",
+                 note: str = "") -> int | None:
+    previous = db.execute(
+        "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
+        (device_id, rule),
+    ).fetchone()
     if present:
         if previous:
             db.execute("UPDATE risks SET last_seen=?,evidence=? WHERE risk_id=?",
                        (observed_at, encode(evidence), previous["risk_id"]))
             return previous["risk_id"]
-        return db.execute("""INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,evidence,data_source)
+        risk_id = db.execute("""INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,evidence,data_source)
                             VALUES (?,?,'warning','open',?,?,?,?)""",
                           (device_id, rule, observed_at, observed_at, encode(evidence), data_source)).lastrowid
+        record_risk_event(db, risk_id, "created", None, "open", actor, observed_at,
+                          note or f"规则 {rule} 首次命中")
+        return risk_id
     if previous:
         db.execute("UPDATE risks SET state='resolved',last_seen=?,resolved_at=?,evidence=? WHERE risk_id=?",
                    (observed_at, observed_at, encode(evidence), previous["risk_id"]))
+        record_risk_event(db, previous["risk_id"], "resolved", previous["state"], "resolved",
+                          actor, observed_at, note or f"规则 {rule} 不再命中")
         return previous["risk_id"]
     return None
 
@@ -52,11 +66,34 @@ def check_tcp(address: str, port: int, timeout_s: float = 1.0) -> tuple[str, str
         return "unavailable", "TCP connect did not confirm port state"
 
 
+def _change_type(previous: str | None, state: str) -> str:
+    if previous is None:
+        return "first_observed"
+    return {"open": "opened", "closed": "closed", "unavailable": "unavailable"}[state]
+
+
+def _record_service_change(db, device_id: str, port: int, protocol: str,
+                           previous: str | None, state: str, observed_at: str,
+                           data_source: str) -> int | None:
+    """Only transitions are recorded; repeated identical checks stay in service_checks."""
+    if previous == state:
+        return None
+    return db.execute(
+        """INSERT INTO service_changes(device_id,port,protocol,change_type,from_state,to_state,
+           observed_at,data_source) VALUES (?,?,?,?,?,?,?,?)""",
+        (device_id, port, protocol, _change_type(previous, state), previous, state,
+         observed_at, data_source),
+    ).lastrowid
+
+
 def record_service_check(database: Database, device_id: str, port: int,
                          state: str, error: str | None = None,
-                         data_source: str = "live", observed_at: str | None = None) -> dict:
+                         data_source: str = "live", observed_at: str | None = None,
+                         protocol: str = "tcp", actor: str = "system") -> dict:
     if state not in {"open", "closed", "unavailable"}:
         raise ValueError("invalid service state")
+    if protocol not in SERVICE_PROTOCOLS:
+        raise ValueError("only tcp service probing is supported")
     observed_at = observed_at or utc_now()
     with database.connect() as db:
         baseline = db.execute(
@@ -65,18 +102,26 @@ def record_service_check(database: Database, device_id: str, port: int,
         ).fetchone()
         if baseline is None:
             raise LookupError("service baseline is required before probing")
+        previous = db.execute(
+            """SELECT state FROM service_checks WHERE device_id=? AND port=? AND protocol=?
+               ORDER BY check_id DESC LIMIT 1""",
+            (device_id, port, protocol),
+        ).fetchone()
         check_id = db.execute(
-            """INSERT INTO service_checks(device_id,port,observed_at,state,error,data_source)
-               VALUES (?,?,?,?,?,?)""",
-            (device_id, port, observed_at, state, error, data_source),
+            """INSERT INTO service_checks(device_id,port,protocol,observed_at,state,error,data_source)
+               VALUES (?,?,?,?,?,?,?)""",
+            (device_id, port, protocol, observed_at, state, error, data_source),
         ).lastrowid
+        change_id = _record_service_change(db, device_id, port, protocol,
+                                           previous["state"] if previous else None,
+                                           state, observed_at, data_source)
         rule = f"unexpected_open_tcp_{port}"
         open_risk = db.execute(
-            "SELECT risk_id FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
+            "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
             (device_id, rule),
         ).fetchone()
-        evidence = {"check_id": check_id, "port": port, "observed_state": state,
-                    "basis": "configured service baseline"}
+        evidence = {"check_id": check_id, "port": port, "protocol": protocol,
+                    "observed_state": state, "basis": "configured service baseline"}
         risk_id = open_risk["risk_id"] if open_risk else None
         if not baseline["allowed"] and state == "open":
             if open_risk:
@@ -88,15 +133,28 @@ def record_service_check(database: Database, device_id: str, port: int,
                        resolved_at,evidence,data_source) VALUES (?,?,'warning','open',?,?,NULL,?,?)""",
                     (device_id, rule, observed_at, observed_at, encode(evidence), data_source),
                 ).lastrowid
+                record_risk_event(
+                    db, risk_id, "created", None, "open", actor, observed_at,
+                    f"端口 {port}/{protocol} 在基线中标记为不应开放，检查结果为 open；"
+                    "只表示已观测到开放，尚未确认服务用途或漏洞",
+                )
         elif open_risk and (state == "closed" or baseline["allowed"]):
             db.execute("UPDATE risks SET state='resolved',last_seen=?,resolved_at=?,evidence=? WHERE risk_id=?",
                        (observed_at, observed_at, encode(evidence), risk_id))
+            record_risk_event(
+                db, risk_id, "resolved", open_risk["state"], "resolved", actor, observed_at,
+                f"端口 {port}/{protocol} 检查结果为 {state}，基线 allowed={int(baseline['allowed'])}；"
+                "风险状态解除不代表漏洞已修复",
+            )
         if port == 23 and state in {"open", "closed"}:
             _policy_risk(db, device_id, "possible_telnet_service_tcp_23", observed_at, state == "open",
                          {**evidence, "summary":"TCP/23 开放，需核实是否提供明文 Telnet 管理服务",
                           "basis":"端口号和连接结果的启发式线索，未识别实际协议或验证漏洞",
-                          "vulnerability_confirmed":False}, data_source)
-        return {"check_id": check_id, "state": state, "risk_id": risk_id}
+                          "vulnerability_confirmed":False}, data_source, actor=actor)
+        return {"check_id": check_id, "state": state, "risk_id": risk_id,
+                "protocol": protocol, "change_id": change_id,
+                "change_type": _change_type(previous["state"] if previous else None, state)
+                if previous is None or previous["state"] != state else None}
 
 
 def record_utilization_risk(database: Database, device_id: str, interface_id: str,
@@ -112,7 +170,7 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
         if current is None:
             raise LookupError("metric not found")
         opened = db.execute(
-            "SELECT risk_id FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
+            "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
             (device_id, rule),
         ).fetchone()
         if not current["valid"] or current["data_source"] != "live" or (
@@ -128,6 +186,9 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
             if opened:
                 db.execute("UPDATE risks SET state='resolved',last_seen=?,resolved_at=?,evidence=? WHERE risk_id=?",
                            (current["sampled_at"], current["sampled_at"], encode(evidence), opened["risk_id"]))
+                record_risk_event(db, opened["risk_id"], "resolved", opened["state"], "resolved",
+                                  "system", current["sampled_at"],
+                                  f"最近 {consecutive} 个有效采样未再达到 {threshold_pct}%，风险状态解除")
             return opened["risk_id"] if opened else None
         recent = db.execute(
             """SELECT * FROM metric_samples WHERE interface_id=? AND metric_id<=?
@@ -146,8 +207,12 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
             db.execute("UPDATE risks SET last_seen=?,evidence=? WHERE risk_id=?",
                        (current["sampled_at"], encode(evidence), opened["risk_id"]))
             return opened["risk_id"]
-        return db.execute(
+        risk_id = db.execute(
             """INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,
                resolved_at,evidence,data_source) VALUES (?,?,'warning','open',?,?,NULL,?,'live')""",
             (device_id, rule, current["sampled_at"], current["sampled_at"], encode(evidence)),
         ).lastrowid
+        record_risk_event(db, risk_id, "created", None, "open", "system", current["sampled_at"],
+                          f"接口 {interface_id} 连续 {consecutive} 个有效采样利用率达到 {threshold_pct}%；"
+                          "只表示链路饱和，不归属攻击来源")
+        return risk_id

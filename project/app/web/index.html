@@ -3,11 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#12304c">
   <title>第 2 组 · 实验网络管理</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script defer src="/static/auth.js"></script>
-  <script defer src="/static/app.js"></script>
-  <script defer src="/static/views.js"></script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css?v=0.5.0">
+  <script defer src="/static/auth.js?v=0.5.0"></script>
+  <script defer src="/static/app.js?v=0.5.0"></script>
+  <script defer src="/static/views.js?v=0.5.0"></script>
 </head>
 <body>
   <header>
@@ -30,21 +32,35 @@
       <a href="#accounting">计费</a><a href="#security">安全</a><a href="#operations">运行</a>
     </nav>
     <div class="view-toolbar"><span id="view-updated" role="status">正在更新视图…</span><label><input id="auto-refresh" type="checkbox" checked>每 30 秒刷新显示</label></div>
-    <section id="overview" class="panel">
-      <div class="section-head"><h2>网络概览</h2><p>先看来源和采样时间，再判断异常是否影响业务。</p></div>
+    <section id="view-overview" class="panel">
+      <div class="section-head"><h2>网络概览</h2><p>先看运行状态和待处理事项，再决定进入哪个模块。</p></div>
       <p id="latest-collection" class="notice">正在读取最近采集轮次…</p>
-      <p id="risk-count-note" class="footer-note"></p>
-      <div class="feature-grid">
-        <a href="#fault"><strong>故障管理</strong><span>查看异常、关联证据与恢复记录</span></a>
-        <a href="#config"><strong>配置管理</strong><span>查询最新观测、历史地址与配置差异</span></a>
-        <a href="#performance"><strong>性能管理</strong><span>查看延迟与接口速率，运行受控吞吐量测试</span></a>
-        <a href="#accounting"><strong>计费管理</strong><span>选择时间窗，统计接口流量并导出 CSV</span></a>
-        <a href="#security"><strong>安全管理</strong><span>核对服务基线、风险证据和处理状态</span></a>
-        <a href="#operations"><strong>运行与采集</strong><span>查看管理授权、功能开关与采集记录</span></a>
+      <div class="dash-grid">
+        <article class="dash-card dash-status">
+          <h3>运行状态</h3>
+          <dl class="dash-facts" id="dash-status"><div><dt>采集模式</dt><dd>正在读取…</dd></div></dl>
+        </article>
+        <article class="dash-card">
+          <h3>最近告警 <a class="dash-more" href="#fault">全部</a></h3>
+          <div class="dash-list" id="dash-events"><p class="dash-empty">正在读取告警…</p></div>
+        </article>
+        <article class="dash-card">
+          <h3>待处理风险 <a class="dash-more" href="#security">全部</a></h3>
+          <div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div>
+        </article>
       </div>
-      <p class="footer-note">活跃故障是尚未恢复的规则事件，不等于业务中断数量。接口状态异常须结合接口用途、主机连通性和时间判断；确认告警不会使它恢复。</p>
+      <p id="risk-count-note" class="footer-note"></p>
+      <nav class="quick-links" aria-label="模块快捷入口">
+        <a href="#fault">故障管理</a>
+        <a href="#config">配置管理</a>
+        <a href="#performance">性能管理</a>
+        <a href="#accounting">计费管理</a>
+        <a href="#security">安全管理</a>
+        <a href="#operations">运行与采集</a>
+      </nav>
+      <p class="footer-note">活跃故障是尚未恢复的规则事件，不等于业务中断数量。接口状态异常须结合接口用途、主机连通性和时间判断；确认告警不会使它恢复。此处只列最近 5 条，完整记录在对应模块。</p>
     </section>
-    <section id="fault" class="panel" hidden>
+    <section id="view-fault" class="panel" hidden>
       <div class="section-head"><h2>故障管理</h2><p>连续 3 次完整丢包，或接口连续 3 次管理开启但运行关闭，会形成对应告警；查询失败保持未知。虚拟网桥等接口的业务用途与影响需另行确认。</p></div>
       <div class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
       <p id="fault-filter-summary" class="footer-note" role="status">正在读取故障与连通性历史…</p>
@@ -56,7 +72,7 @@
       <p class="footer-note">结合最近样本解释可能原因；历史数据与未确认根因会单独说明。</p>
       <div id="diagnostics" class="table-wrap"></div>
     </section>
-    <section id="config" class="panel" hidden>
+    <section id="view-config" class="panel" hidden>
       <div class="section-head"><h2>配置管理</h2><p>地址先按候选对象保存，不能从地址数量推断物理设备数量。</p></div>
       <h3>设备</h3><div id="devices" class="table-wrap"></div>
       <h3>接口</h3><div id="interfaces" class="table-wrap"></div>
@@ -85,7 +101,7 @@
         <p id="identity-candidates" class="footer-note"></p>
         <h3>快照记录</h3><div id="snapshots" class="table-wrap"></div></details>
     </section>
-    <section id="performance" class="panel" hidden>
+    <section id="view-performance" class="panel" hidden>
       <div class="section-head"><h2>性能管理</h2><p>展示端到端 RTT、丢包和接口方向速率历史；无效采样保留在表格中但不连入趋势线。接口方向速率使用有效的相邻 64 位字节计数样本计算，参考速率未知时利用率留空。</p></div>
       <h3>端到端时延与丢包趋势</h3>
       <div class="form-row">
@@ -114,9 +130,9 @@
       </form>
       <p id="iperf-result" role="status"></p><div id="tasks" class="table-wrap"></div>
     </section>
-    <section id="accounting" class="panel" hidden>
+    <section id="view-accounting" class="panel" hidden>
       <div class="section-head"><h2>计费管理</h2><p>当前实现接口方向流量统计，完整性和缺口与结果一起显示。</p></div>
-      <div class="form-row"><button id="traffic-15m" type="button">最近 15 分钟</button><button id="traffic-1h" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
+      <div class="form-row"><button id="traffic-15m" class="secondary" type="button">最近 15 分钟</button><button id="traffic-1h" class="secondary" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
       <form id="traffic-form" class="form-row">
         <label>接口 <select id="traffic-interface" required><option value="">先等待接口采样</option></select></label>
         <label>方向 <select id="traffic-direction"><option value="both">入方向与出方向</option><option value="in">仅入方向</option><option value="out">仅出方向</option></select></label>
@@ -131,13 +147,31 @@
       <div id="pair-traffic" class="table-wrap"></div>
       <a id="pair-traffic-csv" hidden>下载网元对测试传输 CSV</a>
     </section>
-    <section id="security" class="panel" hidden>
-      <div class="section-head"><h2>安全管理</h2><p>检查入站 TCP 扫描线索、默认 SNMP 访问、服务基线及高利用率。风险线索不代表已验证漏洞或入侵。</p></div>
+    <section id="view-security" class="panel" hidden>
+      <div class="section-head"><h2>安全管理</h2><p>先看风险线索与状态变化，再看扫描记录和端口检查。风险记录只是观测线索，不代表已验证漏洞或入侵。</p></div>
+      <h3>风险记录</h3>
+      <div class="form-row">
+        <label>状态 <select id="risk-filter-state"><option value="">全部（含已解除）</option><option value="open">待处理</option><option value="acknowledged">已确认</option><option value="resolved">已解除</option></select></label>
+        <label>设备 <select id="risk-filter-device"><option value="">全部设备</option></select></label>
+        <label>开始 <input id="risk-filter-from" type="datetime-local"></label>
+        <label>结束 <input id="risk-filter-to" type="datetime-local"></label>
+        <button id="risk-filter-apply" type="button">应用筛选</button>
+        <button id="risk-filter-reset" type="button" class="secondary">清除筛选</button>
+      </div>
+      <p id="risk-filter-note" class="footer-note" role="status">默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。</p>
+      <div id="risks" class="table-wrap"></div>
+      <h3>服务变化记录</h3>
+      <p id="service-change-note" class="footer-note">只记录已登记基线端口在连续两次检查间的状态变化；首次观测不等于发现未登记服务。</p>
+      <div id="service-changes" class="table-wrap"></div>
+      <h3>规则与判定口径</h3>
+      <div id="security-policy" class="rule-cards"></div>
       <h3>持续扫描监测（被动监听）</h3>
       <p id="scan-summary" class="footer-note" role="status">正在读取监听状态；尚不能判断是否存在扫描。</p>
       <div id="scan-sensors" class="table-wrap"></div>
-      <p class="footer-note">同一来源对同一目标：60 秒内至少 8 个不同 TCP 端口，或 15 分钟内至少 20 个端口且跨至少 3 个分钟，产生疑似扫描记录。连续 3 个一分钟窗口命中也标记持续探测。以下显示实际配置；固定窗口边界可能漏检。</p>
-      <p class="footer-note">只覆盖已配置监听地址的入站 TCP SYN。“外部”指配置内部网段之外，不等于已确认公网攻击者；来源 IP 可能被伪造。不覆盖整个实验网、UDP、无 SYN 或分布式扫描。</p>
+      <details><summary>监听方法与覆盖限制</summary>
+        <p class="footer-note">同一来源对同一目标：60 秒内至少 8 个不同 TCP 端口，或 15 分钟内至少 20 个端口且跨至少 3 个分钟，产生疑似扫描记录。连续 3 个一分钟窗口命中也标记持续探测。以下显示实际配置；固定窗口边界可能漏检。</p>
+        <p class="footer-note">只覆盖已配置监听地址的入站 TCP SYN。“外部”指配置内部网段之外，不等于已确认公网攻击者；来源 IP 可能被伪造。不覆盖整个实验网、UDP、无 SYN 或分布式扫描。</p>
+      </details>
       <h3>最近命中的扫描窗口</h3><div id="scan-windows" class="table-wrap"></div>
       <p id="scan-window-note" class="footer-note"></p>
       <h3>主动端口检查与服务基线</h3>
@@ -148,16 +182,18 @@
         <label>说明 <input id="baseline-note" type="text" maxlength="200" placeholder="此基线的依据"></label>
         <button type="submit">保存基线</button><button id="probe-service" type="button" disabled>检查此端口</button>
       </form>
+      <p class="footer-note">当前只支持 TCP 端口检查；不可达不表示端口已关闭。每次检查都会写入检查记录和状态变化记录。</p>
       <p id="probe-availability" class="footer-note" role="status">正在检查真实端口探测是否已启用…</p>
       <p id="baseline-current" class="footer-note" role="status">正在读取所选端口的已保存基线…</p>
       <p id="security-result" role="status"></p>
-      <h3>服务基线</h3><div id="baselines" class="table-wrap"></div>
+      <h3>服务基线</h3>
+      <p class="footer-note">删除基线只删除期望配置；历史检查、服务变化记录和风险记录会保留，未解除的风险不会因删除基线而自动解除。</p>
+      <div id="baselines" class="table-wrap"></div>
       <h3>最近端口检查</h3><div id="service-checks" class="table-wrap"></div>
-      <h3>风险记录</h3><div id="risks" class="table-wrap"></div>
       <details><summary>按编号快速确认（也可进入风险详情确认）</summary><div class="form-row"><label>风险编号 <input id="risk-id" type="number" min="1" placeholder="查看风险表中的编号"></label>
         <button id="ack-risk" type="button">确认已知悉</button></div></details>
     </section>
-    <section id="operations" class="panel" hidden>
+    <section id="view-operations" class="panel" hidden>
       <div class="section-head"><h2>运行与采集</h2><p id="auth-help">正在检查本机管理授权…</p></div>
       <div class="form-row">
         <label>管理令牌 <input id="admin-token" type="password" autocomplete="off" placeholder="NMS_API_TOKEN"></label>

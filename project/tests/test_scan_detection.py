@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.collectors.scan_sensor import parse_syn
 from app.core.config import Settings
-from app.core.db import Database, decode
+from app.core.db import CURRENT_SCHEMA_VERSION, Database, decode
 from app.main import create_app
 from app.modules.scan_detection import ScanDetector, ScanPolicy, scan_status, stamp
 
@@ -206,7 +206,7 @@ def test_v3_migration_preserves_existing_risks_and_creates_scan_tables(database)
         db.execute("DROP TABLE scan_sensors")
         db.execute("PRAGMA user_version=3")
     database.initialize()
-    assert database.row("PRAGMA user_version")["user_version"] == 4
+    assert database.row("PRAGMA user_version")["user_version"] == CURRENT_SCHEMA_VERSION
     assert database.row("SELECT rule_id FROM risks")["rule_id"] == "old"
     assert database.rows("SELECT * FROM scan_sensors") == []
     assert list((database.path.parent / "backups").glob("*.sqlite3"))

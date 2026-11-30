@@ -39,6 +39,13 @@ function page(path) {
     return ok({device_id:'host-1',type:'ping_unreachable',rule_id:'sample-rule',state:state.confirmed ? 'acknowledged' : 'open',
       first_seen:'2026-10-20T08:00:00Z',last_seen:'2026-10-20T08:00:00Z',data_source:'sample',
       acknowledged_at:state.confirmed ? '2026-10-20T08:01:00Z' : null,evidence_count:45,
+      events:state.confirmed
+        ? [{event_id:2,action:'acknowledged',from_state:'open',to_state:'acknowledged',actor:'token',
+            at:'2026-10-20T08:01:00Z',note:'通过管理令牌接口确认'},
+           {event_id:1,action:'created',from_state:null,to_state:'open',actor:'system',
+            at:'2026-10-20T08:00:00Z',note:'规则 sample-rule 首次命中'}]
+        : [{event_id:1,action:'created',from_state:null,to_state:'open',actor:'system',
+            at:'2026-10-20T08:00:00Z',note:'规则 sample-rule 首次命中'}],
       evidence:{summary:'<script>原样显示，不执行</script>',vulnerability_confirmed:false,basis:'样例依据'}});
   };
   vm.runInNewContext(source, {window:{location:{pathname:path}}, document:{getElementById:get,
@@ -53,6 +60,8 @@ async function main() {
   assert.equal(get('detail-title').textContent, '故障告警 #42');
   assert.equal(get('back-home').href, '/#fault');
   assert.equal(get('detail-overview').hidden, false);
+  assert.equal(get('detail-events').hidden, true);
+  assert.equal(get('risk-events').children.length, 0);
   assert.match(get('evidence-position').textContent, /1–20 \/ 45/);
   assert.match(get('event-evidence').textContent, /原始样本缺失/);
   assert.equal(get('evidence-prev').disabled, true);
@@ -102,10 +111,16 @@ async function main() {
   assert.match(risk.get('risk-evidence').textContent, /已确认存在漏洞否/);
   assert.equal(risk.state.calls.length, 1);
   assert.ok(!risk.get('risk-evidence').children.some(node => node.tag === 'script'));
+  assert.equal(risk.get('detail-events').hidden, false);
+  assert.match(risk.get('risk-events').textContent, /创建：.*（无） → 待处理/);
+  assert.match(risk.get('risk-events').textContent, /采集器\/被动传感器（技术标识，非实名）/);
+  assert.match(risk.get('risk-events').textContent, /规则 sample-rule 首次命中/);
   risk.get('detail-token').value = 'test-token';
   await risk.get('detail-ack-form').handlers.submit({preventDefault() {}});
   assert.equal(risk.state.calls.find(call => call.options.method).url, '/api/v1/risks/5/acknowledge');
   assert.equal(risk.get('detail-ack').disabled, true);
+  assert.match(risk.get('risk-events').textContent, /确认：待处理 → 已确认/);
+  assert.match(risk.get('risk-events').textContent, /管理令牌接口（技术标识，非实名）/);
 
   const invalid = page('/events/not-an-id');
   await settle();

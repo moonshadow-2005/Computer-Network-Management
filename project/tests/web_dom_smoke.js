@@ -76,10 +76,10 @@ async function main() {
   const state = {failPing:false, failMetrics:false, failConfigDiff:false, failTaskCancel:true, failCollect:false,
     failHealth:false, failAuth:false, failScan:false, scanSensors:[],
     health:{live_enabled:true,service_probe_enabled:true,iperf3_enabled:true},
-    baselineItems:[{device_id:'host-1',port:22,allowed:true,note:'course SSH service',data_source:'configured'}],
+    baselineItems:[{device_id:'host-1',port:22,protocol:'tcp',allowed:true,note:'course SSH service',data_source:'configured'}],
     failRoutes:false, deferNextRoutes:false, routeDeferredStarted:false, routeGate:null, trafficRequest:null,
     configDiffRequests:[], faultFilters:[], faultAcks:[], securityRequests:[], performanceRequests:[], taskCancelRequests:[],
-    collectRequests:[],
+    collectRequests:[], riskQueries:[],
     taskItems:[{task_id:taskId,type:'iperf3',task_state:'running',client_device_id:'host-1',server_device_id:'host-2',
       result:null,finished_at:null,error:null,data_source:'live'}], faultAcked:false};
   const faultEvent = {event_id:42,device_id:'host-1',type:'ping_unreachable',state:'active',
@@ -104,6 +104,25 @@ async function main() {
       total:1,note:'构造的扫描窗口，非现场攻击。'});
     if (options.method === 'POST' && state.failAuth) {
       return {ok:false, status:401, json:async () => ({status:'error', error:{message:'invalid admin token'}})};
+    }
+    if (path.endsWith('/security/policy')) return reply({
+      risk_level:'warning',risk_level_note:'本项目只输出警告级线索。',
+      scan:{fast_window_seconds:60,fast_port_threshold:8,slow_window_seconds:900,slow_port_threshold:20,
+        slow_active_minutes:3,quiet_seconds:300,coverage:'仅本机地址',limitations:'不覆盖 UDP 与无 SYN 扫描'},
+      service_probe:{protocols:['tcp'],timeout_s:1.0,requires_baseline:true,
+        writes_history:['service_checks','service_changes']},
+      utilization:{threshold_pct:80,consecutive_samples:3,basis:'不归属攻击来源'},
+      actors:['token','local-gateway','system'],actor_note:'技术写入方，不是经过验证的操作人身份。'});
+    if (path.endsWith('/security/service-changes')) return reply({items:[{
+      change_id:2,device_id:'host-1',port:22,protocol:'tcp',change_type:'opened',from_state:'closed',
+      to_state:'open',observed_at:'2026-10-13T10:01:00Z',data_source:'live'}],total:1,
+      note:'只记录已登记基线端口的状态变化。'});
+    if (options.method === 'DELETE' && path.startsWith('/api/v1/service-baselines/')) {
+      const [, , , , device, port] = path.split('/');
+      state.securityRequests.push({path, method:options.method, token:options.headers?.['X-Admin-Token']});
+      state.baselineItems = state.baselineItems.filter(item =>
+        !(item.device_id === decodeURIComponent(device) && item.port === Number(port)));
+      return reply({deleted:true, note:'只删除期望配置；历史检查和风险记录保留。'});
     }
     if (path.endsWith('/overview')) return reply({counts:{devices:2, interfaces:1, active_events:0, open_risks:0}});
     if (path.endsWith('/devices')) return reply({items:devices});
@@ -233,9 +252,12 @@ async function main() {
         evidence_count:5000,
         acknowledged_at:state.faultAcked ? '2026-10-13T10:01:00Z' : null}], total:1});
     }
-    if (path.endsWith('/risks')) return reply({items:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',
-      level:'warning',state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample',
-      evidence:{summary:'证据摘要'.repeat(100),basis:'不应在主页完整展开的原始字段'}}],total:1});
+    if (path.endsWith('/risks')) {
+      state.riskQueries.push(new URL(url, 'http://local').search);
+      return reply({items:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',
+        level:'warning',state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample',
+        evidence:{summary:'证据摘要'.repeat(100),basis:'不应在主页完整展开的原始字段'}}],total:1});
+    }
     if (path.endsWith('/metrics')) {
       if (state.failMetrics) return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture failure'}})};
       return reply({items:metrics});
@@ -259,6 +281,9 @@ async function main() {
   vm.runInNewContext(fs.readFileSync('app/web/app.js', 'utf8'), context);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(elements.get('scan-summary').textContent,/尚未接入.*无法判断/);
+  assert.match(elements.get('dash-status').textContent,/实时采集已启用/);
+  assert.match(elements.get('dash-events').textContent,/主机连续不可达/);
+  assert.match(elements.get('dash-risks').textContent,/待处理/);
   assert.match(elements.get('scan-windows').textContent,/198\.51\.100\.20.*配置网段外.*演示样例/);
   state.scanSensors = [{sensor_id:'demo-sensor',device_id:'dev',data_source:'sample',effective_state:'running',
     config:{target_addresses:['192.168.0.100'],internal_networks:[],fast_port_threshold:8,slow_port_threshold:20,slow_active_minutes:3},
@@ -297,6 +322,11 @@ async function main() {
   assert.match(elements.get('service-checks').textContent, /真实采集/);
   assert.match(elements.get('service-checks').textContent, /未知（未能确认）/);
   assert.match(elements.get('service-checks').textContent, /TCP connect did not confirm port state/);
+  assert.match(elements.get('security-policy').textContent, /本项目只输出警告级线索/);
+  assert.match(elements.get('security-policy').textContent, /≥8 个 TCP 端口/);
+  assert.match(elements.get('security-policy').textContent, /不是经过验证的操作人身份/);
+  assert.match(elements.get('service-changes').textContent, /host-1.*22.*tcp.*由关闭转为开放/);
+  assert.match(elements.get('service-changes').textContent, /关闭（连接被拒绝） → 开放/);
   assert.match(elements.get('interface-addresses').textContent, /192.168.1.254.*255.255.255.0.*演示样例/);
   assert.equal(countNodes(elements.get('topology-diagram'),'svg'),1);
   assert.match(elements.get('topology-summary').textContent,/1 条采样子网关系/);
@@ -426,20 +456,39 @@ async function main() {
   assert.match(elements.get('security-result').textContent, /基线已保存/);
   assert.match(elements.get('baseline-current').textContent, /已载入 host-1:5201 的基线/);
   assert.equal(elements.get('baseline-note').value, 'planned test service');
+  const deleteBaseline = findNodes(elements.get('baselines'), 'button').find(node => node.textContent === '删除基线');
+  assert.ok(deleteBaseline);
+  await deleteBaseline.handlers.click();
+  assert.deepEqual(state.securityRequests[1], {path:'/api/v1/service-baselines/host-1/22', method:'DELETE', token:'test-token'});
+  assert.match(elements.get('security-result').textContent, /只删除期望配置；历史检查和风险记录保留/);
+  assert.doesNotMatch(elements.get('baselines').textContent, /course SSH service/);
+  assert.match(elements.get('baselines').textContent, /host-1.*5201.*tcp.*否.*planned test service/);
+  assert.match(elements.get('baseline-current').textContent, /已载入 host-1:5201 的基线/);
 
   await elements.get('probe-service').handlers.click();
-  assert.deepEqual(state.securityRequests[1], {path:'/api/v1/security/probe', method:'POST', token:'test-token',
+  assert.deepEqual(state.securityRequests[2], {path:'/api/v1/security/probe', method:'POST', token:'test-token',
     body:{device_id:'host-1', port:5201}});
   assert.match(elements.get('security-result').textContent, /未知（连接未能确认端口状态）/);
   assert.match(elements.get('security-result').textContent, /不可达不表示端口已关闭/);
 
+  document.getElementById('risk-filter-state').value = 'open';
+  document.getElementById('risk-filter-device').value = 'host-1';
+  await elements.get('risk-filter-apply').handlers.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(state.riskQueries.at(-1), '?state=open&device_id=host-1');
+  assert.match(elements.get('risk-filter-note').textContent, /当前筛选：状态 待处理；设备 host-1/);
+  await elements.get('risk-filter-reset').handlers.click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(state.riskQueries.at(-1), '');
+  assert.match(elements.get('risk-filter-note').textContent, /默认显示最近记录/);
+
   document.getElementById('risk-id').value = '0';
   await elements.get('ack-risk').handlers.click();
   assert.match(elements.get('security-result').textContent, /请填写有效的风险编号/);
-  assert.equal(state.securityRequests.length, 2);
+  assert.equal(state.securityRequests.length, 3);
   document.getElementById('risk-id').value = '5';
   await elements.get('ack-risk').handlers.click();
-  assert.deepEqual(state.securityRequests[2], {path:'/api/v1/risks/5/acknowledge', method:'POST', token:'test-token'});
+  assert.deepEqual(state.securityRequests[3], {path:'/api/v1/risks/5/acknowledge', method:'POST', token:'test-token'});
   assert.match(elements.get('security-result').textContent, /风险 #5：已确认/);
 
   document.getElementById('iperf-client').value = 'host-1';
