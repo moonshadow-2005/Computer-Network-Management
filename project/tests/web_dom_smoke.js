@@ -81,7 +81,13 @@ async function main() {
     configDiffRequests:[], faultFilters:[], faultAcks:[], securityRequests:[], performanceRequests:[], taskCancelRequests:[],
     collectRequests:[], riskQueries:[],
     taskItems:[{task_id:taskId,type:'iperf3',task_state:'running',client_device_id:'host-1',server_device_id:'host-2',
-      result:null,finished_at:null,error:null,data_source:'live'}], faultAcked:false};
+      result:null,finished_at:null,error:null,data_source:'live'}], faultAcked:false,
+    writeLimitRequests:[]};
+  state.writeLimits = {global_enabled:true, updated_at:null, updated_by:null,
+    persistence:'配置保存在数据库 metadata 表。',
+    scopes:['events_ack','risks_ack','baselines','probe','iperf','collect','settings'].map(scope => ({
+      scope,label:scope,note:`${scope} note`,enabled:true,limit:30,window_s:60,
+      default_limit:30,default_window_s:60}))};
   const faultEvent = {event_id:42,device_id:'host-1',type:'ping_unreachable',state:'active',
     first_seen:'2026-10-13T10:00:00Z',last_seen:'2026-10-13T10:00:20Z',recovered_at:null,
     evidence_sample_ids:Array.from({length:5000}, (_, index) => index + 1),data_source:'sample'};
@@ -274,6 +280,17 @@ async function main() {
         direction:query.get('direction'), in_bytes:null, out_bytes:'400', coverage_pct:100, complete:true,
         invalid_intervals:[], data_source:'sample', note:'sample fixture'});
     }
+    if (path.endsWith('/settings/write-limits')) {
+      if (options.method === 'PUT') {
+        const body = JSON.parse(options.body);
+        state.writeLimitRequests.push({path, method:'PUT', token:options.headers?.['X-Admin-Token'], body});
+        Object.assign(state.writeLimits, {global_enabled:body.global_enabled,
+          updated_at:'2026-10-13T10:00:00Z', updated_by:'fixture-actor',
+          scopes:state.writeLimits.scopes.map(scope => body.scopes?.[scope.scope]
+            ? {...scope, ...body.scopes[scope.scope]} : scope)});
+      }
+      return reply(state.writeLimits);
+    }
     return reply(empty);
   };
 
@@ -286,6 +303,12 @@ async function main() {
   assert.match(elements.get('dash-events').textContent,/主机连续不可达/);
   assert.match(elements.get('dash-risks').textContent,/待处理/);
   assert.match(elements.get('scan-windows').textContent,/198\.51\.100\.20.*配置网段外.*演示样例/);
+  assert.match(elements.get('write-limit-note').textContent,/7 类写操作.*尚未保存过修改/);
+  assert.equal(findNodes(elements.get('write-limit-rows'), 'tr').length, 8);
+  assert.equal(findNodes(elements.get('write-limit-rows'), 'input').length, 21);
+  assert.equal(elements.get('save-write-limits').disabled, false);
+  assert.equal(elements.get('reset-write-limits').disabled, false);
+  assert.match(elements.get('write-limit-rows').textContent,/events_ack/);
   state.scanSensors = [{sensor_id:'demo-sensor',device_id:'dev',data_source:'sample',effective_state:'running',
     config:{target_addresses:['192.168.0.100'],internal_networks:[],fast_port_threshold:8,slow_port_threshold:20,slow_active_minutes:3},
     counters:{syn_packets:8,kernel_drops:0,capacity_drops:0,clock_gaps:0},updated_at:'2026-11-15T01:00:06Z',last_packet_at:null}];
@@ -410,6 +433,19 @@ async function main() {
   assert.deepEqual(state.faultAcks, [{path:'/api/v1/events/42/acknowledge',method:'POST',token:'test-token'}]);
   const acknowledgedButton = findNodes(elements.get('events'), 'button').find(node => node.textContent === '已确认');
   assert.ok(acknowledgedButton && acknowledgedButton.disabled);
+
+  const limitInputs = findNodes(elements.get('write-limit-rows'), 'input');
+  limitInputs[0].value = '5';
+  await elements.get('save-write-limits').handlers.click();
+  assert.equal(state.writeLimitRequests.length, 1);
+  assert.equal(state.writeLimitRequests[0].token, 'test-token');
+  assert.deepEqual(state.writeLimitRequests[0].body.scopes.events_ack,
+    {enabled:true, limit:5, window_s:60});
+  assert.equal(Object.keys(state.writeLimitRequests[0].body.scopes).length, 7);
+  assert.match(elements.get('write-limit-note').textContent,/限流配置已保存/);
+  await elements.get('reset-write-limits').handlers.click();
+  assert.equal(findNodes(elements.get('write-limit-rows'), 'input')[0].value, '30');
+  assert.match(elements.get('write-limit-note').textContent,/已填入默认值/);
 
   document.getElementById('traffic-interface').value = 'r-0-1:2';
   document.getElementById('traffic-direction').value = 'out';

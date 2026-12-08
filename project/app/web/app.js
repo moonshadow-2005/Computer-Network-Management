@@ -73,7 +73,7 @@ function updateNetworkControls(health) {
 
 async function api(path, options = {}) {
   if (globalThis.NmsAuth) options = await globalThis.NmsAuth.prepare(options);
-  if (options.method?.toUpperCase() === 'POST' && !options.headers?.['X-Admin-Token']?.trim()
+  if (['POST','PUT','DELETE'].includes(options.method?.toUpperCase()) && !options.headers?.['X-Admin-Token']?.trim()
       && options.headers?.['X-NMS-Local-Auth'] !== '1') {
     throw new Error('请先在导航“运行 → 管理令牌”填写启动服务时设置的令牌。');
   }
@@ -938,6 +938,7 @@ async function refresh(background = false) {
     for (const x of interfaces.items) { const option = document.createElement('option'); option.value = x.interface_id; option.textContent = `${x.interface_id} · ${x.description || '未命名接口'}`; select.append(option); }
     select.value = interfaces.items.some(x => x.interface_id === current) ? current : preferredObservation(interfaces.items) || '';
     $('view-updated').textContent = `视图更新：${localTime(new Date().toISOString())}（北京时间）${failures.length ? ' · 部分失败' : ''}`;
+    await loadWriteLimits();
     $('notice').textContent = failures.length
       ? `部分数据读取失败：${failures.join('、')}。成功区块仍已更新，请检查对应提示后重试。`
       : ordinaryNotice;
@@ -1027,6 +1028,101 @@ $('traffic-form').addEventListener('submit', async event => {
     $('pair-traffic-csv').hidden = false;
   } catch (error) { if (!isCurrent()) return; failed('pair-traffic-note', error); $('pair-traffic').replaceChildren(); }
 });
+let writeLimitConfig = null;
+const writeLimitInputs = {};
+
+function renderWriteLimits(config) {
+  writeLimitConfig = config;
+  $('write-limit-global').checked = config.global_enabled !== false;
+  const wrap = $('write-limit-rows');
+  wrap.replaceChildren();
+  const tableElement = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['范围', '说明', '每窗口次数', '窗口（秒）', '启用'].forEach(text => {
+    const th = document.createElement('th'); th.textContent = text; headRow.append(th);
+  });
+  head.append(headRow); tableElement.append(head);
+  const body = document.createElement('tbody');
+  (config.scopes || []).forEach(scope => {
+    const row = document.createElement('tr');
+    const name = document.createElement('td'); name.textContent = scope.label;
+    const note = document.createElement('td'); note.textContent = scope.note;
+    const limit = document.createElement('td');
+    const limitInput = document.createElement('input');
+    limitInput.type = 'number'; limitInput.min = '1'; limitInput.max = '1000'; limitInput.step = '1';
+    limitInput.value = String(scope.limit); limit.append(limitInput);
+    const windowCell = document.createElement('td');
+    const windowInput = document.createElement('input');
+    windowInput.type = 'number'; windowInput.min = '1'; windowInput.max = '3600'; windowInput.step = '1';
+    windowInput.value = String(scope.window_s); windowCell.append(windowInput);
+    const enabledCell = document.createElement('td');
+    const enabledInput = document.createElement('input');
+    enabledInput.type = 'checkbox'; enabledInput.checked = scope.enabled !== false;
+    enabledCell.append(enabledInput);
+    writeLimitInputs[scope.scope] = {limit:limitInput, window_s:windowInput, enabled:enabledInput};
+    [name, note, limit, windowCell, enabledCell].forEach(cell => row.append(cell));
+    body.append(row);
+  });
+  tableElement.append(body); wrap.append(tableElement);
+  $('write-limit-note').textContent = config.updated_at
+    ? `共 ${(config.scopes || []).length} 类写操作；上次保存 ${localTime(config.updated_at)}（${config.updated_by || '未知'}）。${config.persistence || ''}`
+    : `共 ${(config.scopes || []).length} 类写操作；当前为默认值，尚未保存过修改。${config.persistence || ''}`;
+  $('save-write-limits').disabled = false;
+  $('reset-write-limits').disabled = false;
+}
+
+function readWriteLimitInputs() {
+  const scopes = {};
+  Object.keys(writeLimitInputs).forEach(scope => {
+    const inputs = writeLimitInputs[scope];
+    scopes[scope] = {enabled:inputs.enabled.checked, limit:Number(inputs.limit.value),
+      window_s:Number(inputs.window_s.value)};
+  });
+  return {global_enabled: $('write-limit-global').checked, scopes};
+}
+
+async function loadWriteLimits() {
+  const note = $('write-limit-note');
+  if (!note) return;
+  try {
+    const config = await api('/settings/write-limits',
+      {headers:{'X-Admin-Token':$('admin-token').value}});
+    renderWriteLimits(config);
+  } catch (error) {
+    $('write-limit-rows').replaceChildren();
+    $('save-write-limits').disabled = true;
+    $('reset-write-limits').disabled = true;
+    note.textContent = `限流配置读取失败：${error.message}。需要管理令牌；填写后点击“刷新数据”重试。`;
+  }
+}
+
+$('save-write-limits').addEventListener('click', async () => {
+  $('save-write-limits').disabled = true;
+  $('write-limit-note').textContent = '正在保存限流配置…';
+  try {
+    const config = await api('/settings/write-limits', {method:'PUT', headers:{'Content-Type':'application/json',
+      'X-Admin-Token':$('admin-token').value}, body:JSON.stringify(readWriteLimitInputs())});
+    renderWriteLimits(config);
+    $('write-limit-note').textContent = `限流配置已保存。${config.persistence || ''}`;
+  } catch (error) {
+    $('write-limit-note').textContent = `保存失败：${error.message}`;
+    $('save-write-limits').disabled = false;
+  }
+});
+$('reset-write-limits').addEventListener('click', () => {
+  if (!writeLimitConfig) return;
+  (writeLimitConfig.scopes || []).forEach(scope => {
+    const inputs = writeLimitInputs[scope.scope];
+    if (!inputs) return;
+    inputs.limit.value = String(scope.default_limit);
+    inputs.window_s.value = String(scope.default_window_s);
+    inputs.enabled.checked = true;
+  });
+  $('write-limit-global').checked = true;
+  $('write-limit-note').textContent = '已填入默认值，尚未保存；点击“保存限流配置”后生效。';
+});
+
 $('collect').addEventListener('click', async () => {
   const reason = networkActionReason('collect');
   if (reason) { $('operation-result').textContent = reason; return; }

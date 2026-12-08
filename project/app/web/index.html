@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#12304c">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.5.1">
-  <script defer src="/static/auth.js?v=0.5.1"></script>
-  <script defer src="/static/app.js?v=0.5.1"></script>
-  <script defer src="/static/views.js?v=0.5.1"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.6.0">
+  <script defer src="/static/auth.js?v=0.6.0"></script>
+  <script defer src="/static/app.js?v=0.6.0"></script>
+  <script defer src="/static/views.js?v=0.6.0"></script>
 </head>
 <body>
   <header>
@@ -225,6 +225,15 @@
       </div>
       <p id="collect-availability" class="footer-note" role="status">正在检查真实采集是否已启用…</p>
       <p id="operation-result" role="status"></p>
+      <h3>写操作限流</h3>
+      <p id="write-limit-note" class="footer-note" role="status">正在读取限流配置…</p>
+      <label class="checkbox-row"><input id="write-limit-global" type="checkbox" checked> 启用写操作限流（关闭后写操作只校验令牌、不再计数）</label>
+      <div id="write-limit-rows" class="table-wrap"></div>
+      <div class="form-row">
+        <button id="save-write-limits" type="button" disabled>保存限流配置</button>
+        <button id="reset-write-limits" type="button" disabled>填入默认值</button>
+      </div>
+      <p class="footer-note">按管理令牌分别计数；超限返回 429 并带 Retry-After 响应头。仅限制写操作，GET 不计数。配置保存在数据库内，计数在进程内存中，重启后清零。</p>
       <h3>最近采集</h3><div id="runs" class="table-wrap"></div>
       <p class="footer-note">API 结构见 <a href="/openapi.json">/openapi.json</a>。时间统一以 UTC 保存，页面统一按北京时间（UTC+8）显示。</p>
     </section>
