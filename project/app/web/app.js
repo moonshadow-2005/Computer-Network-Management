@@ -211,9 +211,23 @@ function renderDashboard({health, overview, scan, devices, events, risks}) {
       `#${item.risk_id} · ${named(item.state)} · ${named(item.data_source)}`, item.last_seen)));
   }
 }
+function scrollHint(root) {
+  // Tables stay full width and scroll sideways on narrow screens; a one-line
+  // hint appears only when the rendered table is actually wider than its box.
+  const parent = root.parentElement;
+  if (!parent || typeof root.scrollWidth !== 'number' || typeof root.clientWidth !== 'number') return;
+  const hint = parent.querySelector?.(':scope > .scroll-hint');
+  const needed = root.scrollWidth > root.clientWidth + 4;
+  if (needed && !hint) {
+    const note = document.createElement('p');
+    note.className = 'scroll-hint';
+    note.textContent = '表格较宽，可左右滑动查看完整列。';
+    if (parent.insertBefore) parent.insertBefore(note, root.nextSibling);
+  } else if (!needed && hint) hint.remove();
+}
 function table(id, headers, rows) {
   const root = $(id); root.replaceChildren();
-  if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = '暂无记录'; root.append(p); return; }
+  if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = '暂无记录'; root.append(p); scrollHint(root); return; }
   const t = document.createElement('table'), head = document.createElement('thead'), tr = document.createElement('tr');
   for (const h of headers) { const th = document.createElement('th'); th.textContent = h; tr.append(th); } head.append(tr); t.append(head);
   const body = document.createElement('tbody');
@@ -242,6 +256,7 @@ function table(id, headers, rows) {
     });
     pager.append(prev,info,next); root.append(pager);
   }
+  scrollHint(root);
 }
 function failed(id, error) { $(id).textContent = `读取失败：${error.message}`; }
 function riskQuery() {
@@ -376,8 +391,11 @@ function renderLineChart(containerId, samples, series) {
     empty.className = 'empty';
     empty.textContent = '所选时间范围内没有可绘制的有效样本；无效采样请查看下方明细。';
     root.append(empty);
+    // An empty chart should not reserve a full chart row next to a populated one.
+    root.parentElement?.classList?.toggle('chart-empty', true);
     return;
   }
+  root.parentElement?.classList?.toggle('chart-empty', false);
 
   const width = 1000, height = 300, left = 104, right = 24, top = 22, bottom = 54;
   const plotWidth = width - left - right, plotHeight = height - top - bottom;
@@ -600,19 +618,32 @@ async function loadFaultHistory(deviceId) {
     ]));
   } else failed('ping', pingResult.reason);
 
+  let diagnosticNote = '';
   if (diagnosticResult.status === 'fulfilled') {
+    const devices = diagnosticResult.value.items;
+    const sampled = devices.filter(device => device.findings?.length);
+    const noSample = devices.filter(device => !device.findings?.length);
+    // Only devices with a diagnostic sample get rows; the rest collapse into one
+    // line so a mostly-unsampled network does not bury the real findings.
     table('diagnostics', ['对象', '观测时效', '诊断', '依据', '建议', '来源'],
-      diagnosticResult.value.items.flatMap(device => device.findings?.length ? device.findings.map(item => [
+      sampled.flatMap(device => device.findings.map(item => [
         device.device_id, device.stale ? '历史样本（超过 5 分钟）' : localTime(device.sampled_at),
         item.summary, [item.ping_sample_id && `连通性样本 #${item.ping_sample_id}`, item.interface_id && `接口 ${item.interface_id}`,
           item.related_down_interfaces?.length && `关联异常接口 ${item.related_down_interfaces.join('、')}`].filter(Boolean).join('；') || '见最近观测', item.next_steps.join('；'), badge(item.data_source)
-      ]) : [[device.device_id, '未取得诊断样本', '未知', '—', '执行一轮采集后查看', badge(device.data_source)]]));
-  } else failed('diagnostics', diagnosticResult.reason);
+      ])));
+    $('diagnostics-no-sample').hidden = !noSample.length;
+    $('diagnostics-no-sample-summary').textContent = noSample.length ? `其余 ${noSample.length} 台未取得诊断样本（执行一轮采集后查看）` : '';
+    $('diagnostics-no-sample-list').textContent = noSample.map(device => device.device_id).join('、');
+    diagnosticNote = `；${sampled.length} 台有诊断样本、${noSample.length} 台未取得`;
+  } else {
+    failed('diagnostics', diagnosticResult.reason);
+    $('diagnostics-no-sample').hidden = true;
+  }
 
   const label = deviceId || '所有设备';
   const eventCount = eventResult.status === 'fulfilled' ? `${eventResult.value.total} 条告警` : '告警读取失败';
   const pingCount = pingResult.status === 'fulfilled' ? `${pingResult.value.total} 条连通性样本` : '连通性样本读取失败';
-  summary.textContent = `${label}：${eventCount}，${pingCount}；各显示最近最多 30 条。查询失败保持独立状态，不会显示成无记录。`;
+  summary.textContent = `${label}：${eventCount}，${pingCount}${diagnosticNote}；各显示最近最多 30 条。查询失败保持独立状态，不会显示成无记录。`;
 }
 
 function setOptions(select, entries, selectedValue, labelFor) {

@@ -148,7 +148,8 @@ async function main() {
     if (path.endsWith('/interface-addresses')) return reply({items:[{interface_id:'r-0-1:2',
       address:'192.168.1.254',mask:'255.255.255.0',network:'192.168.1.0/24',sampled_at:'2026-10-13T10:00:00Z',data_source:'sample'}]});
     if (path.endsWith('/diagnostics')) return reply({items:[{device_id:'host-1',stale:true,data_source:'sample',
-      findings:[{summary:'本次收到 ICMP 响应',next_steps:['检查历史与来源'],data_source:'sample'}]}]});
+      findings:[{summary:'本次收到 ICMP 响应',next_steps:['检查历史与来源'],data_source:'sample'}]},
+      {device_id:'host-2',stale:false,data_source:'sample',findings:[]}]});
     if (path.endsWith('/traffic/pairs')) return reply({items:[{client_device_id:'host-1',server_device_id:'host-2',
       received_bytes:'2300000',task_count:1,task_ids:['sample-task'],data_source:'sample'}],note:'仅统计成功 iperf3 测试'});
     if (path.endsWith('/config-snapshots')) {
@@ -331,6 +332,10 @@ async function main() {
   assert.equal(countNodes(elements.get('topology-diagram'),'svg'),1);
   assert.match(elements.get('topology-summary').textContent,/1 条采样子网关系/);
   assert.match(elements.get('diagnostics').textContent,/历史样本.*ICMP/);
+  assert.ok(!elements.get('diagnostics').textContent.includes('未取得诊断样本'));
+  assert.equal(elements.get('diagnostics-no-sample').hidden,false);
+  assert.match(elements.get('diagnostics-no-sample-summary').textContent,/其余 1 台未取得诊断样本/);
+  assert.match(elements.get('diagnostics-no-sample-list').textContent,/host-2/);
 
   document.getElementById('config-diff-summary').textContent = '保留比较结果';
   await context.refresh(true);

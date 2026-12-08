@@ -15,6 +15,8 @@ FastAPI + SQLite + 原生网页实现故障、配置、性能、计费和安全�
 
 ## 先选择使用方式
 
+2026-12-08 更新（0.5.1，仅界面与版本号；schema 仍 v5）：配置页拆成“设备 / 接口地址 / 发现 / 路由 / 拓扑与快照”六个分区 tab，支持 `#config/<分区>` 深链与刷新保持当前分区；故障页诊断表只列本轮取得诊断样本的设备，没有样本的设备折叠列出并注明“不代表设备正常”；性能页空图不再画空坐标系、卡片缩高；窄屏导航改为单行横向滚动，宽表在容器超宽时给出左右滑动提示。因静态资源 `?v=` 缓存一年，`index.html` / `alert-detail.html` 与 `/api/v1/health` 的版本同步抬到 0.5.1，新增 `tests/views_nav_smoke.js` 锁定分区切换与回退。数据来源与接口口径不变。
+
 2026-11-30 更新（0.5.0 / schema v5）：安全页把风险记录置顶并支持设备/状态/时间筛选，新增“服务变化记录”和“规则与判定口径”卡片；风险创建、确认、解除写入 `risk_events`（写入方只标 `token`/`local-gateway`/`system`，不是实名），风险详情页显示状态时间线；服务基线与检查增加 `protocol` 字段（当前只支持 TCP），并支持删除基线（`DELETE /api/v1/service-baselines/{设备}/{端口}`）；新增只读 `GET /api/v1/security/policy`。服务变化只记录已登记基线端口在两次检查之间的状态变化，不表示发现未登记的新服务。
 
 2026-11-28 更新（界面与响应安全）：所有响应增加 CSP、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy`、`X-Frame-Options`；静态资源带 `?v=0.4.0` 缓存一年，HTML/API 为 `no-store`，超过 1 KB 的响应启用 gzip。前端改用设计变量、压缩顶栏、表头吸顶与数字右对齐，短时间窗的图表横轴显示到秒；概览页改为仪表盘，同屏显示运行状态、最近 5 条告警与未解除风险，替代原先重复的六个入口卡片。数据来源、扫描覆盖与接口口径不变。
@@ -248,11 +250,17 @@ Python 测试包含 Linux 部署脚本的验证，完整套件在 Linux/WSL 中�
 
 ```bash
 node --check app/web/app.js
+node --check app/web/views.js
 node tests/web_dom_smoke.js
+node tests/views_nav_smoke.js
 node --check app/web/alert-detail.js
 node tests/alert_detail_dom_smoke.js
 node tests/auth_dom_smoke.js
+node tests/request_timeout_smoke.js
 ```
+
+`views_nav_smoke.js` 用最小 DOM 桩加载 `views.js`，覆盖七个分区切换、`#config/<分区>` 深链、未知哈希回退；
+`web_dom_smoke.js` 覆盖各分区渲染与写操作。两者都不依赖浏览器。
 
 ## 目录
 
