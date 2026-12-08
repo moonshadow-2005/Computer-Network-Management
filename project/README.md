@@ -125,6 +125,28 @@ local 模式不会自动执行 ping、SNMP、端口检查或 iperf3，即使本�
 
 本地演示先选择 `sample-host-1` 和 `sample-router:1`；快照比较选择 `sample-router`。完整操作和预期结果见[使用说明](docs/使用说明.md)。
 
+## Agent 只读接口（nmsctl）
+
+[`tools/nmsctl.py`](tools/nmsctl.py) 是给 agent 或自动化脚本读取现有 GET 数据的只读命令行客户端，只复用页面已在用的查询接口，不新增服务端接口。demo 模式启动服务后即可使用，无需管理令牌；默认连接 `http://127.0.0.1:8011`（可用 `NMS_URL` 指向其他地址），`NMS_TIMEOUT` 默认 10 秒。以下命令都在 `project` 目录内运行：
+
+```powershell
+py -3.14 tools\nmsctl.py --help
+```
+
+```bash
+python3 tools/nmsctl.py --help
+```
+
+```bash
+python3 tools/nmsctl.py health
+python3 tools/nmsctl.py brief --since 24h
+python3 tools/nmsctl.py export traffic --interface sample-router:1 --from 2026-11-01T00:00:00+08:00 --to 2026-11-01T01:00:00+08:00 --out traffic.csv
+```
+
+只读边界由 CLI 结构保证：命令表中没有确认、保存、采集、端口检查、iperf3 测试等写命令，也没有通用 `api` 透传；不提供 MCP、SSE 或审计留痕；不读取、不打印 `NMS_API_TOKEN`。这些写操作仍在网页完成，例如【故障管理 → 告警、确认与恢复】【安全管理 → 服务基线】【运行与采集 → 执行一轮只读采集】。
+
+输出信封、分页的 `has_more` 与退出码 0–7 等细节见 [Agent 技能说明](skills/nms/SKILL.md)，agent 侧的数据可信口径也在该文。
+
 ## 真实环境 live：访问与启动
 
 ### 方式 A：访问已有 DEV
