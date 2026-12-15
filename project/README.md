@@ -11,9 +11,12 @@ FastAPI + SQLite + 原生网页实现故障、配置、性能、计费和安全�
 - [架构、代码模块和当前限制](docs/架构与模块说明.md)
 - [实验环境与配置](docs/实验环境配置.md)
 - [API 和数据合同](接口与数据合同.md)
+- [Agent 只读 CLI 与技能文档](skills/nms/SKILL.md)
 - [Linux 离线部署](deploy/README.md)
 
 ## 先选择使用方式
+
+2026-12-15 更新（0.6.0，新增只读 agent 接口；schema 仍 v5）：新增 `tools/nmsctl.py` 与 `skills/nms/SKILL.md`，提供 37 条只读命令、`brief`/`risk` 复合查询与 JSON/CSV 输出；只复用现有 GET，不新增服务端接口，不读取管理令牌，也不提供确认、保存、采集、探测或 iperf3 写命令。确认、保存、采集、测速仍在网页完成。新增 `tests/test_nmsctl.py` 16 项用例，Python 基线合计 148 项。
 
 2026-12-08 更新（0.6.0，写接口限流；schema 仍 v5）：管理令牌校验之后，七类写请求（告警确认、风险确认、基线保存/删除、端口探测、iperf3、采集、限流配置）按“范围 + 令牌”做滑动窗口计数，默认分别为每分钟 30、30、20、6、6、6、10 次，可逐类启用并调整次数与窗口；超限返回 `429`、`error.code=RATE_LIMITED` 和 `Retry-After`。配置保存在数据库 `metadata`，运维页新增“写操作限流”卡片，计数在内存、重启或更换令牌后清零。`?v=` 与 `/api/v1/health` 的版本同步抬到 0.6.0，新增 `tests/test_write_limits.py` 并在 DOM 冒烟里覆盖配置保存。限流只降低误操作与暴力重试的影响，不证明令牌本身安全，也不替代网络层访问控制。
 
@@ -270,7 +273,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-Python 测试包含 Linux 部署脚本的验证，完整套件在 Linux/WSL 中运行。安装 Node.js 的开发环境还可运行前端交互检查：
+Python 测试包含 Linux 部署脚本的验证，完整套件在 Linux/WSL 中运行；当前基线 148 项（含 `nmsctl` 16 项）。安装 Node.js 的开发环境还可运行前端交互检查：
 
 ```bash
 node --check app/web/app.js
