@@ -1,32 +1,39 @@
 // Hash navigation retains unsaved forms and manual authorization in this document.
 (() => {
-  const views = ['overview','fault','config','performance','accounting','security','operations'];
-  const titles = ['概览','故障管理','配置管理','性能管理','计费管理','安全管理','运行与采集'];
-  // The config panel keeps its sections in tabs so a phone does not need to
-  // scroll past six stacked tables. "#config/routes" opens the routes tab.
-  const configTabs = ['devices','interfaces','addresses','discovery','routes','topology'];
-  function showConfigTab(requested) {
-    const activeTab = configTabs.includes(requested) ? requested : configTabs[0];
-    for (const name of configTabs) $('config-tab-' + name).hidden = name !== activeTab;
-    for (const link of document.querySelectorAll('.subnav a')) {
-      if (link.getAttribute('data-config-tab') === activeTab) link.setAttribute('aria-current','page');
-      else link.removeAttribute('aria-current');
-    }
+  const titles = new Map([
+    ['overview','概览'], ['fault','故障管理'], ['config','配置管理'], ['performance','性能管理'],
+    ['accounting','计费管理'], ['security','安全管理'], ['operations','运行与采集']
+  ]);
+  const primary = document.querySelectorAll('.app-bar nav a');
+  const secondary = [...document.querySelectorAll('.subnav a')];
+  function indicate(link, selected) {
+    if (selected) link.setAttribute('aria-current','page');
+    else link.removeAttribute('aria-current');
   }
   function navigate() {
-    const [requested, tab] = location.hash.slice(1).split('/');
-    const active = views.includes(requested) ? requested : 'overview';
-    // Panel ids are prefixed so a "#security" URL has no matching element and
-    // the browser does not scroll before navigate() positions the view.
-    for (const id of views) $('view-' + id).hidden = id !== active;
-    for (const link of document.querySelectorAll('nav a')) {
-      if (link.hash === '#' + active) link.setAttribute('aria-current','page');
-      else link.removeAttribute('aria-current');
+    const requested = location.hash.slice(1).split('/')[0];
+    const view = titles.has(requested) ? requested : 'overview';
+    // Only links declared in this page can select a panel. The first link in
+    // each menu is both the default and the fallback for an unknown subpage.
+    const menu = secondary.filter(link => link.hash.startsWith('#' + view + '/'));
+    const selected = menu.find(link => link.hash === location.hash) || menu[0];
+    for (const id of titles.keys()) $('view-' + id).hidden = id !== view;
+    for (const link of primary) indicate(link, link.hash === '#' + view);
+    for (const link of secondary) {
+      indicate(link, link === selected);
+      $(link.getAttribute('aria-controls')).hidden = link !== selected;
     }
-    if ($('page-title')) $('page-title').textContent = active === 'overview' ? '网络概览' : titles[views.indexOf(active)];
-    document.title = `${titles[views.indexOf(active)]} · 第 2 组网络管理`;
-    if (active === 'config') showConfigTab(tab);
-    if (active === 'fault' && tab === 'observations') $('observation-panel').open = true;
+    if (view === 'accounting') {
+      const pairs = selected.hash === '#accounting/pairs';
+      for (const field of ['traffic-interface', 'traffic-direction']) {
+        $(field + '-field').hidden = pairs;
+        $(field).disabled = pairs;
+      }
+    }
+    if (view === 'operations') $('admin-access').hidden = selected.hash === '#operations/runs';
+    const title = titles.get(view);
+    $('page-title').textContent = view === 'overview' ? '网络概览' : title;
+    document.title = [selected?.textContent.trim(), title, '第 2 组网络管理'].filter(Boolean).join(' · ');
     window.scrollTo(0,0);
   }
   window.addEventListener('hashchange', navigate);

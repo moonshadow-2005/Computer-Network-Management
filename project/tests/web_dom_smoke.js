@@ -505,6 +505,15 @@ async function main() {
   assert.equal(elements.get('traffic-result').textContent,currentReport);
   assert.equal(elements.get('traffic-csv').href,currentCsv);
   assert.equal(elements.get('pair-traffic-csv').href,currentPairCsv);
+  // The pair report only requires a time range, even with no usable interface.
+  elements.get('traffic-interface').disabled = true;
+  state.trafficRequest = null;
+  await elements.get('traffic-form').handlers.submit({preventDefault() {}});
+  assert.equal(state.trafficRequest, null);
+  assert.equal(elements.get('traffic-csv').hidden, true);
+  assert.equal(elements.get('pair-traffic-csv').hidden, false);
+  assert.match(elements.get('pair-traffic').textContent, /host-1 → host-2/);
+  elements.get('traffic-interface').disabled = false;
   document.getElementById('traffic-from').value = 'invalid';
   await elements.get('traffic-form').handlers.submit({preventDefault() {}});
   assert.match(elements.get('traffic-result').textContent, /请填写有效/);
@@ -574,12 +583,12 @@ async function main() {
 
   document.getElementById('risk-id').value = '0';
   await elements.get('ack-risk').handlers.click();
-  assert.match(elements.get('security-result').textContent, /请填写有效的风险编号/);
+  assert.match(elements.get('risk-ack-result').textContent, /请填写有效的风险编号/);
   assert.equal(state.securityRequests.length, 3);
   document.getElementById('risk-id').value = '5';
   await elements.get('ack-risk').handlers.click();
   assert.deepEqual(state.securityRequests[3], {path:'/api/v1/risks/5/acknowledge', method:'POST', token:'test-token'});
-  assert.match(elements.get('security-result').textContent, /风险 #5：已确认/);
+  assert.match(elements.get('risk-ack-result').textContent, /风险 #5：已确认/);
 
   document.getElementById('iperf-client').value = 'host-1';
   document.getElementById('iperf-server').value = 'host-2';

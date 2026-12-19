@@ -116,6 +116,7 @@ async function main() {
     interface_context:{description:'virbr0'}, alarm_state:'observation', alarm_reason:'未核实接口是否承载业务'});
   await settle();
   assert.equal(observed.get('detail-title').textContent, '观察记录 #43');
+  assert.equal(observed.get('back-home').href, '/#fault/observations');
   assert.match(observed.get('detail-fields').textContent, /未核实接口是否承载业务.*virbr0/);
   assert.doesNotMatch(observed.get('detail-fields').textContent, /故障告警|持续中/);
   observed.get('detail-token').value = 'sample';
@@ -127,6 +128,7 @@ async function main() {
   observed.state.fixture.alarm_reason = '接口状态已恢复';
   await observed.get('detail-refresh').handlers.click();
   assert.equal(observed.get('detail-title').textContent, '已恢复 #43');
+  assert.equal(observed.get('back-home').href, '/#fault/history');
   assert.match(observed.get('detail-fields').textContent, /接口状态已恢复/);
   for (const fixture of [{alarm_state:undefined},{data_source:'sample'}]) {
     const uncertain = page('/events/44', fixture);

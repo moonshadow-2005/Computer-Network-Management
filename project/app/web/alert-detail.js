@@ -101,10 +101,12 @@ function updateAck() {
   $('detail-ack').textContent = record?.state === 'resolved' ? '风险已解除'
     : acknowledged ? '已知悉' : '确认知悉';
 }
-function eventLabel(item) {
-  if (item.state === 'recovered' || item.alarm_state === 'recovered') return '已恢复';
-  if (item.state === 'active' && item.alarm_state === 'confirmed' && item.data_source === 'live') return '故障告警';
-  return '观察记录';
+function eventSection(item) {
+  if (item.state === 'recovered' || item.alarm_state === 'recovered')
+    return {label: '已恢复', href: '/#fault/history'};
+  if (item.state === 'active' && item.alarm_state === 'confirmed' && item.data_source === 'live')
+    return {label: '故障告警', href: '/#fault'};
+  return {label: '观察记录', href: '/#fault/observations'};
 }
 function riskLabel(item) {
   if (item.state === 'resolved') return '已解除';
@@ -114,7 +116,8 @@ function riskLabel(item) {
   return '待核实';
 }
 function renderRecord(item) {
-  const label = isEvent ? eventLabel(item) : riskLabel(item);
+  const {label, href} = isEvent ? eventSection(item) : {label: riskLabel(item), href: '/#security'};
+  $('back-home').href = href;
   document.title = `${label} #${recordId} · 第 2 组网络管理`;
   $('detail-title').textContent = `${label} #${recordId}`;
   $('detail-subtitle').textContent = `${item.device_id} · ${named(isEvent ? item.type : item.rule_id)}`;

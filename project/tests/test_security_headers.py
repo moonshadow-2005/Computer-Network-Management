@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import replace
+from html import escape
 
 from httpx import ASGITransport, AsyncClient
 
@@ -39,10 +40,17 @@ def test_security_headers_cache_and_compression(tmp_path):
                 assert len(ids) == len(set(ids))
                 assert {"view-overview", "machine-topology", "machine-list", "dash-risks",
                         "dash-events", "config-tab-topology", "topology-detail"} <= set(ids)
-                for asset in ("auth.js", "topology.js", "app.js", "views.js", "style.css"):
-                    url = f"/static/{asset}?v={version}"
-                    assert f'"{url}"' in page.text
-                    assert (await client.get(url)).status_code == 200
+                missing = await client.get("/events/999999")
+                assert missing.status_code == 404
+                assert missing.headers["x-content-type-options"] == "nosniff"
+                for document, assets in (
+                    (page, ("auth.js", "topology.js", "app.js", "views.js", "style.css")),
+                    (missing, ("auth.js", "alert-detail.js", "style.css")),
+                ):
+                    for asset in assets:
+                        url = f"/static/{asset}?v={version}&ui=2"
+                        assert f'"{escape(url)}"' in document.text
+                        assert (await client.get(url)).status_code == 200
 
                 static = await client.get("/static/app.js")
                 assert static.headers["cache-control"] == "public, max-age=31536000, immutable"
@@ -52,10 +60,6 @@ def test_security_headers_cache_and_compression(tmp_path):
                 assert compressed.headers.get("content-encoding") == "gzip"
                 # httpx decodes the body, so the asset must still be intact.
                 assert "function table(" in compressed.text
-
-                missing = await client.get("/events/999999")
-                assert missing.status_code == 404
-                assert missing.headers["x-content-type-options"] == "nosniff"
 
                 icon = await client.get("/favicon.ico")
                 assert icon.status_code == 204

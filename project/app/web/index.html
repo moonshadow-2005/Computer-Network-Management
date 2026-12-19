@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.6.2">
-  <script defer src="/static/auth.js?v=0.6.2"></script>
-  <script defer src="/static/topology.js?v=0.6.2"></script>
-  <script defer src="/static/app.js?v=0.6.2"></script>
-  <script defer src="/static/views.js?v=0.6.2"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.6.2&amp;ui=2">
+  <script defer src="/static/auth.js?v=0.6.2&amp;ui=2"></script>
+  <script defer src="/static/topology.js?v=0.6.2&amp;ui=2"></script>
+  <script defer src="/static/app.js?v=0.6.2&amp;ui=2"></script>
+  <script defer src="/static/views.js?v=0.6.2&amp;ui=2"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -85,7 +85,7 @@
       <div class="dash-grid">
         <article class="dash-card"><h3>当前故障 <a class="dash-more" href="#fault">全部记录 →</a></h3><div class="dash-list" id="dash-events"><p class="dash-empty">正在核对告警…</p></div></article>
         <article class="dash-card"><h3>安全跟进 <a class="dash-more" href="#security">安全管理 →</a></h3><div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div><p id="risk-count-note" class="footer-note"></p></article>
-        <article class="dash-card dash-status"><h3>运行状态 <a class="dash-more" href="#operations">运行记录 →</a></h3><dl class="dash-facts" id="dash-status"></dl></article>
+        <article class="dash-card dash-status"><h3>运行状态 <a class="dash-more" href="#operations/runs">运行记录 →</a></h3><dl class="dash-facts" id="dash-status"></dl></article>
       </div>
       <details class="getting-started"><summary>如何理解网络状态？</summary>
         <div class="quick-guide">
@@ -96,57 +96,87 @@
       </details>
     </section>
     <section id="view-fault" class="panel" hidden>
-      <div class="section-head"><h2>故障管理</h2><p>只对有近期连续证据的故障告警。点击记录可以核对原始样本，确认知悉不会清除故障。</p></div>
+      <nav class="subnav" aria-label="故障分区">
+        <a href="#fault/current" aria-controls="fault-tab-current"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 15V9a7 7 0 0 1 14 0v6l2 3H3l2-3M10 21h4"/></svg>当前故障</a>
+        <a href="#fault/observations" aria-controls="fault-tab-observations"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -4 22 12Q12 28 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0"/></svg>观察记录</a>
+        <a href="#fault/history" aria-controls="fault-tab-history"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>恢复历史</a>
+        <a href="#fault/diagnostics" aria-controls="fault-tab-diagnostics"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>故障诊断</a>
+        <a href="#fault/ping" aria-controls="fault-tab-ping"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 15l4-5 3 3 6-8"/></svg>连通样本</a>
+      </nav>
       <div class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
       <p id="fault-filter-summary" class="footer-note" role="status">正在读取故障与连通性历史…</p>
-      <h3>当前故障 <span id="confirmed-total" class="total"></span></h3>
-      <div id="events" class="table-wrap"></div>
-      <details id="observation-panel"><summary>观察记录 <span id="observation-total" class="total"></span></summary>
+      <div id="fault-tab-current" class="subpage">
+        <h3>当前故障 <span id="confirmed-total" class="total"></span></h3>
+        <p class="footer-note">只列有近期连续样本支持的故障。确认知悉后，系统仍会根据后续观测判断是否恢复。</p>
+        <div id="events" class="table-wrap"></div>
+      </div>
+      <div id="fault-tab-observations" class="subpage" hidden>
+        <h3>观察记录 <span id="observation-total" class="total"></span></h3>
         <p class="footer-note">这里保留无课程网段关联的虚拟接口和证据不足的记录。未计入当前告警。</p>
-        <div id="event-observations" class="table-wrap"></div></details>
-      <details><summary>恢复历史 <span id="history-total" class="total"></span></summary><div id="event-history" class="table-wrap"></div></details>
-      <details><summary>最近的连通性样本</summary><div id="ping" class="table-wrap"></div></details>
-      <h3>诊断依据与排查建议</h3>
-      <p class="footer-note">只列出本轮取得诊断样本的设备；历史数据与未确认根因会单独说明。没有样本的设备收在下方折叠项里，不代表设备正常。</p>
-      <div id="diagnostics" class="table-wrap"></div>
-      <details id="diagnostics-no-sample" hidden>
-        <summary id="diagnostics-no-sample-summary">其余设备未取得诊断样本</summary>
-        <p id="diagnostics-no-sample-list" class="footer-note"></p>
-      </details>
+        <div id="event-observations" class="table-wrap"></div>
+      </div>
+      <div id="fault-tab-history" class="subpage" hidden>
+        <h3>恢复历史 <span id="history-total" class="total"></span></h3>
+        <div id="event-history" class="table-wrap"></div>
+      </div>
+      <div id="fault-tab-diagnostics" class="subpage" hidden>
+        <h3>诊断依据与排查建议</h3>
+        <p class="footer-note">诊断基于已有样本。缺少样本的设备单独列出，关联线索仅供排查。</p>
+        <div id="diagnostics" class="table-wrap"></div>
+        <details id="diagnostics-no-sample" hidden>
+          <summary id="diagnostics-no-sample-summary">其余设备未取得诊断样本</summary>
+          <p id="diagnostics-no-sample-list" class="footer-note"></p>
+        </details>
+      </div>
+      <div id="fault-tab-ping" class="subpage" hidden>
+        <h3>最近的连通性样本</h3>
+        <div id="ping" class="table-wrap"></div>
+      </div>
     </section>
     <section id="view-config" class="panel" hidden>
-      <div class="section-head"><h2>配置管理</h2><p>按机器查看管理地址和测试角色，历史记录保留原登记标识。</p></div>
       <nav class="subnav" aria-label="配置分区">
-        <a href="#config/devices" data-config-tab="devices">设备</a>
-        <a href="#config/interfaces" data-config-tab="interfaces">接口</a>
-        <a href="#config/addresses" data-config-tab="addresses">地址</a>
-        <a href="#config/discovery" data-config-tab="discovery">地址发现</a>
-        <a href="#config/routes" data-config-tab="routes">路由</a>
-        <a href="#config/topology" data-config-tab="topology">拓扑与快照</a>
+        <a href="#config/devices" aria-controls="config-tab-devices" data-config-tab="devices"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM6 7h2M6 17h2"/></svg>设备</a>
+        <a href="#config/interfaces" aria-controls="config-tab-interfaces" data-config-tab="interfaces"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3v5M16 3v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3"/></svg>接口</a>
+        <a href="#config/addresses" aria-controls="config-tab-addresses" data-config-tab="addresses"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 10c0 6-9 12-9 12S3 16 3 10a9 9 0 0 1 18 0ZM15 10a3 3 0 1 1-6 0a3 3 0 1 1 6 0"/></svg>IP 地址</a>
+        <a href="#config/discovery" aria-controls="config-tab-discovery" data-config-tab="discovery"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0ZM15 15l6 6M7 10h6M10 7v6"/></svg>地址发现</a>
+        <a href="#config/routes" aria-controls="config-tab-routes" data-config-tab="routes"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h17l-4-4M20 6l-4 4M21 18H4l4 4M4 18l4-4"/></svg>路由</a>
+        <a href="#config/topology" aria-controls="config-tab-topology" data-config-tab="topology"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4"/></svg>逻辑拓扑</a>
+        <a href="#config/snapshots" aria-controls="config-tab-snapshots" data-config-tab="snapshots"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3h12v14H8zM4 7v14h12M11 8h6M11 12h4"/></svg>配置快照</a>
       </nav>
-      <div class="config-tab" id="config-tab-devices">
-        <div class="reading-tip"><strong>为什么地址比机器多？</strong> 一台机器可以有多个接口和 IP。这里保留管理地址登记，概览按已核对的身份合并为机器；“测试主机”是测试角色，也可能是同一台路由器。</div>
-        <h3>管理地址与机器归属</h3><div id="devices" class="table-wrap"></div>
+      <div id="config-tab-devices" class="subpage config-tab">
+        <h3>管理地址与机器归属</h3>
+        <p class="footer-note">一台机器可以有多个管理地址。概览合并显示同一台机器，这里保留每条登记和测试角色。</p>
+        <div id="devices" class="table-wrap"></div>
       </div>
-      <div class="config-tab" id="config-tab-interfaces" hidden>
-        <h3>接口</h3><div id="interfaces" class="table-wrap"></div>
+      <div id="config-tab-interfaces" class="subpage config-tab" hidden>
+        <h3>接口状态</h3><div id="interfaces" class="table-wrap"></div>
       </div>
-      <div class="config-tab" id="config-tab-addresses" hidden>
+      <div id="config-tab-addresses" class="subpage config-tab" hidden>
         <h3>接口 IP 与掩码</h3>
-        <p class="footer-note">默认展示各设备最近一次地址发现中的记录。下方状态表标明失败或不完整；没有记录不代表没有 IP。历史记录请展开单独查询。</p>
+        <p class="footer-note">默认显示最近一轮地址表。没有记录时请核对<a href="#config/discovery">地址发现状态</a>。</p>
         <div id="interface-addresses" class="table-wrap"></div>
         <details id="address-history-panel"><summary>查询历史地址记录（按设备分页）</summary>
           <div class="form-row"><label>设备 <select id="address-history-device"></select></label><button id="address-history-refresh" type="button">查询历史</button></div>
           <div id="address-history" class="table-wrap"></div><div class="pager"><button id="address-prev">上一页</button><span id="address-position" role="status"></span><button id="address-next">下一页</button></div>
         </details>
       </div>
-      <div class="config-tab" id="config-tab-discovery" hidden>
+      <div id="config-tab-discovery" class="subpage config-tab" hidden>
         <h3>最近地址发现状态</h3><div id="network-discoveries" class="table-wrap"></div>
       </div>
-      <div class="config-tab" id="config-tab-routes" hidden>
+      <div id="config-tab-routes" class="subpage config-tab" hidden>
         <h3>最近保留的路由</h3><p class="footer-note">路由保留最后一次成功完整遍历结果，接口保留最近观测；请核对每行时间，页面刷新不代表设备刚被采样。</p><div id="routes" class="table-wrap"></div>
       </div>
-      <div class="config-tab" id="config-tab-topology" hidden>
+      <div id="config-tab-topology" class="subpage config-tab" hidden>
+        <h3>接口与子网关系</h3>
+        <p id="topology-summary" class="footer-note"></p>
+        <div id="topology-diagram" class="machine-diagram"></div>
+        <div id="topology-detail" class="machine-detail"></div>
+        <details><summary>查看连接依据与身份候选</summary>
+          <div id="topology-edges" class="table-wrap"></div>
+          <p id="identity-candidates" class="footer-note"></p>
+        </details>
+      </div>
+      <div id="config-tab-snapshots" class="subpage config-tab" hidden>
         <h3>配置快照比较</h3>
         <form id="config-diff-form" class="form-row">
           <label>设备 <select id="config-diff-device" required></select></label>
@@ -157,128 +187,180 @@
         <p id="config-diff-note" class="footer-note" role="status">正在读取配置快照…</p>
         <div id="config-diff-summary" class="result" aria-live="polite"></div>
         <div id="config-diff-changes" class="table-wrap"></div>
-        <details><summary>逻辑拓扑与快照</summary><p id="topology-summary"></p>
-          <div id="topology-diagram" class="machine-diagram"></div>
-          <div id="topology-detail" class="machine-detail"></div>
-          <div id="topology-edges" class="table-wrap"></div>
-          <p id="identity-candidates" class="footer-note"></p>
-          <h3>快照记录</h3><div id="snapshots" class="table-wrap"></div></details>
+        <details><summary>快照记录</summary><div id="snapshots" class="table-wrap"></div></details>
       </div>
     </section>
     <section id="view-performance" class="panel" hidden>
-      <div class="section-head"><h2>性能管理</h2><p>展示端到端 RTT、丢包和接口方向速率历史；无效采样保留在表格中但不连入趋势线。接口方向速率使用有效的相邻 64 位字节计数样本计算，参考速率未知时利用率留空。</p></div>
-      <div class="reading-tip"><strong>怎么看这页？</strong> 时延越低，往返越快；丢包越少，通信越稳定。曲线断开表示这段数据缺失、过期或无效，不表示速率为零。下方测速会产生测试流量，结果只反映这次限定条件。</div>
-      <h3>端到端时延与丢包趋势</h3>
-      <div class="form-row">
-        <label>测试主机 <select id="ping-trend-device"></select></label>
+      <nav class="subnav" aria-label="性能分区">
+        <a href="#performance/latency" aria-controls="performance-tab-latency"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>时延与丢包</a>
+        <a href="#performance/rates" aria-controls="performance-tab-rates"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 20V4M3 20h18M7 15l4-5 3 3 6-8M15 5h5v5"/></svg>接口速率</a>
+        <a href="#performance/iperf" aria-controls="performance-tab-iperf"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>网络测速</a>
+      </nav>
+      <div id="performance-tab-latency" class="subpage">
+        <h3>端到端时延与丢包趋势</h3>
+        <p class="footer-note">往返时延越短、丢包率越低，连接通常越稳定。曲线断开表示缺少有效样本。</p>
+        <div class="form-row">
+          <label>测试主机 <select id="ping-trend-device"></select></label>
+        </div>
+        <p id="ping-trend-summary" class="footer-note" role="status">正在读取 ping 历史…</p>
+        <div class="chart-grid">
+          <section class="chart-card"><h4>往返时延（ms）</h4><div id="ping-rtt-chart"></div></section>
+          <section class="chart-card"><h4>丢包率（%）</h4><div id="ping-loss-chart"></div></section>
+        </div>
+        <details><summary>端到端样本明细</summary><div id="ping-trend-history" class="table-wrap"></div></details>
       </div>
-      <p id="ping-trend-summary" class="footer-note" role="status">正在读取 ping 历史…</p>
-      <div class="chart-grid">
-        <section class="chart-card"><h4>往返时延（ms）</h4><div id="ping-rtt-chart"></div></section>
-        <section class="chart-card"><h4>丢包率（%）</h4><div id="ping-loss-chart"></div></section>
+      <div id="performance-tab-rates" class="subpage" hidden>
+        <h3>接口方向速率趋势</h3>
+        <div class="form-row">
+          <label>接口 <select id="metric-trend-interface"></select></label>
+        </div>
+        <p class="footer-note">速率根据相邻的字节计数计算。曲线中断表示缺少有效样本，不能按零速率解读。</p>
+        <p id="metric-trend-summary" class="footer-note" role="status">正在读取接口速率历史…</p>
+        <section class="chart-card"><h4>入方向与出方向（bit/s）</h4><div id="metric-rate-chart"></div></section>
+        <details><summary>接口速率样本明细</summary><div id="metrics" class="table-wrap"></div></details>
       </div>
-      <details><summary>端到端样本明细</summary><div id="ping-trend-history" class="table-wrap"></div></details>
-      <h3>接口方向速率趋势</h3>
-      <div class="form-row">
-        <label>接口 <select id="metric-trend-interface"></select></label>
+      <div id="performance-tab-iperf" class="subpage" hidden>
+        <h3>受控 iperf3 测试</h3>
+        <p class="footer-note">手动开始测试会产生限定流量。结果只代表本次测试条件下的吞吐量。</p>
+        <p id="iperf-availability" class="footer-note" role="status">正在检查真实吞吐量测试是否已启用…</p>
+        <form id="iperf-form" class="form-row">
+          <label>客户端 <select id="iperf-client"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
+          <label>服务端 <select id="iperf-server"><option value="host-2">子网 2 主机</option><option value="host-1">子网 1 主机</option><option value="host-3">子网 3 主机</option></select></label>
+          <button id="iperf-start" type="submit" disabled>开始 2 秒 / 10 Mbit/s 测试</button>
+        </form>
+        <p id="iperf-result" role="status"></p><div id="tasks" class="table-wrap"></div>
       </div>
-      <p class="footer-note">初次打开优先选择运行中的非回环、非虚拟候选接口；这只是便于观察的默认值，具体业务接口请按拓扑核对。</p>
-      <p id="metric-trend-summary" class="footer-note" role="status">正在读取接口速率历史…</p>
-      <section class="chart-card"><h4>入方向与出方向（bit/s）</h4><div id="metric-rate-chart"></div></section>
-      <details><summary>接口速率样本明细</summary><div id="metrics" class="table-wrap"></div></details>
-      <h3>受控 iperf3 测试</h3>
-      <p id="iperf-availability" class="footer-note" role="status">正在检查真实吞吐量测试是否已启用…</p>
-      <form id="iperf-form" class="form-row">
-        <label>客户端 <select id="iperf-client"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
-        <label>服务端 <select id="iperf-server"><option value="host-2">子网 2 主机</option><option value="host-1">子网 1 主机</option><option value="host-3">子网 3 主机</option></select></label>
-        <button id="iperf-start" type="submit" disabled>开始 2 秒 / 10 Mbit/s 测试</button>
-      </form>
-      <p id="iperf-result" role="status"></p><div id="tasks" class="table-wrap"></div>
     </section>
     <section id="view-accounting" class="panel" hidden>
-      <div class="section-head"><h2>计费管理</h2><p>当前实现接口方向流量统计，完整性和缺口与结果一起显示。</p></div>
+      <nav class="subnav" aria-label="计费分区">
+        <a href="#accounting/interfaces" aria-controls="accounting-tab-interfaces"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19V9M12 19V4M19 19v-6"/></svg>接口流量</a>
+        <a href="#accounting/pairs" aria-controls="accounting-tab-pairs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h7v6H2zM15 14h7v6h-7zM9 7h9v4M15 17H6v-4"/></svg>网元对流量</a>
+      </nav>
       <div class="form-row"><button id="traffic-15m" class="secondary" type="button">最近 15 分钟</button><button id="traffic-1h" class="secondary" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
       <form id="traffic-form" class="form-row">
-        <label>接口 <select id="traffic-interface" required><option value="">先等待接口采样</option></select></label>
-        <label>方向 <select id="traffic-direction"><option value="both">入方向与出方向</option><option value="in">仅入方向</option><option value="out">仅出方向</option></select></label>
+        <label id="traffic-interface-field">接口 <select id="traffic-interface" required><option value="">先等待接口采样</option></select></label>
+        <label id="traffic-direction-field">方向 <select id="traffic-direction"><option value="both">入方向与出方向</option><option value="in">仅入方向</option><option value="out">仅出方向</option></select></label>
         <label>起始（北京时间） <input id="traffic-from" type="datetime-local" step="1" required></label>
         <label>结束（北京时间） <input id="traffic-to" type="datetime-local" step="1" required></label>
         <button type="submit">统计流量</button>
       </form>
-      <div id="traffic-result" class="result">请选择接口和时间范围。</div>
-      <a id="traffic-csv" hidden>下载相同窗口的 CSV</a>
-      <h3>受控测试的网元对传输量</h3>
-      <p id="pair-traffic-note" class="footer-note">点击“统计流量”后，按同一时间窗统计成功 iperf3 任务；只包含测试传输量。</p>
-      <div id="pair-traffic" class="table-wrap"></div>
-      <a id="pair-traffic-csv" hidden>下载网元对测试传输 CSV</a>
+      <div id="accounting-tab-interfaces" class="subpage">
+        <h3>接口方向流量</h3>
+        <div id="traffic-result" class="result">请选择接口和时间范围。</div>
+        <a id="traffic-csv" hidden>下载相同窗口的 CSV</a>
+      </div>
+      <div id="accounting-tab-pairs" class="subpage" hidden>
+        <h3>受控测试的网元对传输量</h3>
+        <p class="footer-note">仅汇总所选时段内成功的 iperf3 测试传输。此项与接口和方向无关。</p>
+        <p id="pair-traffic-note" class="footer-note">点击“统计流量”后，按同一时间窗统计成功 iperf3 任务；只包含测试传输量。</p>
+        <div id="pair-traffic" class="table-wrap"></div>
+        <a id="pair-traffic-csv" hidden>下载网元对测试传输 CSV</a>
+      </div>
     </section>
     <section id="view-security" class="panel" hidden>
-      <div class="section-head"><h2>安全管理</h2><p>先看风险线索与状态变化，再看扫描记录和端口检查。风险记录只是观测线索，不代表已验证漏洞或入侵。</p></div>
-      <div class="reading-tip"><strong>先看范围，再看结论。</strong> 被动监听是在观察有没有来源持续探测 DEV；主动端口检查是我们检查指定服务。风险记录是排查线索，不能直接认定已经被入侵。</div>
-      <h3>风险记录</h3>
-      <div id="risk-groups" class="risk-groups"></div>
-      <div class="form-row">
-        <label>状态 <select id="risk-filter-state"><option value="">全部（含已解除）</option><option value="open">待处理</option><option value="acknowledged">已确认</option><option value="resolved">已解除</option></select></label>
-        <label>设备 <select id="risk-filter-device"><option value="">全部设备</option></select></label>
-        <label>开始（北京时间） <input id="risk-filter-from" type="datetime-local"></label>
-        <label>结束（北京时间） <input id="risk-filter-to" type="datetime-local"></label>
-        <button id="risk-filter-apply" type="button">应用筛选</button>
-        <button id="risk-filter-reset" type="button" class="secondary">清除筛选</button>
+      <nav class="subnav" aria-label="安全分区">
+        <a href="#security/risks" aria-controls="security-tab-risks"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l9 4v6q0 6-9 10-9-4-9-10V6zM12 7v5M12 16v.1"/></svg>风险记录</a>
+        <a href="#security/scans" aria-controls="security-tab-scans"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9M17 12a5 5 0 1 1-5-5M12 12l9-9"/></svg>扫描监测</a>
+        <a href="#security/baselines" aria-controls="security-tab-baselines"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h9M17 6h4M3 18h4M12 18h9M17 6a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0ZM12 18a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0"/></svg>服务基线</a>
+        <a href="#security/checks" aria-controls="security-tab-checks"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 14l3 3 5-6"/></svg>检查记录</a>
+        <a href="#security/changes" aria-controls="security-tab-changes"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h13l-4-4M16 7l-4 4M21 17H8l4 4M8 17l4-4"/></svg>服务变化</a>
+        <a href="#security/rules" aria-controls="security-tab-rules"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6q2 0 2 2v15q0-2-2-2H4zM20 4h-6q-2 0-2 2v15q0-2 2-2h6z"/></svg>判定规则</a>
+      </nav>
+      <div id="security-tab-risks" class="subpage">
+        <h3>风险记录</h3>
+        <div id="risk-groups" class="risk-groups"></div>
+        <div class="form-row">
+          <label>状态 <select id="risk-filter-state"><option value="">全部（含已解除）</option><option value="open">待处理</option><option value="acknowledged">已确认</option><option value="resolved">已解除</option></select></label>
+          <label>设备 <select id="risk-filter-device"><option value="">全部设备</option></select></label>
+          <label>开始（北京时间） <input id="risk-filter-from" type="datetime-local"></label>
+          <label>结束（北京时间） <input id="risk-filter-to" type="datetime-local"></label>
+          <button id="risk-filter-apply" type="button">应用筛选</button>
+          <button id="risk-filter-reset" type="button" class="secondary">清除筛选</button>
+        </div>
+        <p id="risk-filter-note" class="footer-note" role="status">默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。</p>
+        <div id="risks" class="table-wrap"></div>
+        <details><summary>按编号快速确认（也可进入风险详情确认）</summary><div class="form-row"><label>风险编号 <input id="risk-id" type="number" min="1" placeholder="查看风险表中的编号"></label>
+          <button id="ack-risk" type="button">确认已知悉</button></div><p id="risk-ack-result" role="status"></p></details>
       </div>
-      <p id="risk-filter-note" class="footer-note" role="status">默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。</p>
-      <div id="risks" class="table-wrap"></div>
-      <h3>服务变化记录</h3>
-      <p id="service-change-note" class="footer-note">记录已登记基线端口的首次观测及后续状态变化。首次观测不等于发现未登记服务。</p>
-      <div id="service-changes" class="table-wrap"></div>
-      <h3>规则与判定口径</h3>
-      <div id="security-policy" class="rule-cards"></div>
-      <h3>持续扫描监测（被动监听）</h3>
-      <p id="scan-summary" class="footer-note" role="status">正在读取监听状态；尚不能判断是否存在扫描。</p>
-      <div id="scan-sensors" class="table-wrap"></div>
-      <details><summary>监听方法与覆盖限制</summary>
-        <p class="footer-note">对同一来源和目标，系统按时间窗统计探测的不同 TCP 端口数。具体阈值和来源见“规则与判定口径”。连续 3 个一分钟窗口命中会标记持续探测，固定窗口边界可能漏检。</p>
-        <p class="footer-note">只覆盖已配置监听地址的入站 TCP SYN。“外部”指配置内部网段之外，不等于已确认公网攻击者；来源 IP 可能被伪造。不覆盖整个实验网、UDP、无 SYN 或分布式扫描。</p>
-      </details>
-      <h3>最近命中的扫描窗口</h3><div id="scan-windows" class="table-wrap"></div>
-      <p id="scan-window-note" class="footer-note"></p>
-      <h3>主动端口检查与服务基线</h3>
-      <form id="baseline-form" class="form-row">
-        <label>对象 <select id="baseline-device"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
-        <label>TCP 端口 <input id="baseline-port" type="number" min="1" max="65535" value="5201" required></label>
-        <label>预期开放 <select id="baseline-allowed"><option value="false">否</option><option value="true">是</option></select></label>
-        <label>说明 <input id="baseline-note" type="text" maxlength="200" placeholder="此基线的依据"></label>
-        <button type="submit">保存基线</button><button id="probe-service" type="button" disabled>检查此端口</button>
-      </form>
-      <p class="footer-note">当前只支持 TCP 端口检查；不可达不表示端口已关闭。每次检查都会写入检查记录和状态变化记录。</p>
-      <p id="probe-availability" class="footer-note" role="status">正在检查真实端口探测是否已启用…</p>
-      <p id="baseline-current" class="footer-note" role="status">正在读取所选端口的已保存基线…</p>
-      <p id="security-result" role="status"></p>
-      <h3>服务基线</h3>
-      <p class="footer-note">删除基线只删除期望配置；历史检查、服务变化记录和风险记录会保留，未解除的风险不会因删除基线而自动解除。</p>
-      <div id="baselines" class="table-wrap"></div>
-      <h3>最近端口检查</h3><div id="service-checks" class="table-wrap"></div>
-      <details><summary>按编号快速确认（也可进入风险详情确认）</summary><div class="form-row"><label>风险编号 <input id="risk-id" type="number" min="1" placeholder="查看风险表中的编号"></label>
-        <button id="ack-risk" type="button">确认已知悉</button></div></details>
+      <div id="security-tab-scans" class="subpage" hidden>
+        <h3>持续扫描监测（被动监听）</h3>
+        <p id="scan-summary" class="footer-note" role="status">正在读取监听状态；尚不能判断是否存在扫描。</p>
+        <div id="scan-sensors" class="table-wrap"></div>
+        <details><summary>监听方法与覆盖限制</summary>
+          <p class="footer-note">对同一来源和目标，系统按时间窗统计探测的不同 TCP 端口数。具体阈值和来源见<a href="#security/rules">判定规则</a>。连续 3 个一分钟窗口命中会标记持续探测，固定窗口边界可能漏检。</p>
+          <p class="footer-note">只覆盖已配置监听地址的入站 TCP SYN。“外部”指配置内部网段之外，不等于已确认公网攻击者；来源 IP 可能被伪造。不覆盖整个实验网、UDP、无 SYN 或分布式扫描。</p>
+        </details>
+        <h3>最近命中的扫描窗口</h3><div id="scan-windows" class="table-wrap"></div>
+        <p id="scan-window-note" class="footer-note"></p>
+      </div>
+      <div id="security-tab-baselines" class="subpage" hidden>
+        <h3>主动端口检查与服务基线</h3>
+        <form id="baseline-form" class="form-row">
+          <label>对象 <select id="baseline-device"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
+          <label>TCP 端口 <input id="baseline-port" type="number" min="1" max="65535" value="5201" required></label>
+          <label>预期开放 <select id="baseline-allowed"><option value="false">否</option><option value="true">是</option></select></label>
+          <label>说明 <input id="baseline-note" type="text" maxlength="200" placeholder="此基线的依据"></label>
+          <button type="submit">保存基线</button><button id="probe-service" type="button" disabled>检查此端口</button>
+        </form>
+        <p class="footer-note">仅检查已登记的 TCP 端口。每次检查都会保留<a href="#security/checks">检查记录</a>，状态改变时可在<a href="#security/changes">服务变化</a>中查看。</p>
+        <p id="probe-availability" class="footer-note" role="status">正在检查真实端口探测是否已启用…</p>
+        <p id="baseline-current" class="footer-note" role="status">正在读取所选端口的已保存基线…</p>
+        <p id="security-result" role="status"></p>
+        <h3>服务基线</h3>
+        <p class="footer-note">删除基线只删除期望配置；历史检查、服务变化记录和风险记录会保留，未解除的风险不会因删除基线而自动解除。</p>
+        <div id="baselines" class="table-wrap"></div>
+      </div>
+      <div id="security-tab-checks" class="subpage" hidden>
+        <h3>最近端口检查</h3>
+        <p class="footer-note">无法访问主机时，不能确定端口是否关闭。需要重新检查时，请前往<a href="#security/baselines">服务基线</a>。</p>
+        <div id="service-checks" class="table-wrap"></div>
+      </div>
+      <div id="security-tab-changes" class="subpage" hidden>
+        <h3>服务变化记录</h3>
+        <p id="service-change-note" class="footer-note">记录已登记基线端口的首次观测及后续状态变化。首次观测不等于发现未登记服务。</p>
+        <div id="service-changes" class="table-wrap"></div>
+      </div>
+      <div id="security-tab-rules" class="subpage" hidden>
+        <h3>规则与判定口径</h3>
+        <p class="footer-note">这些规则记录需要跟进的线索。命中阈值无法单独证明发生了入侵。</p>
+        <div id="security-policy" class="rule-cards"></div>
+      </div>
     </section>
     <section id="view-operations" class="panel" hidden>
-      <div class="section-head"><h2>运行与采集</h2><p id="auth-help">正在检查本机管理授权…</p></div>
-      <div class="form-row">
-        <label>管理令牌 <input id="admin-token" type="password" autocomplete="off" placeholder="NMS_API_TOKEN"></label>
-        <button id="collect" type="button" disabled>执行一轮只读采集</button>
+      <nav class="subnav" aria-label="运行分区">
+        <a href="#operations/collect" aria-controls="operations-tab-collect"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5v5h5M20 19v-5h-5M4 10a8 8 0 0 1 15-2M20 14a8 8 0 0 1-15 2"/></svg>采集管理</a>
+        <a href="#operations/runs" aria-controls="operations-tab-runs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5"/></svg>采集记录</a>
+        <a href="#operations/limits" aria-controls="operations-tab-limits"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>写操作限流</a>
+      </nav>
+      <div id="admin-access">
+        <p id="auth-help" class="footer-note">正在检查本机管理授权…</p>
+        <label>管理令牌 <input id="admin-token" type="password" autocomplete="off" placeholder="在此填写本人的管理令牌"></label>
       </div>
-      <p id="collect-availability" class="footer-note" role="status">正在检查真实采集是否已启用…</p>
-      <p id="operation-result" role="status"></p>
-      <h3>写操作限流</h3>
-      <p id="write-limit-note" class="footer-note" role="status">正在读取限流配置…</p>
-      <label class="checkbox-row"><input id="write-limit-global" type="checkbox" checked> 启用写操作限流（关闭后写操作只校验令牌、不再计数）</label>
-      <div id="write-limit-rows" class="table-wrap"></div>
-      <div class="form-row">
-        <button id="save-write-limits" type="button" disabled>保存限流配置</button>
-        <button id="reset-write-limits" type="button" disabled>填入默认值</button>
+      <div id="operations-tab-collect" class="subpage">
+        <h3>手动采集</h3>
+        <p id="collect-availability" class="footer-note" role="status">正在检查真实采集是否已启用…</p>
+        <div class="form-row">
+          <button id="collect" type="button" disabled>执行一轮只读采集</button>
+          <a href="#operations/runs">查看采集记录 →</a>
+        </div>
+        <p id="operation-result" role="status"></p>
+        <p class="footer-note">点击顶部“刷新”只会重新读取现有数据。启动采集后请等待本轮结束。</p>
       </div>
-      <p class="footer-note">按管理令牌分别计数；超限返回 429 并带 Retry-After 响应头。仅限制写操作，GET 不计数。配置保存在数据库内，计数在进程内存中，重启后清零。</p>
-      <h3>最近采集</h3><div id="runs" class="table-wrap"></div>
-      <p class="footer-note">API 结构见 <a href="/openapi.json">/openapi.json</a>。时间统一以 UTC 保存，页面统一按北京时间（UTC+8）显示。</p>
+      <div id="operations-tab-runs" class="subpage" hidden>
+        <h3>最近采集</h3><div id="runs" class="table-wrap"></div>
+        <p class="footer-note">API 结构见 <a href="/openapi.json">/openapi.json</a>。时间统一以 UTC 保存，页面统一按北京时间（UTC+8）显示。</p>
+      </div>
+      <div id="operations-tab-limits" class="subpage" hidden>
+        <h3>写操作限流</h3>
+        <p id="write-limit-note" class="footer-note" role="status">正在读取限流配置…</p>
+        <label class="checkbox-row"><input id="write-limit-global" type="checkbox" checked> 启用写操作限流（关闭后写操作只校验令牌、不再计数）</label>
+        <div id="write-limit-rows" class="table-wrap"></div>
+        <div class="form-row">
+          <button id="save-write-limits" type="button" disabled>保存限流配置</button>
+          <button id="reset-write-limits" type="button" disabled>填入默认值</button>
+        </div>
+        <p class="footer-note">按管理令牌分别计数；超限返回 429 并带 Retry-After 响应头。仅限制写操作，GET 不计数。配置保存在数据库内，计数在进程内存中，重启后清零。</p>
+      </div>
     </section>
   </main>
 </body>

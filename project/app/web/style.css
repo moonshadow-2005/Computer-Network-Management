@@ -129,32 +129,6 @@ nav a {
 nav a:hover { background: #d2e5ef; }
 nav a[aria-current="page"] { background: var(--navy); color: #fff; }
 
-/* Secondary tab row inside a panel (currently the config sections). */
-.subnav {
-  position: static;
-  z-index: auto;
-  display: flex;
-  gap: .35rem;
-  flex-wrap: wrap;
-  margin: .1rem 0 1rem;
-  padding: 0 0 .65rem;
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--line-soft);
-}
-.subnav a {
-  flex: 0 0 auto;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: .32rem .72rem;
-  font-size: .82rem;
-  font-weight: 500;
-  color: #174b64;
-}
-.subnav a:hover { border-color: var(--accent); background: var(--accent-soft); }
-.subnav a[aria-current="page"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-
 .panel { padding: 1.15rem 1.35rem; margin: .9rem 0; scroll-margin-top: 3.4rem; }
 .section-head { border-bottom: 1px solid var(--line-soft); margin-bottom: .85rem; padding-bottom: .6rem; }
 h2 { margin: 0 0 .2rem; font-size: 1.28rem; letter-spacing: .01em; }
@@ -480,11 +454,47 @@ summary { cursor: pointer; color: #096f92; font-weight: 600; }
 .quick-guide,.risk-groups { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; margin-top: 16px; }
 .quick-guide p,.risk-groups p { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
 .risk-groups>div { padding: 15px; border: 1px solid var(--line); border-radius: 12px; }
-.console .panel>.section-head h2 { display: none; }
-.console .panel>.section-head p { max-width: none; margin: 0; font-size: 14px; }
-.console .subnav { margin: 14px 0; padding: 4px; background: #f5f6fb; border: none; border-radius: 11px; }
-.console .subnav a { color: var(--muted); border: none; padding: 8px 14px; border-radius: 8px; }
-.console .subnav a[aria-current=page] { color: var(--accent); background: white; box-shadow: var(--shadow); }
+/* Inside a functional page the links switch one content area at a time. */
+.subnav {
+  position: static;
+  margin: -4px 0 20px;
+  padding: 0 0 12px;
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  flex-wrap: wrap;
+}
+.subnav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 15px;
+  border-radius: 9px;
+  background: transparent;
+  color: #525f78;
+  font-size: 14px;
+  font-weight: 520;
+  white-space: nowrap;
+}
+.subnav .i { width: 17px; height: 17px; }
+.subnav a:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.subnav a[aria-current=page] {
+  background: var(--accent);
+  box-shadow: 0 2px 4px #514cca24;
+  font-weight: 600;
+  color: white;
+}
+.subpage > h3 { font-size: 16px; margin: 20px 0 10px; }
+.subpage > h3:first-child { margin-top: 0; }
+.subpage > .footer-note { margin-bottom: 12px; }
+.console .subpage a:not(.badge), #auth-help a { text-underline-offset: 3px; }
+.subpage .table-wrap:empty, .subpage .result:empty { display: none; }
+.subpage details > summary { font-weight: 550; color: var(--accent-strong); }
+#admin-access { padding: 14px 16px; background: var(--surface-soft); border-radius: 12px; margin-bottom: 18px; }
+#admin-access label { max-width: 380px; margin-top: 10px; }
+#auth-help { margin: 0; }
+#fault-filter-summary { max-width: none; margin-bottom: 18px; }
+#config-tab-topology .machine-diagram { border: 1px solid var(--line-soft); border-radius: 12px; }
 .console .table-wrap { border-radius: 11px; }
 .console th { font-size: 12px; background: #f6f7fb; color: #65728b; }
 .console td { padding: 12px 11px; }
@@ -576,8 +586,30 @@ summary { cursor: pointer; color: #096f92; font-weight: 600; }
   .console .dash-card { padding: 16px; }
   .console .dash-grid { gap: 12px; margin: 12px 0; }
   .console .panel:not(#view-overview) { padding: 14px; }
+  .subnav { overflow: visible; gap: 5px; margin: 0 0 16px; padding-bottom: 12px; }
+  .subnav a { flex: 1 0 auto; justify-content: center; background: #f5f6fb; padding: 9px 8px; font-size: 13px; }
+  .subnav .i { display: none; }
+  .subpage > h3 { font-size: 15px; }
+  .console .subpage .form-row label { flex: 1 1 145px; min-width: 0; }
+  .console .form-row label > :is(input,select), #admin-access input { width: 100%; min-width: 0; }
+  .console .form-row input[type=datetime-local] { padding-inline: 5px; }
+  #admin-access { padding: 12px; }
+  #admin-access label { min-width: 0; }
+  #admin-access label,.console .form-row label { grid-template-columns: minmax(0,1fr); }
   .console .form-row>* { max-width: 100%; }
   .console .form-row :is(input,select) { max-width: 100%; min-width: 0; }
   .machine-map.expanded { inset: 4px; }
   .expanded .canvas { min-height: auto; }
+}
+
+@media(max-width:560px) {
+  .subnav { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+  #view-config .subnav { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  #view-accounting .subnav { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .subnav a { padding-inline: 2px; }
+}
+@media(max-width:355px) {
+  .subnav a { font-size: 12px; }
+  .view-toolbar { flex-wrap: wrap; }
+  .auto span:last-child { display: none; }
 }

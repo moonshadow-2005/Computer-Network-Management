@@ -75,13 +75,13 @@ async function api(path, options = {}) {
   if (globalThis.NmsAuth) options = await globalThis.NmsAuth.prepare(options, path);
   if (['POST','PUT','DELETE'].includes(options.method?.toUpperCase()) && !options.headers?.['X-Admin-Token']?.trim()
       && options.headers?.['X-NMS-Local-Auth'] !== '1') {
-    throw new Error('请先在导航“运行 → 管理令牌”填写启动服务时设置的令牌。');
+    throw new Error('请先在导航“运行 → 采集管理”填写管理令牌。');
   }
   const {response, body} = await globalThis.NmsRequest(base + path, options);
   if (!response.ok || body.status !== 'ok') {
     if (response.status === 401) {
       if (globalThis.NmsAuth?.local) throw new Error('本机保存的授权已失效，请更新本机加密凭据并重新打开连接。');
-      throw new Error('管理令牌不正确，请在“运行与采集”填写与启动服务时 NMS_API_TOKEN 相同的值；刷新或重新打开页面后需要重新填写。');
+      throw new Error('管理令牌不正确，请在“运行 → 采集管理”核对个人令牌或服务的 NMS_API_TOKEN。');
     }
     if (response.status === 503 && body.error?.message === 'write operations require NMS_API_TOKEN') {
       throw new Error('当前服务未启用管理写入。本地交互测试请使用 local 模式并设置管理令牌。');
@@ -219,7 +219,7 @@ function renderDashboard({health, overview, scan, devices, events, risks}) {
     const rows = [];
     // A repeated device rule can take up the entire five-record API window.
     if (scans && !unresolved.some(isScan)) {
-      rows.push(dashRow('#security', 'review', '入站探测 · '+scans+' 条', '查看来源范围和监听时间'));
+      rows.push(dashRow('#security/scans', 'review', '入站探测 · '+scans+' 条', '查看来源范围和监听时间'));
     }
     if (defaults > 1 || (defaults && !unresolved.some(isDefault))) {
       rows.push(dashRow('#security', 'review', '默认 SNMP 配置可读 · '+defaults+' 条', 'DEV 读取成功，其他网络的访问范围未知'));
@@ -237,7 +237,8 @@ function scrollHint(root) {
   // hint appears only when the rendered table is actually wider than its box.
   const parent = root.parentElement;
   if (!parent || typeof root.scrollWidth !== 'number' || typeof root.clientWidth !== 'number') return;
-  const hint = parent.querySelector?.(':scope > .scroll-hint');
+  const next = root.nextElementSibling;
+  const hint = next?.classList.contains('scroll-hint') ? next : null;
   const needed = root.scrollWidth > root.clientWidth + 4;
   if (needed && !hint) {
     const note = document.createElement('p');
@@ -246,7 +247,11 @@ function scrollHint(root) {
     if (parent.insertBefore) parent.insertBefore(note, root.nextSibling);
   } else if (!needed && hint) hint.remove();
 }
+// A hidden subpage has zero width until the user opens it.
+const tableObserver = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(entries => entries.forEach(entry => scrollHint(entry.target))) : null;
 function table(id, headers, rows) {
+  tableObserver?.observe($(id));
   const root = $(id); root.replaceChildren();
   if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = '暂无记录'; root.append(p); scrollHint(root); return; }
   const t = document.createElement('table'), head = document.createElement('thead'), tr = document.createElement('tr');
@@ -970,7 +975,7 @@ async function refresh(background = false) {
         `至少 ${x.port_count}：${x.ports.join('、')}${x.ports_truncated ? '（列表截断）' : ''}`,
         `${x.syn_packets} / ${x.active_minutes}`, localTime(x.last_seen), badge(x.data_source)]), failures);
     $('scan-window-note').textContent = scanWindowsResult.status === 'fulfilled'
-      ? (scanWindowsResult.value.note || '仅展示命中阈值的观测窗口。') + ' 未命中不等于没有扫描；详情见上方风险记录。'
+      ? (scanWindowsResult.value.note || '仅展示命中阈值的观测窗口。') + ' 只有监听覆盖范围内的命中才会显示。'
       : '扫描记录读取失败，当前状态未知。';
     renderResource(risksResult, '风险', 'risks', ['编号', '设备', '规则', '类别', '状态', '最近', '证据摘要', '来源', '详情'],
       items => items.map(x => [x.risk_id, x.device_id, named(x.rule_id),
@@ -1089,9 +1094,10 @@ $('traffic-form').addEventListener('submit', async event => {
   const requestId = ++trafficRequestId;
   const isCurrent = () => requestId === trafficRequestId;
   event.preventDefault(); $('traffic-csv').hidden = true;
+  const pairsOnly = $('traffic-interface').disabled;
   const direction = $('traffic-direction').value;
   $('pair-traffic-csv').hidden = true;
-  $('traffic-result').textContent = '正在统计所选时间窗…';
+  $('traffic-result').textContent = pairsOnly ? '选择接口和时间范围后点击统计流量。' : '正在统计所选时间窗…';
   $('pair-traffic').replaceChildren();
   $('pair-traffic-note').textContent = '正在查询同一时间窗的测试传输量…';
   let params;
@@ -1100,18 +1106,20 @@ $('traffic-form').addEventListener('submit', async event => {
     if (!Number.isFinite(+start) || !Number.isFinite(+end) || start >= end) throw new Error('请填写有效且起始早于结束的北京时间。');
     params = new URLSearchParams({interface_id: $('traffic-interface').value, from:start.toISOString(), to:end.toISOString(), direction});
   } catch (error) { $('traffic-result').textContent = `统计失败：${error.message}`; $('pair-traffic-note').textContent = '时间范围无效，未执行统计。'; return; }
-  try {
-    const x = await api('/traffic?' + params);
-    if (!isCurrent()) return;
-    const directionLabel = {in:'仅入方向',out:'仅出方向',both:'入方向与出方向'}[direction] || direction;
-    const totals = direction === 'in' ? `入方向：${show(x.in_bytes)} byte`
-      : direction === 'out' ? `出方向：${show(x.out_bytes)} byte`
-        : `入方向：${show(x.in_bytes)} byte\n出方向：${show(x.out_bytes)} byte`;
-    const a = x.attribution;
-    const mapping = a ? `\n观测设备：${show(a.device_id)}\n子网：${a.networks.join('、') || '未确认'}（${named(a.mapping_status)}）\n入方向：${a.in_direction}；出方向：${a.out_direction}\n${a.note}` : '';
-    $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
-    $('traffic-csv').href = base + '/traffic/export.csv?' + params; $('traffic-csv').hidden = false;
-  } catch (error) { if (!isCurrent()) return; $('traffic-result').textContent = `统计失败：${error.message}`; }
+  if (!pairsOnly) {
+    try {
+      const x = await api('/traffic?' + params);
+      if (!isCurrent()) return;
+      const directionLabel = {in:'仅入方向',out:'仅出方向',both:'入方向与出方向'}[direction] || direction;
+      const totals = direction === 'in' ? `入方向：${show(x.in_bytes)} byte`
+        : direction === 'out' ? `出方向：${show(x.out_bytes)} byte`
+          : `入方向：${show(x.in_bytes)} byte\n出方向：${show(x.out_bytes)} byte`;
+      const a = x.attribution;
+      const mapping = a ? `\n观测设备：${show(a.device_id)}\n子网：${a.networks.join('、') || '未确认'}（${named(a.mapping_status)}）\n入方向：${a.in_direction}；出方向：${a.out_direction}\n${a.note}` : '';
+      $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
+      $('traffic-csv').href = base + '/traffic/export.csv?' + params; $('traffic-csv').hidden = false;
+    } catch (error) { if (!isCurrent()) return; $('traffic-result').textContent = `统计失败：${error.message}`; }
+  }
   $('pair-traffic-csv').hidden = true;
   const pairParams = new URLSearchParams({from:params.get('from'), to:params.get('to')});
   try {
@@ -1120,7 +1128,8 @@ $('traffic-form').addEventListener('submit', async event => {
     table('pair-traffic', ['客户端 → 服务端', '接收字节', '成功任务数', '任务依据', '来源'],
       pairs.items.map(item => [`${item.client_device_id} → ${item.server_device_id}`, item.received_bytes,
         item.task_count, item.task_ids.join('、'), badge(item.data_source)]));
-    $('pair-traffic-note').textContent = pairs.note || '仅统计成功 iperf3 测试传输量。';
+    $('pair-traffic-note').textContent = localTime(params.get('from')) + ' 至 ' + localTime(params.get('to'))
+      + (pairs.note ? ' · ' + pairs.note : '');
     $('pair-traffic-csv').href = base + '/traffic/pairs/export.csv?' + pairParams;
     $('pair-traffic-csv').hidden = false;
   } catch (error) { if (!isCurrent()) return; failed('pair-traffic-note', error); $('pair-traffic').replaceChildren(); }
@@ -1330,11 +1339,11 @@ $('probe-service').addEventListener('click', async () => {
 });
 $('ack-risk').addEventListener('click', async () => {
   const id = Number($('risk-id').value);
-  if (!Number.isInteger(id) || id < 1) { $('security-result').textContent = '请填写有效的风险编号。'; return; }
+  if (!Number.isInteger(id) || id < 1) { $('risk-ack-result').textContent = '请填写有效的风险编号。'; return; }
   try {
     const risk = await api(`/risks/${id}/acknowledge`, {method:'POST', headers:{'X-Admin-Token':$('admin-token').value}});
-    $('security-result').textContent = `风险 #${id}：${named(risk.state)}`; await refresh();
-  } catch (error) { $('security-result').textContent = `确认失败：${error.message}`; }
+    $('risk-ack-result').textContent = `风险 #${id}：${named(risk.state)}`; await refresh();
+  } catch (error) { $('risk-ack-result').textContent = `确认失败：${error.message}`; }
 });
 $('refresh').addEventListener('click', refresh);
 if (globalThis.NmsAuth) globalThis.NmsAuth.ready.then(() => {
