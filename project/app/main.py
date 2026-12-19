@@ -22,6 +22,7 @@ from app.modules.fault_config import acknowledge_event, diff_snapshots
 from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
 from app.modules.perf_accounting import pair_traffic_report, traffic_report
 from app.modules.discovery import topology as discovered_topology
+from app.core.network_inventory import registered_nodes
 from app.modules.diagnostics import diagnose
 from app.modules.security import check_tcp, record_service_check
 from app.modules.scan_detection import scan_status
@@ -133,7 +134,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         service.stop()
 
-    app = FastAPI(title="第 2 组网络管理系统", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="第 2 组网络管理系统", version="0.5.0", lifespan=lifespan)
     app.state.database = database
     app.state.collector = service
     app.state.tasks = tasks
@@ -180,6 +181,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response((WEB / "style.css").read_text(encoding="utf-8"),
                         media_type="text/css; charset=utf-8")
 
+    @app.get("/static/topology.js", include_in_schema=False)
+    async def topology_javascript():
+        return Response((WEB / "topology.js").read_text(encoding="utf-8"),
+                        media_type="application/javascript; charset=utf-8")
+
     @app.get("/static/views.js", include_in_schema=False)
     async def views_javascript():
         return Response((WEB / "views.js").read_text(encoding="utf-8"),
@@ -222,6 +228,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         counts = {}
         for table in ("devices", "interfaces", "routes", "ping_samples", "metric_samples", "events", "risks"):
             counts[table] = database.row(f"SELECT COUNT(*) AS n FROM {table}")["n"]
+        counts["machines"] = len(registered_nodes(database.rows("SELECT * FROM devices")))
         counts["active_events"] = database.row("SELECT COUNT(*) AS n FROM events WHERE state='active'")["n"]
         counts["open_risks"] = database.row("SELECT COUNT(*) AS n FROM risks WHERE state='open'")["n"]
         counts["unresolved_risks"] = database.row("SELECT COUNT(*) AS n FROM risks WHERE state IN ('open','acknowledged')")["n"]
@@ -235,7 +242,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/devices")
     async def devices(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
                 offset: int = Query(0, ge=0)):
-        return reply(_list(database, "devices", {"device_id": device_id}, limit, offset, "device_id"))
+        result = _list(database, "devices", {"device_id": device_id}, limit, offset, "device_id")
+        mapping = {member: n for n in registered_nodes(database.rows("SELECT * FROM devices")) for member in n["member_ids"]}
+        for item in result["items"]:
+            node = mapping[item["device_id"]]
+            item.update(node_id=node["node_id"], node_label=node["label"], test_roles=node["test_roles"])
+        return reply(result)
 
     @app.get("/api/v1/interfaces")
     async def interfaces(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),

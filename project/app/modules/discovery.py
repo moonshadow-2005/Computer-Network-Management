@@ -159,7 +159,9 @@ def topology(database: Database) -> dict:
             groups.setdefault((d["sys_name"], d["sys_object_id"], ips), []).append(d["device_id"])
     candidates = [{"device_ids": ids, "basis": "相同 sysName/sysObjectID 和完整 IP 地址集合",
                    "confirmed": False} for ids in groups.values() if len(ids) > 1]
-    return {"nodes": nodes, "edges": edges, "discoveries": discoveries,
+    from app.modules.machine_topology import machine_topology
+    return {"machine_graph": machine_topology(database, discoveries),
+            "nodes": nodes, "edges": edges, "discoveries": discoveries,
             "identity_candidates": candidates,
             "observed_relation_count": sum(e["kind"] == "ip_subnet" for e in edges),
             "note": "实测关系表示采样时的接口子网归属；文档关系单独标记。均不证明物理直连，候选地址不自动合并。"}

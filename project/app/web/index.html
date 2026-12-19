@@ -6,6 +6,7 @@
   <title>第 2 组 · 实验网络管理</title>
   <link rel="stylesheet" href="/static/style.css">
   <script defer src="/static/auth.js"></script>
+  <script defer src="/static/topology.js"></script>
   <script defer src="/static/app.js"></script>
   <script defer src="/static/views.js"></script>
 </head>
@@ -20,7 +21,7 @@
   <main>
     <div id="notice" class="notice">正在读取数据。初始设备清单来自课程文档；实际采样会单独标明来源和时间。</div>
     <section class="summary" aria-label="概览">
-      <div class="card"><span>设备候选</span><strong id="count-devices">—</strong></div>
+      <div class="card"><span>机器节点（归并后）</span><strong id="count-devices">—</strong></div>
       <div class="card"><span>接口</span><strong id="count-interfaces">—</strong></div>
       <div class="card"><span>活跃故障</span><strong id="count-events">—</strong></div>
       <div class="card"><span>待处理风险（未确认）</span><strong id="count-risks">—</strong></div>
@@ -31,9 +32,34 @@
     </nav>
     <div class="view-toolbar"><span id="view-updated" role="status">正在更新视图…</span><label><input id="auto-refresh" type="checkbox" checked>每 30 秒刷新显示</label></div>
     <section id="overview" class="panel">
-      <div class="section-head"><h2>网络概览</h2><p>先看来源和采样时间，再判断异常是否影响业务。</p></div>
+      <div class="section-head"><h2>网络概览</h2><p>查看已有实验网络的运行情况。先判断能否访问，再看接口和安全提醒。</p></div>
       <p id="latest-collection" class="notice">正在读取最近采集轮次…</p>
       <p id="risk-count-note" class="footer-note"></p>
+      <details class="getting-started">
+        <summary>第一次使用？一分钟看懂这个页面</summary>
+        <div class="quick-guide">
+          <div><strong>① 看是否可达</strong><p>下方先汇总机器是否有响应。黄色通常是接口或安全提醒，不等于机器掉线。</p></div>
+          <div><strong>② 点机器或连线</strong><p>圆点是一台逻辑机器，横条是共享子网。点选后查看原因和采样时间；手机可切换“机器列表”。</p></div>
+          <div><strong>③ 顺着证据排查</strong><p>在详情中进入故障或风险记录。确认表示“已知晓”，系统观察到恢复才会解除。</p></div>
+        </div>
+        <p class="footer-note">我们管理和观测课程已有网络。连线来自接口地址与掩码，不表示两台机器之间正在传输流量；测速请进入“性能”。</p>
+      </details>
+      <section class="machine-map" aria-label="机器状态拓扑">
+        <div class="section-head"><h3>网络状态图</h3><p id="machine-summary" role="status">正在读取机器与接口状态…</p></div>
+        <div id="network-pulse" class="network-pulse" aria-label="可达性与提醒概览"></div>
+        <p id="network-next-step" class="next-step" role="status"></p>
+        <div class="topology-controls">
+          <label>查找机器 <input id="topology-search" type="search" placeholder="名称、IP 或测试角色" autocomplete="off"></label>
+          <button id="topology-search-clear" type="button" class="secondary">清除搜索</button>
+          <label><input id="topology-alerts-only" type="checkbox">突出异常与未知</label>
+          <div id="topology-map-tools" class="topology-buttons"><button id="topology-fit" type="button" class="secondary">适应全图</button><button id="topology-zoom-out" type="button" aria-label="缩小拓扑">−</button><button id="topology-zoom-in" type="button" aria-label="放大拓扑">＋</button><button id="topology-reset" type="button">重置视图</button></div>
+        </div>
+        <div class="topology-view-switch" role="group" aria-label="展示方式"><button id="topology-view-map" type="button" aria-pressed="true">网络图</button><button id="topology-view-list" type="button" aria-pressed="false">机器列表</button><span>列表按故障、未知、告警、正常排列</span></div>
+        <div class="topology-legend"><span class="healthy">✓ 正常</span><span class="warning">! 告警</span><span class="critical">× 故障</span><span class="unknown">? 未知 / 过期</span></div>
+        <p id="topology-search-note" class="footer-note" role="status"></p>
+        <div class="topology-layout"><div><div id="machine-topology" class="machine-diagram"></div><div id="machine-list" class="machine-list" hidden></div></div><aside id="machine-detail" class="machine-detail" aria-live="polite"></aside></div>
+        <p class="footer-note">线条表示接口子网关系，横条表示共享子网，均不是已验证的物理线缆。机器红色表示持续不可达；接口异常或安全风险使机器变黄。超过 180 秒的观测不显示为正常。</p>
+      </section>
       <div class="feature-grid">
         <a href="#fault"><strong>故障管理</strong><span>查看异常、关联证据与恢复记录</span></a>
         <a href="#config"><strong>配置管理</strong><span>查询最新观测、历史地址与配置差异</span></a>
@@ -57,8 +83,9 @@
       <div id="diagnostics" class="table-wrap"></div>
     </section>
     <section id="config" class="panel" hidden>
-      <div class="section-head"><h2>配置管理</h2><p>地址先按候选对象保存，不能从地址数量推断物理设备数量。</p></div>
-      <h3>设备</h3><div id="devices" class="table-wrap"></div>
+      <div class="section-head"><h2>配置管理</h2><p>按扫描核对归并机器，保留原管理地址和测试角色，历史记录可继续追溯。</p></div>
+      <div class="reading-tip"><strong>为什么地址比机器多？</strong> 一台机器可以有多个接口和 IP。这里保留管理地址登记，概览按已核对的身份合并为机器；“测试主机”是测试角色，也可能是同一台路由器。</div>
+      <h3>管理地址与机器归属</h3><div id="devices" class="table-wrap"></div>
       <h3>接口</h3><div id="interfaces" class="table-wrap"></div>
       <h3>接口 IP 与掩码</h3>
       <p class="footer-note">默认展示各设备最近一次地址发现中的记录。下方状态表标明失败或不完整；没有记录不代表没有 IP。历史记录请展开单独查询。</p>
@@ -80,13 +107,14 @@
       <div id="config-diff-summary" class="result" aria-live="polite"></div>
       <div id="config-diff-changes" class="table-wrap"></div>
       <details><summary>逻辑拓扑与快照</summary><p id="topology-summary"></p>
-        <div id="topology-diagram" class="topology-diagram"></div>
+        <div id="topology-diagram" class="machine-diagram"></div><div id="topology-detail" class="machine-detail"></div>
         <div id="topology-edges" class="table-wrap"></div>
         <p id="identity-candidates" class="footer-note"></p>
         <h3>快照记录</h3><div id="snapshots" class="table-wrap"></div></details>
     </section>
     <section id="performance" class="panel" hidden>
       <div class="section-head"><h2>性能管理</h2><p>展示端到端 RTT、丢包和接口方向速率历史；无效采样保留在表格中但不连入趋势线。接口方向速率使用有效的相邻 64 位字节计数样本计算，参考速率未知时利用率留空。</p></div>
+      <div class="reading-tip"><strong>怎么看这页？</strong> 时延越低，往返越快；丢包越少，通信越稳定。曲线断开表示这段数据缺失、过期或无效，不表示速率为零。下方测速会产生测试流量，结果只反映这次限定条件。</div>
       <h3>端到端时延与丢包趋势</h3>
       <div class="form-row">
         <label>测试主机 <select id="ping-trend-device"></select></label>
@@ -133,6 +161,7 @@
     </section>
     <section id="security" class="panel" hidden>
       <div class="section-head"><h2>安全管理</h2><p>检查入站 TCP 扫描线索、默认 SNMP 访问、服务基线及高利用率。风险线索不代表已验证漏洞或入侵。</p></div>
+      <div class="reading-tip"><strong>先看范围，再看结论。</strong> 被动监听是在观察有没有来源持续探测 DEV；主动端口检查是我们检查指定服务。风险记录是排查线索，不能直接认定已经被入侵。</div>
       <h3>持续扫描监测（被动监听）</h3>
       <p id="scan-summary" class="footer-note" role="status">正在读取监听状态；尚不能判断是否存在扫描。</p>
       <div id="scan-sensors" class="table-wrap"></div>

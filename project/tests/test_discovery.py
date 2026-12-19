@@ -75,6 +75,7 @@ class Agent:
 
 
 def test_collector_discovers_addresses_snapshots_and_topology_through_api(database, monkeypatch):
+    monkeypatch.setattr(CollectorService, "_host", lambda self, device: {"status": "ok"})
     monkeypatch.setattr("app.service.SnmpClient", Agent)
     settings = replace(Settings(), db_path=database.path, enable_live=True, snmp_community="test-only")
     result = CollectorService(database, settings).run_once("r-0-1")

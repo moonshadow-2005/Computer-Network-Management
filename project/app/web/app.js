@@ -193,6 +193,14 @@ function svgNode(name, attributes = {}, text = '') {
   return node;
 }
 function renderTopology(topology) {
+  if (topology.machine_graph && typeof NmsTopology !== 'undefined') {
+    const graph=topology.machine_graph;
+    NmsTopology.render(graph);
+    $('topology-summary').textContent=`${graph.machine_count} 个机器节点，${graph.registered_address_count} 条管理地址登记。${graph.note}`;
+    table('topology-edges',['关系','接口子网','状态','判断依据'],graph.edges.map(e=>[`${e.source} → ${e.target}`,e.network,e.health.label,e.health.reasons.join('；')]));
+    $('identity-candidates').textContent='节点按 2026-11-17 扫描地址表与回环身份核对归并；测试角色保留，物理机数量仍需课程资源清单确认。';
+    return;
+  }
   const observed = topology.edges.filter(edge => edge.kind === 'ip_subnet');
   const documents = topology.edges.filter(edge => edge.data_source === 'document');
   $('topology-summary').textContent = `${topology.nodes.length} 个节点；${observed.length} 条采样子网关系，${documents.length} 条文档关系。${topology.note}`;
@@ -584,7 +592,7 @@ async function refresh(background = false) {
       : '当前仅显示课程文档候选对象和已有历史。启用实时采集后才会出现新的网络样本。';
     if (overviewResult.status === 'fulfilled') {
       const counts = overviewResult.value.counts;
-      $('count-devices').textContent = counts.devices;
+      $('count-devices').textContent = counts.machines ?? counts.devices;
       $('count-interfaces').textContent = counts.interfaces;
       $('count-events').textContent = counts.active_events;
       $('count-risks').textContent = counts.open_risks;
@@ -597,8 +605,8 @@ async function refresh(background = false) {
       failures.push('概览');
       for (const id of ['count-devices', 'count-interfaces', 'count-events', 'count-risks']) $(id).textContent = '未知';
     }
-    const devices = renderResource(devicesResult, '设备', 'devices', ['标识', '地址', '角色', '身份', '来源'],
-      items => items.map(x => [x.device_id, x.address, named(x.role), named(x.identity_status), badge(x.data_source)]), failures);
+    const devices = renderResource(devicesResult, '设备', 'devices', ['机器', '登记标识', '地址', '管理角色', '来源'],
+      items => items.map(x => [x.node_label || x.device_id, x.device_id, x.address, named(x.role), badge(x.data_source)]), failures);
     const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考速率', '采样时间', '状态', '来源'],
       items => items.map(x => [x.interface_id, x.description,
       `${named(x.admin_status)} / ${named(x.oper_status)}`, x.reference_speed_bps ? `${x.reference_speed_bps} bit/s` : '未知',
@@ -716,6 +724,7 @@ async function refresh(background = false) {
       renderTopology(topologyResult.value);
     } else {
       failures.push('逻辑拓扑');
+      if (typeof NmsTopology !== 'undefined') NmsTopology.clear();
       failed('topology-summary', topologyResult.reason);
       $('topology-diagram').replaceChildren();
       $('topology-edges').replaceChildren();
