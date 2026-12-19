@@ -4,8 +4,6 @@ let cachedSnapshots = [];
 let snapshotRequestId = 0;
 let snapshotLoadError = '';
 let refreshRequestId = 0;
-let pingTrendRequestId = 0;
-let metricTrendRequestId = 0;
 let faultHistoryRequestId = 0;
 let cachedBaselines = [];
 let baselineInitialized = false;
@@ -416,20 +414,42 @@ function formatAxisValue(value, unit) {
   }
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${unit}`;
 }
-function chartTime(value, withSeconds = false) {
-  if (!value) return '未知';
-  const options = {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'};
-  if (withSeconds) options.second = '2-digit';
-  return new Date(value).toLocaleString('zh-CN', options);
+// A display boundary, independent of the collector's rate validation rules.
+const trendGapMs = 5 * 60_000;
+function trendValue(sample, item) {
+  const value = sample[item.field];
+  if (!Number.isFinite(Date.parse(sample.sampled_at)) || !Number.isFinite(value) || value < 0) return null;
+  if (item.isValid && !item.isValid(sample)) return null;
+  if (item.field === 'loss_pct' && value > 100) return null;
+  return value;
 }
+function separateTrends(a, b) {
+  return a.data_source !== b.data_source || Date.parse(b.sampled_at) - Date.parse(a.sampled_at) > trendGapMs;
+}
+const chartClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
+const chartTimestamp = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit',
+  hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
+// Hidden subpages acquire a width only after selection.
+const chartModels = new Map();
+const chartObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+  for (const {target} of entries) {
+    const model = chartModels.get(target);
+    if (model && target.clientWidth && target.clientWidth !== model.width)
+      renderLineChart(target.id, model.samples, model.series);
+  }
+}) : null;
 function renderLineChart(containerId, samples, series) {
   const root = $(containerId);
   root.replaceChildren();
-  const values = series.flatMap(item => samples
-    .filter(sample => !item.isValid || item.isValid(sample))
-    .map(sample => sample[item.field])
-    .filter(value => typeof value === 'number' && Number.isFinite(value)));
-  if (!values.length) {
+  const points = samples.map(sample => ({sample, time:Date.parse(sample.sampled_at),
+    values:series.map(item => trendValue(sample, item))}));
+  const valid = points.filter(point => point.values.some(value => value !== null));
+  if (!valid.length) {
+    chartModels.delete(root);
     const empty = document.createElement('p');
     empty.className = 'empty';
     empty.textContent = '所选时间范围内没有可绘制的有效样本；无效采样请查看下方明细。';
@@ -440,26 +460,21 @@ function renderLineChart(containerId, samples, series) {
   }
   root.parentElement?.classList?.toggle('chart-empty', false);
 
-  const width = 1000, height = 300, left = 104, right = 24, top = 22, bottom = 54;
+  chartModels.set(root, {samples, series, width:root.clientWidth});
+  chartObserver?.observe(root);
+  const width = Math.max(300, root.clientWidth || 640), height = width < 440 ? 198 : 238;
+  const left = series[0].unit === 'bit/s' ? 98 : 75, right = 14, top = 15, bottom = 35;
   const plotWidth = width - left - right, plotHeight = height - top - bottom;
-  const maxValue = Math.max(0, ...values);
+  const maxValue = Math.max(...valid.flatMap(point => point.values).filter(value => value !== null));
   const scaleMax = maxValue > 0 ? maxValue * 1.08 : 1;
-  const sampleTimes = samples.map(sample => Date.parse(sample.sampled_at));
-  const validTimes = sampleTimes.filter(Number.isFinite);
-  const firstTime = validTimes[0], lastTime = validTimes[validTimes.length - 1];
+  const firstTime = valid[0].time, lastTime = valid[valid.length - 1].time;
   const timeSpan = lastTime - firstTime;
-  const hasTime = Number.isFinite(firstTime) && Number.isFinite(lastTime);
-  const xAt = index => {
-    if (Number.isFinite(sampleTimes[index]) && timeSpan > 0) {
-      return left + plotWidth * (sampleTimes[index] - firstTime) / timeSpan;
-    }
-    return samples.length < 2 ? left + plotWidth / 2 : left + plotWidth * index / (samples.length - 1);
-  };
+  const xAt = time => left + plotWidth * (timeSpan ? (time - firstTime) / timeSpan : .5);
   const yAt = value => top + plotHeight * (1 - value / scaleMax);
   const titleId = `${containerId}-title`;
   const svg = svgNode('svg', {viewBox:`0 0 ${width} ${height}`, role:'img', 'aria-labelledby':titleId});
   svg.append(svgNode('title', {id:titleId}, `${series.map(item => item.label).join('、')}趋势`));
-  svg.append(svgNode('desc', {}, `按采样时间排列，共 ${samples.length} 条样本；没有连线的区段表示该时刻没有有效值。`));
+  svg.append(svgNode('desc', {}, `按北京时间排列，共 ${valid.length} 条有效样本。缺测处断开。`));
 
   for (let tick = 0; tick <= 4; tick += 1) {
     const value = scaleMax * (1 - tick / 4), y = yAt(value);
@@ -468,19 +483,16 @@ function renderLineChart(containerId, samples, series) {
   }
   svg.append(svgNode('line', {x1:left, y1:top, x2:left, y2:top+plotHeight, class:'chart-axis-line'}));
   svg.append(svgNode('line', {x1:left, y1:top+plotHeight, x2:width-right, y2:top+plotHeight, class:'chart-axis-line'}));
-  const axisTicks = hasTime && timeSpan > 0 ? 3 : 1;
-  // A ten-second window would otherwise repeat the same "hh:mm" label three
-  // times; add seconds whenever the whole window is shorter than an hour.
-  const axisSeconds = timeSpan > 0 && timeSpan < 3_600_000;
+  const axisTicks = !timeSpan ? 1 : timeSpan < 2000 || plotWidth < 240 ? 2 : 3;
   for (let tick = 0; tick < axisTicks; tick += 1) {
     const fraction = axisTicks === 1 ? .5 : tick / (axisTicks - 1);
     const x = left + plotWidth * fraction;
     svg.append(svgNode('line', {x1:x, y1:top, x2:x, y2:top+plotHeight, class:'chart-gridline', 'stroke-dasharray':'2 5'}));
     svg.append(svgNode('text', {x, y:height-14, 'text-anchor':axisTicks === 1 ? 'middle' : tick === 0 ? 'start' : tick === axisTicks - 1 ? 'end' : 'middle',
-      class:'chart-axis'}, hasTime ? chartTime(timeSpan > 0 ? firstTime + timeSpan * fraction : firstTime, axisSeconds) : '按采样顺序'));
+      class:'chart-axis'}, chartClock.format(firstTime + timeSpan * fraction)));
   }
 
-  for (const item of series) {
+  for (const [column, item] of series.entries()) {
     let segment = [];
     const drawSegment = () => {
       if (segment.length > 1) {
@@ -492,18 +504,17 @@ function renderLineChart(containerId, samples, series) {
           fill:'none', stroke:item.color, 'stroke-width':2.5, 'stroke-linecap':'round', 'stroke-linejoin':'round'}));
       }
       for (const point of segment) {
-        const circle = svgNode('circle', {cx:point.x, cy:point.y, r:3.5, fill:item.color});
-        circle.append(svgNode('title', {}, `${chartTime(point.sample.sampled_at)} · ${item.label} ${formatAxisValue(point.value, item.unit)}`));
+        const circle = svgNode('circle', {cx:point.x, cy:point.y, r:segment.length === 1 ? 3 : 2, fill:item.color});
+        circle.append(svgNode('title', {}, `${chartTimestamp.format(Date.parse(point.sample.sampled_at))} · ${item.label} ${formatAxisValue(point.value, item.unit)}`));
         svg.append(circle);
       }
       segment = [];
     };
-    samples.forEach((sample, index) => {
-      const value = sample[item.field];
-      if ((!item.isValid || item.isValid(sample)) && typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-        segment.push({x:xAt(index), y:yAt(value), value, sample});
-      } else drawSegment();
-    });
+    for (const {sample, time, values} of points) {
+      const value = values[column];
+      if (value === null || (segment.length && separateTrends(segment[segment.length-1].sample, sample))) drawSegment();
+      if (value !== null) segment.push({x:xAt(time), y:yAt(value), value, sample});
+    }
     drawSegment();
   }
 
@@ -523,89 +534,189 @@ function sourceSummary(samples) {
   const sources = [...new Set(samples.map(item => item.data_source).filter(Boolean))];
   return sources.length ? sources.map(named).join('、') : '无来源';
 }
-function sampleRange(samples) {
-  return samples.length
-    ? `${localTime(samples[0].sampled_at)} 至 ${localTime(samples[samples.length-1].sampled_at)}`
-    : '暂无样本';
-}
-function formatRate(value) {
-  return value === null || value === undefined ? '未知' : `${formatAxisValue(value, 'bit/s')}`;
+const rttSeries = {field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c',
+  isValid:item => item.query_status === 'ok' && item.loss_pct !== 100};
+const lossSeries = {field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d',isValid:item => item.query_status === 'ok'};
+const rateSeries = [
+  {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c',isValid:item => item.valid === true},
+  {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16',isValid:item => item.valid === true}
+];
+
+function trendSegments(samples, series) {
+  const groups = [];
+  let group;
+  // Compare consecutive drawable observations. Failed requests in the gap
+  // must not keep a stale period alive. Retain internal failures as line breaks.
+  samples.forEach((sample, index) => {
+    if (!series.some(item => trendValue(sample, item) !== null)) return;
+    if (!group || separateTrends(samples[group.last], sample)) {
+      group = {first:index, last:index, count:0};
+      groups.push(group);
+    }
+    group.last = index;
+    group.count++;
+  });
+  return groups.reverse().map(({first,last,count}) => ({
+    samples:samples.slice(first,last+1), count,
+    start:Date.parse(samples[first].sampled_at), end:Date.parse(samples[last].sampled_at)
+  }));
 }
 
-async function loadPingTrend(deviceId) {
-  const requestId = ++pingTrendRequestId;
-  const summary = $('ping-trend-summary');
-  if (!deviceId) {
-    summary.textContent = '没有可选择的测试主机。';
-    renderLineChart('ping-rtt-chart', [], [{field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c'}]);
-    renderLineChart('ping-loss-chart', [], [{field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d'}]);
-    table('ping-trend-history', ['目标', '时间', 'RTT', '丢包', '查询状态', '来源'], []);
-    return;
-  }
-  summary.textContent = '正在读取该主机最近 120 条 ping 样本…';
-  try {
-    const params = new URLSearchParams({device_id:deviceId, limit:'120'});
-    const result = await api('/ping-samples?' + params);
-    if (requestId !== pingTrendRequestId || $('ping-trend-device').value !== deviceId) return;
-    const samples = result.items.slice().sort((a, b) => Date.parse(a.sampled_at) - Date.parse(b.sampled_at) || a.sample_id - b.sample_id);
-    const rttCount = samples.filter(item => item.query_status === 'ok' && typeof item.rtt_ms === 'number' && Number.isFinite(item.rtt_ms)).length;
-    const lossCount = samples.filter(item => item.query_status === 'ok' && typeof item.loss_pct === 'number' && Number.isFinite(item.loss_pct)).length;
-    summary.textContent = `${deviceId}：${samples.length} 条样本，RTT 有效 ${rttCount} 条、丢包率有效 ${lossCount} 条；${sampleRange(samples)}；来源 ${sourceSummary(samples)}。无效值不参与趋势线。`;
-    renderLineChart('ping-rtt-chart', samples, [{field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c',isValid:item=>item.query_status==='ok'}]);
-    renderLineChart('ping-loss-chart', samples, [{field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d',isValid:item=>item.query_status==='ok'}]);
-    table('ping-trend-history', ['目标', '时间', 'RTT', '丢包', '查询状态', '来源'], samples.slice(-30).reverse().map(item => [
-      item.target, localTime(item.sampled_at), item.query_status !== 'ok' || item.rtt_ms === null ? '未知' : `${item.rtt_ms.toFixed(2)} ms`,
-      item.query_status !== 'ok' || item.loss_pct === null ? '未知' : `${item.loss_pct}%`, badge(item.query_status), badge(item.data_source)
+function trendRange(group) {
+  const start = chartTimestamp.format(group.start), end = chartTimestamp.format(group.end);
+  if (group.start === group.end) return start;
+  const day = time => Math.floor((time + 8 * 3600_000) / 86400_000);
+  return start + ' – ' + (day(group.start) === day(group.end) ? chartClock.format(group.end) : end);
+}
+
+function trendHistory(ping, samples) {
+  const rows = samples.slice().reverse();
+  const stamp = item => {
+    const time = Date.parse(item.sampled_at);
+    return Number.isFinite(time) ? chartTimestamp.format(time) : '时间无效';
+  };
+  if (ping) {
+    table('ping-trend-history', ['目标', '时间', 'RTT', '丢包', '查询状态', '来源'], rows.map(item => [
+      item.target, stamp(item), trendValue(item,rttSeries) === null ? '未知' : item.rtt_ms.toFixed(2) + ' ms',
+      trendValue(item,lossSeries) === null ? '未知' : item.loss_pct + '%', badge(item.query_status), badge(item.data_source)
     ]));
-  } catch (error) {
-    if (requestId !== pingTrendRequestId) return;
-    summary.textContent = `ping 历史读取失败：${error.message}`;
-    renderLineChart('ping-rtt-chart', [], [{field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c'}]);
-    renderLineChart('ping-loss-chart', [], [{field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d'}]);
-    table('ping-trend-history', ['目标', '时间', 'RTT', '丢包', '查询状态', '来源'], []);
+  } else {
+    const rate = value => value === null ? '未知' : formatAxisValue(value,'bit/s');
+    const util = value => Number.isFinite(value) && value >= 0 ? value.toFixed(2) + '%' : '未知';
+    table('metrics', ['接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
+      const [incoming, outgoing] = rateSeries.map(series => trendValue(item,series));
+      return [item.interface_id, stamp(item), rate(incoming), rate(outgoing),
+        [util(incoming === null ? null : item.in_util_pct), util(outgoing === null ? null : item.out_util_pct)].join(' / '),
+        incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
+    }));
   }
 }
 
-async function loadMetricTrend(interfaceId) {
-  const requestId = ++metricTrendRequestId;
-  const summary = $('metric-trend-summary');
-  if (!interfaceId) {
-    summary.textContent = '没有可选择的接口。';
-    renderLineChart('metric-rate-chart', [], [
-      {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c'},
-      {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16'}
-    ]);
-    table('metrics', ['接口', '时间', '入速率', '出速率', '利用率', '有效性', '来源'], []);
-    return;
+function createTrend(prefix) {
+  const ping = prefix === 'ping';
+  const control = key => $(prefix + '-trend-' + key);
+  const target = control(ping ? 'device' : 'interface');
+  const summary = control('summary'), segments = control('segments');
+  const series = ping ? [rttSeries, lossSeries] : rateSeries;
+  const historyId = ping ? 'ping-trend-history' : 'metrics';
+  let requestId = 0, applied = null, groups = [], lastQuery = '';
+  function plot(samples) {
+    if (ping) {
+      renderLineChart('ping-rtt-chart', samples, [rttSeries]);
+      renderLineChart('ping-loss-chart', samples, [lossSeries]);
+    } else renderLineChart('metric-rate-chart', samples, rateSeries);
   }
-  summary.textContent = '正在读取该接口最近 120 条速率样本…';
-  try {
-    const params = new URLSearchParams({interface_id:interfaceId, limit:'120'});
-    const result = await api('/metrics?' + params);
-    if (requestId !== metricTrendRequestId || $('metric-trend-interface').value !== interfaceId) return;
-    const samples = result.items.slice().sort((a, b) => Date.parse(a.sampled_at) - Date.parse(b.sampled_at) || a.metric_id - b.metric_id);
-    const valid = samples.filter(item => item.valid).length;
-    const invalid = samples.length - valid;
-    summary.textContent = `${interfaceId}：${samples.length} 条样本，有效 ${valid} 条、无效 ${invalid} 条；${sampleRange(samples)}；来源 ${sourceSummary(samples)}。无效区间不会连入趋势线。`;
-    renderLineChart('metric-rate-chart', samples, [
-      {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c',isValid:item=>item.valid},
-      {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16',isValid:item=>item.valid}
-    ]);
-    table('metrics', ['接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], samples.slice(-30).reverse().map(item => [
-      item.interface_id, localTime(item.sampled_at), formatRate(item.valid ? item.in_rate_bps : null), formatRate(item.valid ? item.out_rate_bps : null),
-      `${!item.valid || item.in_util_pct === null ? '未知' : item.in_util_pct.toFixed(2) + '%'} / ${!item.valid || item.out_util_pct === null ? '未知' : item.out_util_pct.toFixed(2) + '%'}`,
-      item.valid ? badge('ok') : named(item.invalid_reason), badge(item.data_source)
-    ]));
-  } catch (error) {
-    if (requestId !== metricTrendRequestId) return;
-    summary.textContent = `接口速率历史读取失败：${error.message}`;
-    renderLineChart('metric-rate-chart', [], [
-      {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c'},
-      {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16'}
-    ]);
-    table('metrics', ['接口', '时间', '入速率', '出速率', '利用率', '有效性', '来源'], []);
+  function render(result, message) {
+    const samples = result.items.slice().sort((a,b) =>
+      (Date.parse(a.sampled_at) || 0) - (Date.parse(b.sampled_at) || 0) ||
+      (ping ? a.sample_id - b.sample_id : a.metric_id - b.metric_id));
+    groups = trendSegments(samples, series);
+    const current = groups[0];
+    control('segment-field').hidden = groups.length < 2;
+    segments.disabled = false;
+    setOptions(segments, groups.map((group,index) => ({value:index, group})), 0,
+      entry => trendRange(entry.group) + ' · ' + entry.group.count + ' 条');
+    plot(current?.samples || []);
+    trendHistory(ping, samples);
+    if (message) { summary.textContent = message; return; }
+    const totalValid = groups.reduce((sum, group) => sum + group.count, 0);
+    const loaded = samples.length;
+    const scope = applied ? (result.total > loaded ? `所选范围共 ${result.total} 条，仅取最近 ${loaded} 条，请缩小范围` : `所选范围 ${loaded} 条`)
+      : `最近 ${loaded} 条`;
+    const notes = [scope + `，无效 ${loaded - totalValid} 条`];
+    if (current) {
+      if (groups.length > 1) notes.push(`共 ${groups.length} 段，当前为最新一段`);
+      else notes.push(trendRange(current) + '（北京时间）');
+      if (ping) {
+        const counts = series.map(s => current.samples.filter(item => trendValue(item,s) !== null).length);
+        notes.push(`本段时延 ${counts[0]} 条，丢包率 ${counts[1]} 条`);
+      } else notes.push(`本段有效 ${current.count} 条`);
+      if (current.end < Date.parse(samples[loaded - 1].sampled_at)) notes.push('最新样本无效，图中为历史值');
+      if (current.count === 1) notes.push('仅有一个有效点');
+      notes.push('来源 ' + sourceSummary(current.samples));
+    } else notes.push(loaded ? '没有有效样本，请展开明细查看原因' : '没有采样记录，请调整时段或监测对象');
+    summary.textContent = notes.join(' · ');
   }
+  async function load(id) {
+    const request = ++requestId;
+    if (!id) {
+      render({items:[]}, ping ? '没有可选择的测试主机。' : '没有可选择的接口。');
+      return;
+    }
+    const params = new URLSearchParams({[ping ? 'device_id' : 'interface_id']:id, limit:applied ? '500' : '120', ...applied});
+    if (lastQuery && lastQuery !== params.toString()) {
+      // Never label a previous device's chart with the newly selected device.
+      groups = [];
+      control('segment-field').hidden = true;
+      for (const id of ping ? ['ping-rtt-chart','ping-loss-chart'] : ['metric-rate-chart']) {
+        chartModels.delete($(id));
+        $(id).replaceChildren();
+      }
+      $(historyId).replaceChildren();
+    }
+    lastQuery = params.toString();
+    segments.disabled = true;
+    summary.textContent = '正在读取' + (applied ? '所选时段' : '最近 120 条') + '样本…';
+    try {
+      const result = await api((ping ? '/ping-samples?' : '/metrics?') + params);
+      if (request === requestId && target.value === id) render(result);
+    } catch (error) {
+      if (request === requestId)
+        render({items:[]}, (ping ? 'ping 历史' : '接口速率历史') + '读取失败：' + error.message);
+    }
+  }
+  function edit(manual) {
+    control('form').hidden = !manual;
+    control('auto').setAttribute('aria-pressed', String(!manual));
+    control('manual').setAttribute('aria-pressed', String(manual));
+    control('manual').setAttribute('aria-expanded', String(manual));
+    control('error').textContent = '';
+  }
+  function fill(group) {
+    // API ranges are [from, to) with one-second precision.
+    const toField = time => new Date(time + 8 * 3600_000).toISOString().slice(0,19);
+    const end = group ? group.end + 1000 : Date.now();
+    control('from').value = toField(group ? group.start : end - 3600_000);
+    control('to').value = toField(end);
+  }
+  function apply() {
+    const from = new Date(control('from').value + '+08:00');
+    const to = new Date(control('to').value + '+08:00');
+    if (!Number.isFinite(+from) || !Number.isFinite(+to) || from >= to) {
+      control('error').textContent = '请填写有效时间，结束时间应晚于开始时间。';
+      return;
+    }
+    control('error').textContent = '';
+    applied = {from:from.toISOString(), to:to.toISOString()};
+    tablePages.set(historyId,0);
+    return load(target.value);
+  }
+  control('form').addEventListener('submit', event => { event.preventDefault(); return apply(); });
+  control('manual').addEventListener('click', () => {
+    if (control('form').hidden) fill(groups[0]);
+    edit(true);
+  });
+  control('auto').addEventListener('click', () => {
+    edit(false);
+    applied = null;
+    tablePages.set(historyId,0);
+    return load(target.value);
+  });
+  segments.addEventListener('change', () => {
+    const group = groups[Number(segments.value)];
+    if (!group) return;
+    edit(true);
+    fill(group);
+    return apply();
+  });
+  target.addEventListener('change', event => {
+    tablePages.set(historyId,0);
+    return load(event.target.value);
+  });
+  return load;
 }
+const loadPingTrend = createTrend('ping');
+const loadMetricTrend = createTrend('metric');
 
 async function loadFaultHistory(deviceId) {
   const requestId = ++faultHistoryRequestId;
@@ -1053,8 +1164,6 @@ async function refresh(background = false) {
 
 $('config-diff-device').addEventListener('change', event => loadSnapshotChoices(event.target.value));
 $('fault-device').addEventListener('change', event => loadFaultHistory(event.target.value));
-$('ping-trend-device').addEventListener('change', event => loadPingTrend(event.target.value));
-$('metric-trend-interface').addEventListener('change', event => loadMetricTrend(event.target.value));
 $('config-diff-before').addEventListener('change', updateSnapshotDiffControls);
 $('config-diff-after').addEventListener('change', updateSnapshotDiffControls);
 $('config-diff-form').addEventListener('submit', async event => {

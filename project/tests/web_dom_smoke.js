@@ -41,6 +41,105 @@ function findNodes(root, tag) {
   return found;
 }
 
+async function checkTrendFilters(context, state, pings, metrics) {
+  const get = id => context.document.getElementById(id);
+  const rtt = get('ping-rtt-chart'), loss = get('ping-loss-chart'), rates = get('metric-rate-chart');
+  const points = chart => findNodes(chart, 'circle');
+  const ping = () => get('ping-trend-device').handlers.change({target:get('ping-trend-device')});
+  const metric = () => get('metric-trend-interface').handlers.change({target:get('metric-trend-interface')});
+  // A 12-day collection gap can occur with no failed query in between. Neither
+  // the older valid point nor the invalid bookends should stretch the X axis.
+  state.pingRows = [
+    {...pings[2], sampled_at:'2026-10-13T10:04:00Z'},
+    pings[1], pings[0],
+    {...pings[2], sampled_at:'2026-10-13T09:56:00Z'},
+    {...pings[0], sampled_at:'2026-10-01T10:00:00Z', rtt_ms:9876},
+  ];
+  await ping();
+  for (const chart of [rtt, loss]) {
+    const xs = points(chart).map(point => Number(point.attributes.cx));
+    const width = Number(findNodes(chart, 'svg')[0].attributes.viewBox.split(' ')[2]);
+    assert.equal(xs.length, 2);
+    assert.ok(xs[1] - xs[0] > width * .6, 'valid points must fill the chart');
+  }
+  assert.doesNotMatch(rtt.textContent, /9876|999/);
+  assert.match(get('ping-trend-history').textContent, /超时/);
+
+  const segments = get('ping-trend-segments');
+  assert.equal(segments.children.length, 2);
+  segments.value = '1';
+  await segments.handlers.change();
+  assert.equal(points(rtt).length, 1);
+  assert.match(rtt.textContent, /9876/);
+  assert.equal(Date.parse(state.trendQueries.ping.get('to')), Date.parse('2026-10-01T10:00:01Z'));
+  await get('ping-trend-auto').handlers.click();
+  assert.equal(points(rtt).length, 2);
+  state.pingRows = [pings[0], {...pings[1], sampled_at:'2026-10-13T10:05:00Z'}];
+  await ping();
+  assert.equal(countNodes(rtt,'polyline'), 1, 'five minutes exactly stays together');
+  state.pingRows[1].data_source = 'live';
+  await ping();
+  assert.equal(points(rtt).length, 1, 'never join a live reading to demo data');
+
+  // A measured total loss has no RTT, while zero delay/loss remain valid.
+  state.pingRows = [
+    {...pings[0], rtt_ms:0, loss_pct:0},
+    {...pings[1], rtt_ms:null, loss_pct:100},
+    {...pings[3], rtt_ms:-1, loss_pct:101},
+  ];
+  await ping();
+  assert.equal(points(rtt).length, 1);
+  assert.equal(countNodes(rtt, 'polyline'), 0);
+  assert.equal(points(loss).length, 2);
+  assert.match(loss.textContent, /100(?:\.0+)?\s*%/);
+  state.pingRows = [pings[2], {...pings[3], sampled_at:'bad-timestamp'}];
+  await ping();
+  assert.equal(countNodes(rtt, 'svg') + countNodes(loss, 'svg'), 0);
+
+  // A series of invalid rows can conceal a long gap between two valid rates.
+  state.metricRows = [metrics[0], ...[2, 4].map(minute => ({
+    ...metrics[2], sampled_at:`2026-10-13T10:0${minute}:00Z`,
+  })), {...metrics[3], sampled_at:'2026-10-13T10:06:00Z', in_rate_bps:0, out_rate_bps:0}];
+  await metric();
+  assert.equal(points(rates).length, 2);
+  assert.equal(countNodes(rates, 'polyline'), 0);
+  assert.match(get('metrics').textContent, /采样间隔过长/);
+  state.metricRows = [metrics[2], {...metrics[3], in_rate_bps:-1, out_rate_bps:Infinity}];
+  await metric();
+  assert.equal(countNodes(rates, 'svg'), 0);
+  delete state.pingRows;
+  delete state.metricRows;
+
+  for (const prefix of ['ping', 'metric']) {
+    const control = key => get(`${prefix}-trend-${key}`);
+    const submit = () => control('form').handlers.submit({preventDefault() {}});
+    await control('manual').handlers.click();
+    assert.equal(control('form').hidden, false);
+    control('from').value = '2026-10-13T18:00:00';
+    control('to').value = '2026-10-13T17:59:59';
+    const before = state.trendQueries[prefix];
+    await submit();
+    assert.ok(control('error').textContent);
+    assert.equal(state.trendQueries[prefix], before, 'reject reversed ranges before fetching');
+    control('to').value = '2026-10-13T18:00:11';
+    await submit();
+    const query = state.trendQueries[prefix];
+    assert.equal(query.get('limit'), '500');
+    assert.equal(Date.parse(query.get('from')), Date.parse('2026-10-13T10:00:00Z'));
+    assert.equal(Date.parse(query.get('to')), Date.parse('2026-10-13T10:00:11Z'));
+    control('from').value = '2026-10-13T17:30:00';
+    await context.refresh(true);
+    assert.equal(control('from').value, '2026-10-13T17:30:00');
+    assert.equal(state.trendQueries[prefix].toString(), query.toString());
+    assert.equal(points(prefix === 'ping' ? rtt : rates).length, prefix === 'ping' ? 2 : 4);
+    await control('auto').handlers.click();
+    assert.equal(control('form').hidden, true);
+    const automatic = state.trendQueries[prefix];
+    assert.equal(automatic.get('limit'), '120');
+    assert.ok(!automatic.has('from') && !automatic.has('to'));
+  }
+}
+
 async function main() {
   const elements = new Map();
   const document = {
@@ -79,7 +178,7 @@ async function main() {
     baselineItems:[{device_id:'host-1',port:22,protocol:'tcp',allowed:true,note:'course SSH service',data_source:'configured'}],
     failRoutes:false, deferNextRoutes:false, routeDeferredStarted:false, routeGate:null, trafficRequest:null,
     configDiffRequests:[], faultFilters:[], faultAcks:[], securityRequests:[], performanceRequests:[], taskCancelRequests:[],
-    collectRequests:[], riskQueries:[],
+    collectRequests:[], riskQueries:[], trendQueries:{},
     taskItems:[{task_id:taskId,type:'iperf3',task_state:'running',client_device_id:'host-1',server_device_id:'host-2',
       result:null,finished_at:null,error:null,data_source:'live'}], faultAcked:false,
     writeLimitRequests:[]};
@@ -92,6 +191,13 @@ async function main() {
     first_seen:'2026-10-13T10:00:00Z',last_seen:'2026-10-13T10:00:20Z',recovered_at:null,
     evidence_sample_ids:Array.from({length:5000}, (_, index) => index + 1),data_source:'live'};
   const reply = data => ({ok:true, status:200, json:async () => ({status:'ok', data})});
+  function trendReply(prefix, query, rows) {
+    state.trendQueries[prefix] = query;
+    const items = query.has('from') ? rows.filter(row =>
+      Date.parse(row.sampled_at) >= Date.parse(query.get('from')) &&
+      Date.parse(row.sampled_at) < Date.parse(query.get('to'))) : rows;
+    return reply({items, total:items.length});
+  }
   const empty = {items:[], total:0};
   const fetch = async (url, options = {}) => {
     const path = new URL(url, 'http://local').pathname;
@@ -250,7 +356,8 @@ async function main() {
       if (state.failPing && query.has('device_id')) {
         return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture failure'}})};
       }
-      return reply({items:pings});
+      if (query.get('limit') === '30') return reply({items:pings}); // Fault history
+      return trendReply('ping', query, state.pingRows || pings);
     }
     if (path.startsWith('/api/v1/events/') && path.endsWith('/acknowledge')) {
       state.faultAcks.push({path, method:options.method, token:options.headers?.['X-Admin-Token']});
@@ -275,7 +382,7 @@ async function main() {
     }
     if (path.endsWith('/metrics')) {
       if (state.failMetrics) return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture failure'}})};
-      return reply({items:metrics});
+      return trendReply('metric', new URL(url, 'http://local').searchParams, state.metricRows || metrics);
     }
     if (path.endsWith('/traffic')) {
       const query = new URL(url, 'http://local').searchParams;
@@ -360,6 +467,7 @@ async function main() {
   assert.match(elements.get('ping-trend-summary').textContent, /来源 演示样例/);
   assert.ok(elements.get('ping-trend-device').children.some(option => option.value === 'sample-host-1'));
   assert.ok(!elements.get('ping-trend-device').children.some(option => option.value === 'sample-router'));
+  await checkTrendFilters(context, state, pings, metrics);
   assert.match(elements.get('baselines').textContent, /host-1.*22.*是.*course SSH service.*手动配置/);
   assert.match(elements.get('service-checks').textContent, /开放/);
   assert.match(elements.get('service-checks').textContent, /真实采集/);

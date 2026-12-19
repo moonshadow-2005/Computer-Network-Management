@@ -6,11 +6,11 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.6.2&amp;ui=2">
-  <script defer src="/static/auth.js?v=0.6.2&amp;ui=2"></script>
-  <script defer src="/static/topology.js?v=0.6.2&amp;ui=2"></script>
-  <script defer src="/static/app.js?v=0.6.2&amp;ui=2"></script>
-  <script defer src="/static/views.js?v=0.6.2&amp;ui=2"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.6.2&amp;ui=3">
+  <script defer src="/static/auth.js?v=0.6.2&amp;ui=3"></script>
+  <script defer src="/static/topology.js?v=0.6.2&amp;ui=3"></script>
+  <script defer src="/static/app.js?v=0.6.2&amp;ui=3"></script>
+  <script defer src="/static/views.js?v=0.6.2&amp;ui=3"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -197,27 +197,53 @@
         <a href="#performance/iperf" aria-controls="performance-tab-iperf"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>网络测速</a>
       </nav>
       <div id="performance-tab-latency" class="subpage">
-        <h3>端到端时延与丢包趋势</h3>
-        <p class="footer-note">往返时延越短、丢包率越低，连接通常越稳定。曲线断开表示缺少有效样本。</p>
-        <div class="form-row">
-          <label>测试主机 <select id="ping-trend-device"></select></label>
+        <div class="trend-toolbar">
+          <h3>端到端时延与丢包趋势</h3>
+          <div class="trend-mode" role="group" aria-label="测试主机趋势筛选">
+            <button type="button" id="ping-trend-auto" aria-pressed="true">自动过滤</button>
+            <button type="button" id="ping-trend-manual" aria-pressed="false" aria-controls="ping-trend-form" aria-expanded="false">手动选时段</button>
+          </div>
         </div>
-        <p id="ping-trend-summary" class="footer-note" role="status">正在读取 ping 历史…</p>
+        <div class="trend-selectors">
+          <label>测试主机<select id="ping-trend-device"></select></label>
+          <label id="ping-trend-segment-field" hidden>有效时段（北京时间）<select id="ping-trend-segments"></select></label>
+        </div>
+        <form class="trend-window" id="ping-trend-form" hidden>
+          <label>开始（北京时间）<input type="datetime-local" id="ping-trend-from" step="1" required></label>
+          <label>结束（不含该时刻）<input type="datetime-local" id="ping-trend-to" step="1" required></label>
+          <button type="submit">应用筛选</button>
+          <span id="ping-trend-error" role="alert"></span>
+        </form>
+        <p id="ping-trend-summary" class="trend-summary" role="status">正在读取样本…</p>
         <div class="chart-grid">
           <section class="chart-card"><h4>往返时延（ms）</h4><div id="ping-rtt-chart"></div></section>
           <section class="chart-card"><h4>丢包率（%）</h4><div id="ping-loss-chart"></div></section>
         </div>
-        <details><summary>端到端样本明细</summary><div id="ping-trend-history" class="table-wrap"></div></details>
+        <p class="footer-note">有效样本相隔超过 5 分钟时分段显示。全部丢包时保留 100% 丢包率，时延留空。</p>
+        <details><summary>端到端样本明细（含无效记录）</summary><div id="ping-trend-history" class="table-wrap"></div></details>
       </div>
       <div id="performance-tab-rates" class="subpage" hidden>
-        <h3>接口方向速率趋势</h3>
-        <div class="form-row">
-          <label>接口 <select id="metric-trend-interface"></select></label>
+        <div class="trend-toolbar">
+          <h3>接口方向速率趋势</h3>
+          <div class="trend-mode" role="group" aria-label="接口趋势筛选">
+            <button type="button" id="metric-trend-auto" aria-pressed="true">自动过滤</button>
+            <button type="button" id="metric-trend-manual" aria-pressed="false" aria-controls="metric-trend-form" aria-expanded="false">手动选时段</button>
+          </div>
         </div>
-        <p class="footer-note">速率根据相邻的字节计数计算。曲线中断表示缺少有效样本，不能按零速率解读。</p>
-        <p id="metric-trend-summary" class="footer-note" role="status">正在读取接口速率历史…</p>
+        <div class="trend-selectors">
+          <label>接口<select id="metric-trend-interface"></select></label>
+          <label id="metric-trend-segment-field" hidden>有效时段（北京时间）<select id="metric-trend-segments"></select></label>
+        </div>
+        <form class="trend-window" id="metric-trend-form" hidden>
+          <label>开始（北京时间）<input type="datetime-local" id="metric-trend-from" step="1" required></label>
+          <label>结束（不含该时刻）<input type="datetime-local" id="metric-trend-to" step="1" required></label>
+          <button type="submit">应用筛选</button>
+          <span id="metric-trend-error" role="alert"></span>
+        </form>
+        <p id="metric-trend-summary" class="trend-summary" role="status">正在读取样本…</p>
         <section class="chart-card"><h4>入方向与出方向（bit/s）</h4><div id="metric-rate-chart"></div></section>
-        <details><summary>接口速率样本明细</summary><div id="metrics" class="table-wrap"></div></details>
+        <p class="footer-note">有效样本相隔超过 5 分钟时分段显示。无效区间不连线，真实零速率会保留。</p>
+        <details><summary>接口速率样本明细（含无效记录）</summary><div id="metrics" class="table-wrap"></div></details>
       </div>
       <div id="performance-tab-iperf" class="subpage" hidden>
         <h3>受控 iperf3 测试</h3>

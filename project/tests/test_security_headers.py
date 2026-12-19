@@ -48,7 +48,7 @@ def test_security_headers_cache_and_compression(tmp_path):
                     (missing, ("auth.js", "alert-detail.js", "style.css")),
                 ):
                     for asset in assets:
-                        url = f"/static/{asset}?v={version}&ui=2"
+                        url = f"/static/{asset}?v={version}&ui=3"
                         assert f'"{escape(url)}"' in document.text
                         assert (await client.get(url)).status_code == 200
 
