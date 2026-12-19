@@ -384,3 +384,134 @@ def test_stream_close_does_not_free_inflight_slots(model):
         with pytest.raises(assistant.CancelledError):
             task.result(timeout=5)
     assert all(stream.take()[0] == b"" for stream in streams)
+
+
+def test_exact_sample_filters_and_assistant_evidence(app, model):
+    async def verify():
+        async with app.router.lifespan_context(app):
+            with app.state.database.connect() as db:
+                db.execute("""INSERT INTO interface_status_samples
+                    (interface_id,sampled_at,admin_status,oper_status,query_status,data_source)
+                    VALUES ('sample-router:1','2026-10-13T09:00:10Z','up','down','ok','sample')""")
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=AUTH) as client:
+                for path, field, number in [
+                    ("ping-samples", "sample_id", 5), ("metrics", "metric_id", 2),
+                    ("counter-samples", "sample_id", 2), ("interface-status-samples", "sample_id", 1),
+                ]:
+                    url = "/api/v1/" + path
+                    raw = (await client.get(url, params={field: number})).json()["data"]
+                    assert raw["total"] == 1 and raw["items"][0][field] == number
+                    for wrong in (0, -1, 2**63):
+                        assert (await client.get(url, params={field: wrong})).status_code == 422
+                    for mismatch in [{"device_id" if path == "ping-samples" else "interface_id": "other"},
+                                     {"from": "2026-10-13T08:00:00Z", "to": "2026-10-13T09:00:00Z"}]:
+                        filtered = await client.get(url, params={field: number, **mismatch})
+                        assert filtered.json()["data"]["total"] == 0
+
+                async def lookup(question, **extra):
+                    response = await client.post(BASE + "ask", json={**OFFICIAL, "question": question, **extra})
+                    assert response.status_code == 200, response.text
+                    data = response.json()["data"]
+                    assert data["actions"] == []
+                    samples = [e["samples"] for e in data["evidence"]]
+                    sent = model.call_args.args[3][-1]["content"]
+                    assert json.loads(sent)["本轮只读证据"]["samples"] == samples
+                    assert "192.0.2.11" not in sent + response.text
+                    return [r for group in samples for r in group["rows"]]
+
+                row, = await lookup("查 sample-host-1 北京时间2026-10-13 17:00:04 的 Ping 样本")
+                assert (row["sample_id"], row["rtt_ms"], row["packets_received"]) == (5, 1.2, 2)
+                assert row["sampled_at_beijing"] == "2026-10-13T17:00:04+08:00"
+                assert await lookup("查 Ping 样本 #5", page="#performance/latency", selected="sample-host-2") == [row]
+                assert not await lookup("查 sample-host-2 的 Ping 样本 #5")
+                assert not await lookup("查 sample-host-1 2026-10-13 17:00:05 的 Ping 样本")
+                before, = await lookup("上一条", sample_ref={
+                    "kind": "ping", "target": "sample-host-1", "id": 5, "at": row["sampled_at"],
+                })
+                assert (before["sample_id"], before["loss_pct"], before["rtt_ms"]) == (4, 100, None)
+                assert await lookup("查 sample-host-1 在北京时间 2026-10-13 17:00:04 前一条 Ping 样本") == [before]
+                history = [{"role": "assistant", "content":
+                            "2026年10月13日，sample-host-1 的时延分段，最后有效样本时间为北京时间17:00:04。"}]
+                assert await lookup("那条的原始数据", history=history) == [row]
+                metric, first, last = await lookup("查 sample-router:1 的最新一条有效速率及来源计数器")
+                assert metric["source_sample_ids"] == [first["sample_id"], last["sample_id"]] == [1, 2]
+                assert metric["metric_id"] == 2
+                status, = await lookup("查 sample-router:1 的接口状态样本 #1")
+                assert status["oper_status"] == "down"
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("bad", ["查 Ping 样本 #0", "查 Ping 样本 #-1", "给我11条时延样本", "查 DEV 最近十一条 Ping",
+                                  "查 host-999 最近一条 Ping", "查 DEV 2026-02-30 17:00:00 的 Ping 样本",
+                                  "前一条"])
+def test_invalid_sample_criteria_never_fall_back_to_latest(bad, model):
+    with pytest.raises(assistant.ProviderError) as error:
+        submit("ask", {**OFFICIAL, "question": bad})
+    assert error.value.status == 422
+    model.assert_not_called()
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("查 DEV 的最新观测数据", False), ("查 DEV 最新一条 Ping 的有效性", False),
+    ("DEV 最近一条 Ping 是否有效", False), ("DEV 最近一条有效 Ping", True),
+    ("给我一条本轮具体观测数据", False),
+])
+def test_validity_question_does_not_hide_latest_record(question, expected):
+    spec = assistant._sample_query(question, [], "#overview", {})
+    assert spec["kind"] == "ping" and spec["valid_only"] is expected
+    assert spec["target"] == ("dev" if "DEV" in question else "")
+
+
+@pytest.mark.parametrize("selection,accepted", [
+    ('{"choose":[2]}', True), ('{"choose":[2,2]}', True),
+    ('{"choose":[9999]}', False), ('{"choose":[true]}', False),
+    ('{"choose":[1],"url":"/collect"}', False), ('{"choose":[1,2,1]}', False), ("bad", False),
+])
+def test_model_can_only_drill_down_to_returned_sample_ids(selection, accepted, model):
+    rows = [{"sample_id": n, "device_id": device, "sampled_at": "2026-10-13T09:00:04Z", "query_status": "ok",
+             "packets_sent": 2, "packets_received": 2, "rtt_ms": rtt, "loss_pct": 0,
+             "target": "192.0.2.11", "error": "do not forward", "data_source": "live"}
+            for n, device, rtt in [(71, "dev", 1.2), (70, "host-2", 7.5)]]
+    routes = {"/ping-samples?limit=120": rows, "/metrics?limit=240": [],
+              "/ping-samples?device_id=host-2&sample_id=70&limit=1": rows[1:]}
+    read = Mock(side_effect=lambda path: {"items": routes[path], "total": len(routes[path])})
+    model.side_effect = [selection, "已核对。"]
+    result = submit("ask", {**OFFICIAL, "question": "选出分段平均 RTT 最高的一台，再查它最后一条有效 Ping 样本",
+                            "scope": "performance"}, read)
+    assert model.call_count == 2 and not result["actions"]
+    first, final = [json.loads(c.args[3][-1]["content"]) for c in model.call_args_list]
+    assert first["候选查询"]["2"] == {"kind": "ping", "target": "host-2", "record_id": 70}
+    assert "192.0.2.11" not in str([first, final]) and "do not forward" not in str([first, final])
+    assert [c.args[0] for c in read.call_args_list] == list(routes)[:3 if accepted else 2]
+    if accepted:
+        sample, = final["本轮只读证据"]["samples"]
+        assert sample == result["evidence"][-1]["samples"]
+        assert sample["rows"][0]["sample_id"] == 70
+    else:
+        assert "samples" not in final["本轮只读证据"]
+
+
+def test_previous_reference_checked_and_ambiguous_alarms_not_used_as_sample_numbers(model):
+    ref = {"kind": "ping", "target": "dev", "id": 88, "at": "2026-10-13T09:00:04Z"}
+    for changes in ({"target": "/collect"}, {"at": "invalid"}, {"kind": ["ping"]}, {"id": True}):
+        with pytest.raises(assistant.ProviderError) as error:
+            submit("ask", {**OFFICIAL, "question": "上一条", "sample_ref": {**ref, **changes}})
+        assert error.value.status == 422
+    model.assert_not_called()
+    assert assistant._sample_query("故障 #7 的 Ping 样本", [], "#fault", {}) is None
+    assert assistant._sample_query("查 dev 最近 3 次 Ping", [], "#overview", {})["limit"] == 3
+
+
+def test_comparison_ignores_current_page_selection_and_streams_progress(model):
+    records = [{"sample_id": 5, "device_id": "dev", "sampled_at": "2026-10-13T09:00:04Z",
+                "query_status": "ok", "packets_sent": 2, "packets_received": 2, "rtt_ms": 1.5, "loss_pct": 0}]
+    read = Mock(return_value={"items": records, "total": 1})
+    body = {**OFFICIAL, "question": "找出平均时延最高的设备，再看它最后一条样本",
+            "page": "#performance/latency", "selected": "host-2", "scope": "performance"}
+    stream = assistant.AssistantStream(lambda: None)
+    result = assistant.submit("ask", json.dumps(body).encode(), read, stream=stream).result(timeout=5)
+    assert read.call_args_list[0].args[0] == "/ping-samples?limit=120"
+    assert result["evidence"][-1]["samples"]["rows"][0]["sample_id"] == 5
+    events = map(json.loads, stream.take()[0].splitlines())
+    stages = [event["stage"] for event in events if event["type"] == "progress"]
+    assert stages[-4:] == ["followup", "reading", "evidence", "generating"]

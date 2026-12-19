@@ -36,7 +36,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.7.2"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -532,43 +532,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/ping-samples")
     async def ping_samples(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
-                     offset: int = Query(0, ge=0),
-                     from_time: str | None = Query(default=None, alias="from"),
-                     to_time: str | None = Query(default=None, alias="to")):
+                           offset: int = Query(0, ge=0),
+                           sample_id: int | None = Query(None, ge=1, le=9223372036854775807),
+                           from_time: str | None = Query(default=None, alias="from"),
+                           to_time: str | None = Query(default=None, alias="to")):
         start, end = _window(from_time, to_time)
-        return reply(_list(database, "ping_samples", {"device_id": device_id}, limit, offset,
+        return reply(_list(database, "ping_samples", {"device_id": device_id, "sample_id": sample_id}, limit, offset,
                            "sample_id DESC", time_column="sampled_at", start=start, end=end))
 
     @app.get("/api/v1/counter-samples")
     async def counter_samples(interface_id: str | None = None, limit: int = Query(100, ge=1, le=500),
-                        offset: int = Query(0, ge=0),
-                        from_time: str | None = Query(default=None, alias="from"),
-                        to_time: str | None = Query(default=None, alias="to")):
+                              offset: int = Query(0, ge=0),
+                              sample_id: int | None = Query(None, ge=1, le=9223372036854775807),
+                              from_time: str | None = Query(default=None, alias="from"),
+                              to_time: str | None = Query(default=None, alias="to")):
         start, end = _window(from_time, to_time)
-        return reply(_list(database, "counter_samples", {"interface_id": interface_id}, limit, offset,
+        return reply(_list(database, "counter_samples", {"interface_id": interface_id, "sample_id": sample_id}, limit, offset,
                            "sample_id DESC", time_column="sampled_at", start=start, end=end))
 
     @app.get("/api/v1/interface-status-samples")
     async def interface_status_samples(interface_id: str | None = None,
                                        limit: int = Query(100, ge=1, le=500),
                                        offset: int = Query(0, ge=0),
+                                       sample_id: int | None = Query(None, ge=1, le=9223372036854775807),
                                        from_time: str | None = Query(default=None, alias="from"),
                                        to_time: str | None = Query(default=None, alias="to")):
         start, end = _window(from_time, to_time)
-        return reply(_list(database, "interface_status_samples", {"interface_id": interface_id},
+        return reply(_list(database, "interface_status_samples", {"interface_id": interface_id, "sample_id": sample_id},
                            limit, offset, "sample_id DESC", time_column="sampled_at",
                            start=start, end=end))
 
     @app.get("/api/v1/metrics")
     async def metrics(interface_id: str | None = None, limit: int = Query(100, ge=1, le=500),
-                offset: int = Query(0, ge=0),
-                from_time: str | None = Query(default=None, alias="from"),
-                to_time: str | None = Query(default=None, alias="to"),
-                kind: str | None = None):
+                      offset: int = Query(0, ge=0),
+                      metric_id: int | None = Query(None, ge=1, le=9223372036854775807),
+                      from_time: str | None = Query(default=None, alias="from"),
+                      to_time: str | None = Query(default=None, alias="to"),
+                      kind: str | None = None):
         if kind not in (None, "interface_rate"):
             raise HTTPException(422, "metric kind must be interface_rate")
         start, end = _window(from_time, to_time)
-        data = _list(database, "metric_samples", {"interface_id": interface_id}, limit, offset,
+        data = _list(database, "metric_samples", {"interface_id": interface_id, "metric_id": metric_id}, limit, offset,
                      "metric_id DESC", time_column="sampled_at", start=start, end=end)
         for item in data["items"]:
             item["valid"] = bool(item["valid"])

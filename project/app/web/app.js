@@ -406,6 +406,7 @@ function renderTopology(topology) {
   root.append(svg);
 }
 function formatAxisValue(value, unit) {
+  if (unit === 'ms' && value < 1) return `${value.toFixed(3)} ms`;
   if (unit === 'bit/s') {
     if (value >= 1e9) return `${(value / 1e9).toFixed(2)} Gbit/s`;
     if (value >= 1e6) return `${(value / 1e6).toFixed(2)} Mbit/s`;
@@ -505,7 +506,9 @@ function renderLineChart(containerId, samples, series) {
       }
       for (const point of segment) {
         const circle = svgNode('circle', {cx:point.x, cy:point.y, r:segment.length === 1 ? 3 : 2, fill:item.color});
-        circle.append(svgNode('title', {}, `${chartTimestamp.format(Date.parse(point.sample.sampled_at))} · ${item.label} ${formatAxisValue(point.value, item.unit)}`));
+        const number = point.sample.sample_id ?? point.sample.metric_id;
+        const observed = item.field === 'rtt_ms' ? point.value + ' ms' : formatAxisValue(point.value, item.unit);
+        circle.append(svgNode('title', {}, `#${number} · ${chartTimestamp.format(Date.parse(point.sample.sampled_at))} · ${item.label} ${observed}`));
         svg.append(circle);
       }
       segment = [];
@@ -535,7 +538,7 @@ function sourceSummary(samples) {
   return sources.length ? sources.map(named).join('、') : '无来源';
 }
 const rttSeries = {field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c',
-  isValid:item => item.query_status === 'ok' && item.loss_pct !== 100};
+  isValid:item => item.query_status === 'ok' && item.loss_pct !== 100 && item.packets_received !== 0};
 const lossSeries = {field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d',isValid:item => item.query_status === 'ok'};
 const rateSeries = [
   {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c',isValid:item => item.valid === true},
@@ -552,6 +555,23 @@ function preferredRateInterface(interfaces, recent) {
   return preferredObservation(interfaces.filter(item => drawable.has(item.interface_id))) ||
     preferredObservation(interfaces.filter(item => observed.has(item.interface_id))) ||
     preferredObservation(interfaces);
+}
+
+// A diagnostic includes the latest Ping sample ID even for a failed or old
+// measurement. Keep the original default hosts first, independently of iperf.
+function pingTargets(devices, diagnostics, previous = []) {
+  const seen = new Set(diagnostics
+    ? diagnostics.filter(d => d.findings?.some(f => f.ping_sample_id)).map(d => d.device_id)
+    : Array.from(previous,option => option.value));
+  const hosts = [], others = [];
+  for (const device of devices) {
+    if (device.role === 'test-host' || (device.role === 'sample' && device.device_id.startsWith('sample-host-'))) {
+      hosts.push(device);
+    } else if (seen.has(device.device_id) || device.device_id.toLowerCase() === 'dev') {
+      others.push(device);
+    }
+  }
+  return hosts.concat(others);
 }
 
 function trendSegments(samples, series) {
@@ -581,6 +601,15 @@ function trendRange(group) {
   return start + ' – ' + (day(group.start) === day(group.end) ? chartClock.format(group.end) : end);
 }
 
+function pingHistory(id, samples, target, stamp) {
+  table(id, ['样本编号', target === 'target' ? '目标' : '设备', '时间', '发包', '收包', '平均 RTT', '丢包', '查询状态', '来源'],
+    samples.map(item => [
+      '#' + item.sample_id, item[target], stamp(item), item.packets_sent, item.packets_received,
+      trendValue(item,rttSeries) === null ? '未知' : item.rtt_ms + ' ms',
+      trendValue(item,lossSeries) === null ? '未知' : item.loss_pct + '%', badge(item.query_status), badge(item.data_source)
+    ]));
+}
+
 function trendHistory(ping, samples) {
   const rows = samples.slice().reverse();
   const stamp = item => {
@@ -588,16 +617,13 @@ function trendHistory(ping, samples) {
     return Number.isFinite(time) ? chartTimestamp.format(time) : '时间无效';
   };
   if (ping) {
-    table('ping-trend-history', ['目标', '时间', 'RTT', '丢包', '查询状态', '来源'], rows.map(item => [
-      item.target, stamp(item), trendValue(item,rttSeries) === null ? '未知' : item.rtt_ms.toFixed(2) + ' ms',
-      trendValue(item,lossSeries) === null ? '未知' : item.loss_pct + '%', badge(item.query_status), badge(item.data_source)
-    ]));
+    pingHistory('ping-trend-history',rows,'target',stamp);
   } else {
     const rate = value => value === null ? '未知' : formatAxisValue(value,'bit/s');
     const util = value => Number.isFinite(value) && value >= 0 ? value.toFixed(2) + '%' : '未知';
-    table('metrics', ['接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
+    table('metrics', ['速率编号', '接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
       const [incoming, outgoing] = rateSeries.map(series => trendValue(item,series));
-      return [item.interface_id, stamp(item), rate(incoming), rate(outgoing),
+      return ['#' + item.metric_id, item.interface_id, stamp(item), rate(incoming), rate(outgoing),
         [util(incoming === null ? null : item.in_util_pct), util(outgoing === null ? null : item.out_util_pct)].join(' / '),
         incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
     }));
@@ -652,7 +678,7 @@ function createTrend(prefix) {
   async function load(id) {
     const request = ++requestId;
     if (!id) {
-      render({items:[]}, ping ? '没有可选择的测试主机。' : '没有可选择的接口。');
+      render({items:[]}, ping ? '没有可选择的监测对象。' : '没有可选择的接口。');
       return;
     }
     const params = new URLSearchParams({[ping ? 'device_id' : 'interface_id']:id, limit:applied ? '500' : '120', ...applied});
@@ -730,7 +756,7 @@ function createTrend(prefix) {
 const loadPingTrend = createTrend('ping');
 const loadMetricTrend = createTrend('metric');
 
-async function loadFaultHistory(deviceId) {
+async function loadFaultHistory(deviceId, allDiagnostics) {
   const requestId = ++faultHistoryRequestId;
   const summary = $('fault-filter-summary');
   summary.textContent = '正在核对告警、观察记录与连通性样本…';
@@ -740,7 +766,7 @@ async function loadFaultHistory(deviceId) {
     api('/events?' + new URLSearchParams({...filter,state:'active',limit:'500',evidence_limit:'3'})),
     api('/events?' + new URLSearchParams({...filter,state:'recovered',limit:'30',evidence_limit:'3'})),
     api('/ping-samples?' + new URLSearchParams({...filter,limit:'30'})),
-    api('/diagnostics?' + new URLSearchParams(filter))
+    allDiagnostics || api('/diagnostics?' + new URLSearchParams(filter))
   ]);
   const isCurrent = () => requestId === faultHistoryRequestId && $('fault-device').value === deviceId;
   if (!isCurrent()) return;
@@ -813,15 +839,12 @@ async function loadFaultHistory(deviceId) {
 
   if (pingResult.status === 'fulfilled') {
     const samples = pingResult.value.items;
-    table('ping', ['设备', '时间', 'RTT', '丢包', '查询', '来源'], samples.map(item => [
-      item.device_id, localTime(item.sampled_at), item.rtt_ms === null ? '未知' : `${item.rtt_ms.toFixed(2)} ms`,
-      item.loss_pct === null ? '未知' : `${item.loss_pct}%`, badge(item.query_status), badge(item.data_source)
-    ]));
+    pingHistory('ping',samples,'device_id',item => localTime(item.sampled_at));
   } else failed('ping', pingResult.reason);
 
   let diagnosticNote = '';
   if (diagnosticResult.status === 'fulfilled') {
-    const devices = diagnosticResult.value.items;
+    const devices = diagnosticResult.value.items.filter(item => !deviceId || item.device_id === deviceId);
     const sampled = devices.filter(device => device.findings?.length);
     const noSample = devices.filter(device => !device.findings?.length);
     // Only devices with a diagnostic sample get rows; the rest collapse into one
@@ -1138,20 +1161,22 @@ async function refresh(background = false) {
     const faultOptions = [{value:'',label:'所有设备'}, ...devices.items.map(item => ({
       value:item.device_id, label:`${item.device_id} · ${item.address}`}))];
     setOptions(faultSelect, faultOptions, previousFaultDevice, item => item.label);
-    const faultsReady = loadFaultHistory(faultSelect.value);
-    if (!isCurrent()) return;
-    const pingDevices = devices.items.filter(item => item.role === 'test-host' ||
-      (item.role === 'sample' && item.device_id.startsWith('sample-host-')));
-    const pingSelect = $('ping-trend-device');
-    const previousPingDevice = pingSelect.value;
-    setOptions(pingSelect, pingDevices.map(item => ({value:item.device_id,
-      label:`${item.device_id} · ${item.address}`})), previousPingDevice || pingDevices[0]?.device_id, item => item.label);
+    const allDiagnostics = api('/diagnostics');
+    const faultsReady = loadFaultHistory(faultSelect.value, allDiagnostics);
+    const pingReady = allDiagnostics.catch(() => null).then(diagnostics => {
+      if (!isCurrent()) return;
+      const pingSelect = $('ping-trend-device');
+      const pingDevices = pingTargets(devices.items, diagnostics?.items, pingSelect.children);
+      setOptions(pingSelect, pingDevices.map(item => ({value:item.device_id,
+        label:`${item.device_id} · ${item.address}`})), pingSelect.value || pingDevices[0]?.device_id, item => item.label);
+      return loadPingTrend(pingSelect.value);
+    });
     const metricSelect = $('metric-trend-interface');
     const previousInterface = metricSelect.value;
     const preferredInterface = previousInterface || preferredRateInterface(interfaces.items, recentRates.value?.items || []);
     setOptions(metricSelect, interfaces.items.map(item => ({value:item.interface_id,
       label:`${item.interface_id} · ${item.description || '未命名接口'} · ${named(item.data_source)}`})), preferredInterface, item => item.label);
-    await Promise.all([snapshotsReady, faultsReady, loadPingTrend(pingSelect.value), loadMetricTrend(metricSelect.value)]);
+    await Promise.all([snapshotsReady, faultsReady, pingReady, loadMetricTrend(metricSelect.value)]);
     if (!isCurrent()) return;
     const select = $('traffic-interface'), current = select.value; select.replaceChildren();
     if (!interfaces.items.length) {

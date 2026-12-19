@@ -57,7 +57,7 @@ function setup(local, streaming = true) {
     querySelector() { return null; },
     querySelectorAll() { return Array.from(html.matchAll(/href="(#[^"]+)"/g), ([,hash]) => ({hash})); },
   };
-  const state = {calls:[], changes:[], reads:[], admin:ids.get('admin-token'), get};
+  const state = {calls:[], changes:[], reads:[], admin:ids.get('admin-token'), get, ids, location:{hash:'#security/scans'}};
   const NmsAuth = {local,available:local,ready:Promise.resolve(),prepare:async options => {
     if (local) options.headers = {'Content-Type':'application/json', 'X-NMS-Local-Auth':'1'};
     return options;
@@ -93,7 +93,8 @@ function setup(local, streaming = true) {
   const timers = new Set();
   state.tick = seconds => { ms += seconds * 1000; timers.forEach(callback => callback()); };
   state.timers = timers;
-  const context = {document,window:new NodeStub('window'),NmsAuth,location:{hash:'#security/scans'},
+  const context = {document,window:new NodeStub('window'),NmsAuth,location:state.location,
+    named:value => ({live:'真实采集',sample:'演示样例',up:'开启',down:'关闭',sample_gap:'采样间隔过长'})[value] || value || '未知',
     performance:{now:() => ms}, setInterval:fn => { timers.add(fn); return fn; }, clearInterval:fn => timers.delete(fn),
     requestAnimationFrame:setImmediate, cancelAnimationFrame:clearImmediate,
     ReadableStream:streaming ? ReadableStream : undefined, TextDecoder,
@@ -152,6 +153,12 @@ async function verifyProgress() {
   assert.equal(find('tool')[0].dataset.partial,'true');
   assert.equal(find('tool')[0].children[1].textContent,'数据缺失');
   assert.equal(find('tool')[0].children[2].textContent,'11 台逻辑机器');
+  await stream.push({type:'progress',stage:'followup',message:'正在根据现有结果补查'});
+  assert.equal(live('stage').textContent,'正在根据现有结果补查');
+  await stream.push(query);
+  assert.equal(find('tool').length,2);
+  assert.equal(find('tool')[0].dataset.state,'evidence');
+  assert.equal(find('tool')[1].dataset.state,'reading');
   Object.assign(get('body'),{scrollHeight:900,clientHeight:360,scrollTop:12});
   await stream.push({type:'progress',stage:'generating',message:'正在等待模型回答'}, {type:'delta',text:''});
   assert.equal(live('stage').textContent,'正在等待模型回答');
@@ -215,6 +222,81 @@ async function verifyProgress() {
   await fallback;
   assert.equal(legacy.find('answer').length,1);
   assert.equal(legacy.timers.size,0);
+}
+
+async function verifySamples() {
+  const state = setup(true);
+  const {get,find,calls} = state;
+  state.location.hash = '#performance/latency';
+  state.ids.get('ping-trend-device').value = 'dev';
+  await get('open').emit('click');
+  const prompt = get('prompts').children.find(p => p.textContent.includes('最新一条'));
+  prompt.emit('click');
+  assert.match(get('question').value,/dev.*最新一条原始采样.*Ping/);
+  const sampled_at = '2026-12-20T22:13:07Z';
+  const sample = {sample_id:103,device_id:'dev',sampled_at,data_source:'live',query_status:'ok',
+    packets_sent:3,packets_received:0,loss_pct:100,rtt_ms:0,private_field:'must not be rendered'};
+  const group = (kind,...rows) => ({title:'采样明细',href:'#performance/latency',summary:'记录',
+    samples:{kind,target:'',rows}});
+  function reply(...evidence) {
+    state.reply = async () => ({ok:true,status:200,json:async () => ({
+      status:'ok',data:{answer:'请核对采样记录',model:'fixture',evidence}
+    })});
+  }
+  reply(group('ping',sample));
+  await state.ask(get('question').value);
+  assert.equal(calls.at(-1).sample_ref,undefined);
+  assert.equal(calls.at(-1).selected,'dev');
+  assert.equal(find('evidence')[0].tag,'div','sample cards must not open an unrelated device');
+  assert.equal(find('samples')[0].open,true);
+  assert.match(find('sample')[0].textContent,/dev.*Ping #103.*真实采集.*北京时间.*2026-12-21 06:13:07/);
+  assert.match(find('sample')[0].textContent,/发包3 个.*收包0 个.*平均往返时间未知.*丢包率100%/);
+  assert.doesNotMatch(find('sample')[0].textContent,/must not be rendered/);
+  get('scope').value = 'security';
+  find('follow')[0].emit('click');
+  assert.equal(calls.length,2);
+  assert.equal(get('scope').value,'auto');
+  assert.equal(get('question').value,'查 dev 在北京时间 2026-12-21 06:13:07 前一条 Ping 样本');
+  reply(group('ping',{...sample,sample_id:102,packets_received:3,loss_pct:0},
+    {...sample,sample_id:101,packets_received:3,loss_pct:0,rtt_ms:0.031}));
+  await state.ask(get('question').value);
+  assert.deepEqual(calls.at(-1).sample_ref,{kind:'ping',target:'dev',id:103,at:sampled_at});
+  assert.equal(find('samples').at(-1).open,false);
+  assert.match(find('sample')[1].textContent,/平均往返时间0 ms.*丢包率0%/);
+  assert.match(find('sample')[2].textContent,/平均往返时间0\.031 ms/);
+
+  const metric = {metric_id:31,interface_id:'dev:2',sampled_at,data_source:'sample',
+    valid:false,in_rate_bps:0,out_rate_bps:100,source_sample_ids:[4,5,'bad'],invalid_reason:'sample_gap'};
+  reply(group('metric',metric));
+  await state.ask('查接口速率 #31');
+  assert.equal(calls.at(-1).sample_ref.id,102);
+  assert.match(find('sample').at(-1).textContent,/dev:2.*速率 #31.*演示样例.*入速率未知.*出速率未知.*采样间隔过长/);
+  const counters = find('follow').filter(btn => btn.textContent.includes('计数器'));
+  assert.deepEqual(counters.map(btn => btn.textContent),['查计数器 #4','查计数器 #5']);
+  counters[1].emit('click');
+  assert.equal(get('question').value,'查 dev:2 的原始计数器 #5');
+  const row = {sample_id:5,interface_id:'dev:2',sampled_at,query_status:'ok',data_source:'live'};
+  reply(group('counter',{...row,in_octets:'18446744073709551615',out_octets:'0'}));
+  await state.ask(get('question').value);
+  assert.deepEqual(calls.at(-1).sample_ref,{kind:'metric',target:'dev:2',id:31,at:sampled_at});
+  assert.match(find('sample').at(-1).textContent,/18446744073709551615 字节.*出流量0 字节/);
+  reply(group('status',{...row,admin_status:'up',oper_status:'down'}));
+  await state.ask('查看接口状态');
+  assert.equal(calls.at(-1).sample_ref.kind,'counter');
+  assert.match(find('sample').at(-1).textContent,/管理状态开启.*运行状态关闭/);
+  reply();
+  await state.ask('请比较上一条记录');
+  assert.equal(calls.at(-1).sample_ref.kind,'status');
+  get('clear').emit('click');
+  await state.ask('全网概览');
+  assert.equal(calls.at(-1).sample_ref,undefined);
+  assert.deepEqual(calls.at(-1).history,[]);
+  reply(group('ping',sample));
+  await state.ask('查 dev 最新的 Ping 样本');
+  state.pick('provider','official');
+  state.pick('key','fixture-key','input');
+  await state.ask('采集情况');
+  assert.equal(calls.at(-1).sample_ref,undefined);
 }
 
 async function main() {
@@ -281,6 +363,7 @@ async function main() {
   await local.get('disconnect').emit('click');
   assert.equal(local.find('answer').length,0);
   await verifyProgress();
-  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、证据、受控确认、分片流、计时、停止等待、断连与 JSON 兼容。');
+  await verifySamples();
+  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、证据、受控确认、分片流、计时、停止等待、断连与 JSON 兼容。');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -33,6 +33,15 @@ _GAP = 300  # display segments match app/web/app.js, not the rate calculation th
 _COUNT_KEYS = ("machines", "devices", "interfaces", "routes", "confirmed_alarms",
                "observation_events", "open_risks", "unresolved_risks", "default_snmp_risks",
                "scan_observations", "sample_unresolved_risks")
+_SAMPLE_ROUTES = {
+    "ping": ("/ping-samples", "sample_id", "device_id", "Ping"),
+    "metric": ("/metrics", "metric_id", "interface_id", "速率"),
+    "counter": ("/counter-samples", "sample_id", "interface_id", "计数器"),
+    "status": ("/interface-status-samples", "sample_id", "interface_id", "接口状态"),
+}
+_INVALID_REASONS = ("first_or_previous_invalid_sample", "sample_gap", "query_failed", "source_changed",
+                    "non_increasing_time", "agent_restarted", "counter_discontinuity", "counter_reset_or_wrap")
+_BEIJING = timezone(timedelta(hours=8))
 
 
 def validate_target(target: str) -> str:
@@ -180,8 +189,9 @@ def _diagnostics(data):
     result = []
     for row in _items(data):
         findings = row["findings"]
+        ping_id = next((_int(f["ping_sample_id"]) for f in findings if "ping_sample_id" in f), None)
         result.append({"device_id": _id(row.get("device_id")), "sampled_at": _stamp(_date(row.get("sampled_at"))),
-                       "stale": row.get("stale") is not False, "data_source": _source(row),
+                       "stale": row.get("stale") is not False, "data_source": _source(row), "ping_sample_id": ping_id,
                        "findings": _counts(_choice(f.get("code"), (*_FAULTS, "ping_replied", "measurement_unknown"))
                                            for f in findings)})
     return {"diagnostics": result[:20], "root_cause_confirmed": False}
@@ -238,7 +248,182 @@ def _values(row, rate):
     if row.get("query_status") != "ok":
         return None, None
     loss = _number(row.get("loss_pct"), 100)
-    return _number(row.get("rtt_ms")) if loss != 100 else None, loss
+    rtt = None if loss == 100 or row.get("packets_received") == 0 else _number(row.get("rtt_ms"))
+    return rtt, loss
+
+
+def _sample_time(value):
+    # The backend accepts paired [from, to) bounds in UTC seconds only.
+    dt = _date(value)
+    if dt is None or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d\d:[0-5]\d)", value
+    ):
+        raise ValueError("样本时间须为带时区的 ISO 时间")
+    return dt
+
+
+def _uint_text(value):
+    # Keep counter precision across JSON and JavaScript, including legitimate zeros.
+    if type(value) is int and 0 <= value < 2**64:
+        return str(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) and int(value) < 2**64:
+        return value
+    return None
+
+
+def _sample_fields(kind, row):
+    if kind == "metric":
+        ids = row.get("source_sample_ids")
+        values = {"valid": row.get("valid") if type(row.get("valid")) is bool else None,
+                  "interval_start": _stamp(_date(row.get("interval_start"))),
+                  "source_sample_ids": ids if isinstance(ids, list) and len(ids) <= 2 and all(_int(i) for i in ids)
+                  else None}
+        measurement = row if values["valid"] else {}
+        for key in ("in_delta_bytes", "out_delta_bytes"):
+            values[key] = _uint_text(measurement.get(key))
+        for key in ("in_rate_bps", "out_rate_bps", "in_util_pct", "out_util_pct"):
+            values[key] = _number(measurement.get(key))
+    else:
+        values = {"query_status": _choice(row.get("query_status"), ("ok", "error", "timeout", "unavailable"))}
+        measurement = row if values["query_status"] == "ok" else {}
+        if kind == "ping":
+            values["rtt_ms"], values["loss_pct"] = _values(row, False)
+            for key in ("packets_sent", "packets_received"):
+                values[key] = _int(measurement.get(key))
+        elif kind == "status":
+            for key in ("admin_status", "oper_status"):
+                value = measurement.get(key)
+                values[key] = _choice(value, ("up", "down", "testing")) if value is not None else None
+        else:
+            for key in ("in_octets", "out_octets", "sys_uptime_ticks", "discontinuity_ticks"):
+                values[key] = _uint_text(measurement.get(key))
+    if kind in ("metric", "counter"):
+        reason = row.get("invalid_reason")
+        values["invalid_reason"] = _choice(reason, _INVALID_REASONS) if reason is not None else None
+    return values
+
+
+def _usable(kind, fields):
+    if kind in ("ping", "metric"):
+        return _values(fields, kind == "metric") != (None, None)
+    if fields["query_status"] != "ok":
+        return False
+    if kind == "status":
+        return all(fields[key] not in (None, "unknown") for key in ("admin_status", "oper_status"))
+    return all(fields[k] is not None for k in ("in_octets", "out_octets")) and fields["invalid_reason"] is None
+
+
+def read_samples(kind, read, target="", *, record_id=None, at=None, before=None, limit=1, valid_only=False) -> dict:
+    """Read one bounded page and recheck identity, target and time before projecting any sample."""
+    if not isinstance(kind, str) or kind not in _SAMPLE_ROUTES:
+        raise ValueError("未知样本类别")
+    if type(limit) is not int or not 1 <= limit <= 10 or type(valid_only) is not bool:
+        raise ValueError("每次查询 1 到 10 条样本，有效筛选须为布尔值")
+    if record_id is not None and not _int(record_id):
+        raise ValueError("样本编号须为正整数")
+    if at is not None and before is not None:
+        raise ValueError("指定时刻和早于时刻不可同时使用")
+    target = validate_target(target)
+    if target and (":" in target) != (kind != "ping"):
+        raise ValueError("Ping 样本按设备查询，其余样本按接口查询")
+    path, primary, entity, _ = _SAMPLE_ROUTES[kind]
+    params = {}
+    if target:
+        params[entity] = target
+    if record_id is not None:
+        params[primary] = record_id
+    start = end = None
+    try:
+        if at is not None:
+            start = _sample_time(at).replace(microsecond=0)
+            end = start + timedelta(seconds=1)
+        elif before is not None:
+            end = _sample_time(before)
+            start = datetime.min.replace(tzinfo=timezone.utc)
+            if end <= start:
+                raise ValueError("超出可查询的样本时间范围")
+        if end:
+            # Round the API upper bound up, then enforce the exact cutoff locally.
+            params["from"] = _stamp(start)
+            params["to"] = _stamp(end + timedelta(seconds=1) if end.microsecond else end)
+    except OverflowError:
+        raise ValueError("超出可查询的样本时间范围") from None
+    search_limit = 1 if record_id else 120 if valid_only else limit
+    params["limit"] = search_limit
+    result = {"kind": kind, "target": target, "rows": [], "limit": limit, "valid_only": valid_only,
+              "search_limit": search_limit}
+    try:
+        data = read(path + "?" + urlencode(params))
+        page = _items(data)
+        total = _int(data.get("total"))
+        candidates = []
+        rejected = 0
+        for row in page[:120]:
+            number = _int(row.get(primary))
+            owner = _id(row.get(entity), kind != "ping")
+            dt = _date(row.get("sampled_at"))
+            if (not number or (record_id and number != record_id) or not owner or (target and owner != target)
+                    or not dt or (start and not start <= dt < end)):
+                rejected += 1
+                continue
+            fields = _sample_fields(kind, row)
+            if valid_only and not _usable(kind, fields):
+                continue
+            fields.update({primary: number, entity: owner, "sampled_at": _stamp(dt),
+                           "sampled_at_beijing": dt.astimezone(_BEIJING).isoformat(timespec="seconds"),
+                           "data_source": _source(row)})
+            candidates.append((dt, number, fields))
+        candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        requested = 1 if record_id else limit
+        scanned = min(120, len(page))
+        result.update(rows=[row[2] for row in candidates[:requested]], scanned=scanned,
+                      truncated=total > scanned if total is not None else scanned >= search_limit,
+                      insufficient=len(candidates) < requested, rejected=rejected)
+        if rejected and not candidates:
+            result["unavailable"] = [kind]
+    except Exception:
+        result["unavailable"] = [kind]
+    return result
+
+
+def sample_summary(result: dict) -> str:
+    """Describe the newest matching sample without interpolating missing measurements."""
+    if result.get("unavailable"):
+        return "样本不可用，状态未知"
+    _, primary, entity, label = _SAMPLE_ROUTES[result["kind"]]
+    rows = result["rows"]
+    parts = []
+    if rows:
+        row = rows[0]
+        parts.append(f"{label} #{row[primary]} · {row[entity]}")
+        parts.append(row["sampled_at_beijing"][:19].replace("T", " ") + " 北京时间")
+        if result["kind"] == "ping":
+            if row["query_status"] == "ok":
+                if row["loss_pct"] is not None:
+                    parts.append(f"丢包 {row['loss_pct']}%")
+                if row["rtt_ms"] is not None and row["loss_pct"] != 100:
+                    parts.append(f"时延 {row['rtt_ms']} ms")
+        elif result["kind"] == "metric" and row["valid"] is not True:
+            parts.append("无效样本" if row["valid"] is False else "有效性未知")
+        elif result["kind"] == "status":
+            states = {"up": "开启", "down": "关闭", "testing": "测试中"}
+            parts.append("管理 / 运行 " + " / ".join(states.get(row[k], "未知") for k in ("admin_status", "oper_status")))
+        else:
+            for direction, text in (("in", "入"), ("out", "出")):
+                suffix, unit = ("rate_bps", "bit/s") if result["kind"] == "metric" else ("octets", "字节")
+                value = row[direction + "_" + suffix]
+                if value is not None:
+                    parts.append(f"{text} {value} {unit}")
+        if row.get("query_status", "ok") != "ok":
+            parts.append("采集未成功")
+        parts.append({"live": "实测", "sample": "样例数据"}.get(row["data_source"], "来源待核实"))
+        if len(rows) > 1:
+            parts.append(f"共返回 {len(rows)} 条，以上为最新一条")
+    else:
+        parts.append(f"未找到匹配的{label}样本")
+    if result["valid_only"] and result["insufficient"]:
+        parts.append(f"已检索 {result['scanned']} 条，有效样本不足")
+    return " · ".join(parts)
 
 
 def _trend(rows, rate):
@@ -247,13 +432,13 @@ def _trend(rows, rate):
     for row in rows:
         dt, values = _date(row.get("sampled_at")), _values(row, rate)
         if dt and values != (None, None):
-            points.append((dt, _source(row), values))
-    points.sort(key=lambda p: p[0])
-    result = {"loaded": len(rows), "invalid": len(rows) - len(points)}
+            record_id = _int(row.get("metric_id" if rate else "sample_id")) or None
+            points.append((dt, _source(row), values, record_id))
+    points.sort(key=lambda p: (p[0], p[3] or 0))
+    result = {"loaded": len(rows), "invalid": len(rows) - len(points),
+              "last_valid_id": points[-1][3] if points else None}
     if rate:
-        reasons = ("first_or_previous_invalid_sample", "sample_gap", "query_failed", "source_changed",
-                   "non_increasing_time", "agent_restarted", "counter_discontinuity", "counter_reset_or_wrap")
-        result["invalid_reasons"] = _counts(_choice(r.get("invalid_reason"), reasons)
+        result["invalid_reasons"] = _counts(_choice(r.get("invalid_reason"), _INVALID_REASONS)
                                             for r in rows if r.get("valid") is not True)
     if not points:
         return result
@@ -292,6 +477,7 @@ def _performance(data, rate, target):
         trend = _trend(group, False)
         summaries[device] = {
             "valid": trend.get("latest_segment_valid", 0), "invalid": trend["invalid"],
+            "last_valid_id": trend["last_valid_id"],
             "last_valid_at": trend.get("end"), "source": trend.get("data_source"),
             "last_loss_pct": (trend.get("loss_pct") or {}).get("last"),
             "mean_rtt_ms": (trend.get("rtt_ms") or {}).get("mean"),

@@ -6,13 +6,13 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.7.1">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.7.1">
-  <script defer src="/static/auth.js?v=0.7.1"></script>
-  <script defer src="/static/topology.js?v=0.7.1"></script>
-  <script defer src="/static/app.js?v=0.7.1"></script>
-  <script defer src="/static/views.js?v=0.7.1"></script>
-  <script defer src="/static/assistant.js?v=0.7.1"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.7.2">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.7.2">
+  <script defer src="/static/auth.js?v=0.7.2"></script>
+  <script defer src="/static/topology.js?v=0.7.2"></script>
+  <script defer src="/static/app.js?v=0.7.2"></script>
+  <script defer src="/static/views.js?v=0.7.2"></script>
+  <script defer src="/static/assistant.js?v=0.7.2"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -205,13 +205,13 @@
       <div id="performance-tab-latency" class="subpage">
         <div class="trend-toolbar">
           <h3>端到端时延与丢包趋势</h3>
-          <div class="trend-mode" role="group" aria-label="测试主机趋势筛选">
+          <div class="trend-mode" role="group" aria-label="监测对象趋势筛选">
             <button type="button" id="ping-trend-auto" aria-pressed="true">自动过滤</button>
             <button type="button" id="ping-trend-manual" aria-pressed="false" aria-controls="ping-trend-form" aria-expanded="false">手动选时段</button>
           </div>
         </div>
         <div class="trend-selectors">
-          <label>测试主机<select id="ping-trend-device"></select></label>
+          <label>监测对象<select id="ping-trend-device"></select></label>
           <label id="ping-trend-segment-field" hidden>有效时段（北京时间）<select id="ping-trend-segments"></select></label>
         </div>
         <form class="trend-window" id="ping-trend-form" hidden>

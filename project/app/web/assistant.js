@@ -9,6 +9,7 @@
   const currentPage = () => routes.has(location.hash) ? location.hash : '#overview';
   const token = () => document.getElementById('admin-token').value.trim();
   const history = [];
+  let sampleRef = null;
   let available = {}, started = false, busy = false, secret = '', keyOrigin = '';
   const node = (tag, text, className) => {
     const child = document.createElement(tag);
@@ -127,16 +128,19 @@
           firstText = false;
         }
         streamText.appendData(event.text);
-      } else if (event.type === 'progress' && typeof event.message === 'string') {
+      } else if (event.type === 'progress' && (typeof event.message === 'string' || event.stage === 'followup')) {
+        // A second pass may query the same tool again. Keep its first result visible.
+        if (event.stage === 'followup') rows.clear();
+        const message = event.message || '正在根据现有结果补查';
         card.dataset.stage = event.stage;
-        stage.textContent = event.message;
+        stage.textContent = message;
         if (event.stage === 'retry' || event.stage === 'fallback') {
           streamText = null;
           draft.replaceChildren();
         }
         if (event.stage === 'reading' || event.stage === 'evidence') tool(event);
-        const title = event.title && !event.message.includes(event.title) ? ' · ' + event.title : '';
-        record(event.message + title + (event.summary ? ' · ' + event.summary : ''));
+        const title = event.title && !message.includes(event.title) ? ' · ' + event.title : '';
+        record(message + title + (event.summary ? ' · ' + event.summary : ''));
       }
     }
     return {
@@ -235,6 +239,7 @@
   function clearChat() {
     messages.replaceChildren();
     history.length = 0;
+    sampleRef = null;
     question.value = '';
     el('scope').value = 'auto';
     el('welcome').hidden = false;
@@ -382,9 +387,12 @@
       '#security/scans':'最近有持续的入站探测吗？请说明监听覆盖范围。',
       '#operations':'最近的采集成功吗？哪些数据可能已经过期？'
     };
+    const samplePrompt = page === '#performance/rates' && selection
+      ? '查 ' + selection + ' 最新一条原始采样，列出接口速率编号及进出速率。'
+      : '查 ' + (selected('ping-trend-device') || 'DEV') + ' 最新一条原始采样，这轮 Ping 发了多少包，收到多少包？';
     el('prompts').replaceChildren();
     for (const text of [prompts[page] || prompts[primary],
-      primary === '#fault' ? prompts['#operations'] : '有哪些观察记录尚未达到告警条件？',
+      primary === '#performance' ? samplePrompt : primary === '#fault' ? prompts['#operations'] : '有哪些观察记录尚未达到告警条件？',
       primary === '#security' ? prompts['#overview'] : prompts['#security/scans']]) {
       const prompt = button(text, 'assistant-prompt');
       prompt.addEventListener('click', () => {
@@ -406,6 +414,7 @@
       const local = result.local_profile && (available['1017'] || available['1214']);
       provider.querySelector('[value="local"]').disabled = !local;
       if (!started || (provider.value === 'local' && !local)) {
+        if (started) { clearChat(); forgetKey(); }
         provider.value = local ? 'local' : 'official';
         configure();
         settings.open = !local;
@@ -426,8 +435,91 @@
   });
   window.addEventListener('hashchange', () => { if (dialog.open) shortcuts(); });
 
+  const sampleTypes = {ping:'Ping', metric:'接口速率', counter:'原始计数器', status:'接口状态'};
+  const sampleId = value => Number.isSafeInteger(value) && value > 0;
+  function sampleTime(at) {
+    if (typeof at !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(at) || !Number.isFinite(Date.parse(at))) return '';
+    return new Date(Date.parse(at) + 8 * 3600000).toISOString().slice(0,19).replace('T',' ');
+  }
+  function sampleReference(kind, row) {
+    const target = kind === 'ping' ? row.device_id : row.interface_id;
+    const id = kind === 'metric' ? row.metric_id : row.sample_id;
+    if (!sampleId(id) || typeof target !== 'string' || !/^[\w-]{1,40}(?::[1-9]\d{0,8})?$/.test(target) ||
+        !sampleTime(row.sampled_at)) return null;
+    return {kind, target, id, at:row.sampled_at};
+  }
+  function sampleRow(kind, row) {
+    const ref = sampleReference(kind,row);
+    const target = kind === 'ping' ? row.device_id : row.interface_id;
+    const id = kind === 'metric' ? row.metric_id : row.sample_id;
+    const when = sampleTime(row.sampled_at);
+    const item = node('div', '', 'assistant-sample');
+    const head = node('div', '', 'assistant-sample-head');
+    head.append(node('strong', (target || '未知对象') + ' · ' + sampleTypes[kind] + (sampleId(id) ? ' #' + id : '')),
+      node('span', '来源 · ' + named(row.data_source)));
+    item.append(head, node('div', '采样时间（北京时间）' + (when || '未知'), 'assistant-sample-time'));
+    const facts = node('dl');
+    const add = (label,value) => facts.append(node('dt',label),node('dd',value));
+    const numeric = (value,unit) => Number.isFinite(value) && value >= 0 ? value + unit : '未知';
+    // Keep 64-bit counter strings intact. Number conversion can round off bytes.
+    const integer = (value, unit) => (typeof value === 'string' && /^\d+$/.test(value)) ||
+      (Number.isSafeInteger(value) && value >= 0) ? value + unit : '未知';
+    if (kind === 'ping') {
+      add('本轮发包',numeric(row.packets_sent,' 个'));
+      add('本轮收包',numeric(row.packets_received,' 个'));
+      const measured = row.query_status === 'ok';
+      add('平均往返时间',measured && row.loss_pct !== 100 && row.packets_received !== 0 ? numeric(row.rtt_ms,' ms') : '未知');
+      add('丢包率',measured && row.loss_pct <= 100 ? numeric(row.loss_pct,'%') : '未知');
+    } else if (kind === 'metric') {
+      add('有效性',row.valid === true ? '有效' : row.valid === false ? '无效' : '未知');
+      if (row.interval_start) add('区间起点',sampleTime(row.interval_start) || '未知');
+      add('入速率',row.valid === true ? numeric(row.in_rate_bps,' bit/s') : '未知');
+      add('出速率',row.valid === true ? numeric(row.out_rate_bps,' bit/s') : '未知');
+      if (row.valid === true) {
+        add('区间入流量',integer(row.in_delta_bytes,' 字节'));
+        add('区间出流量',integer(row.out_delta_bytes,' 字节'));
+        add('入利用率',numeric(row.in_util_pct,'%'));
+        add('出利用率',numeric(row.out_util_pct,'%'));
+      }
+    } else if (kind === 'counter') {
+      add('累计入流量',integer(row.in_octets,' 字节'));
+      add('累计出流量',integer(row.out_octets,' 字节'));
+      add('设备运行计时',integer(row.sys_uptime_ticks,' ticks'));
+      add('计数中断标记',integer(row.discontinuity_ticks,' ticks'));
+    } else {
+      add('管理状态',named(row.admin_status));
+      add('运行状态',named(row.oper_status));
+    }
+    if (kind !== 'metric' || row.query_status) add('查询状态',named(row.query_status));
+    if (row.invalid_reason) add('无效原因',named(row.invalid_reason));
+    item.append(facts);
+    const follow = node('div', '', 'assistant-followups');
+    function suggest(label,text) {
+      const next = button(label,'assistant-follow');
+      next.title = '填入问题，确认后再发送';
+      next.addEventListener('click', () => {
+        if (busy) return;
+        el('scope').value = 'auto';
+        question.value = text;
+        question.focus();
+      });
+      follow.append(next);
+    }
+    if (ref) {
+      suggest('查前一条', '查 ' + target + ' 在北京时间 ' + when + ' 前一条 ' + sampleTypes[kind] + ' 样本');
+      if (kind === 'metric' && Array.isArray(row.source_sample_ids)) {
+        for (const source of row.source_sample_ids.filter(sampleId)) {
+          suggest('查计数器 #' + source, '查 ' + target + ' 的原始计数器 #' + source);
+        }
+      }
+      item.append(follow);
+    }
+    return item;
+  }
+
   function evidenceCard(item) {
-    const safe = routes.has(item.href);
+    // A plain performance hash can open a different device. Show exact rows here.
+    const safe = !item.samples && routes.has(item.href);
     const card = node(safe ? 'a' : 'div', '', 'assistant-evidence');
     if (safe) card.href = item.href;
     card.append(node('strong',item.title), node('span',item.summary));
@@ -435,6 +527,14 @@
       const parsed = Date.parse(item.time);
       card.append(node('small', '查询于 ' + (Number.isFinite(parsed) && /(?:Z|[+-]\d\d:\d\d)$/.test(item.time)
         ? localTime(item.time) + '（北京时间）' : item.time)));
+    }
+    const {kind,rows} = item.samples || {};
+    if (Object.hasOwn(sampleTypes,kind) && Array.isArray(rows) && rows.length) {
+      const details = node('details','','assistant-samples');
+      details.open = rows.length === 1;
+      details.append(node('summary','查看样本明细 · ' + rows.length + ' 条'));
+      for (const row of rows) details.append(sampleRow(kind,row));
+      card.append(details);
     }
     return card;
   }
@@ -521,11 +621,17 @@
     }
     for (const action of data.actions || []) appendAction(reply, action);
     messages.append(reply);
+    for (const {samples} of data.evidence || []) {
+      if (!samples || !Object.hasOwn(sampleTypes,samples.kind) || !Array.isArray(samples.rows)) continue;
+      const ref = samples.rows.map(row => sampleReference(samples.kind,row)).find(Boolean);
+      if (ref) sampleRef = ref;
+    }
   }
   function chatPayload(config, text) {
     const payload = {...config, question:text, scope:el('scope').value, page:currentPage(), history:history.slice(-8)};
     const selection = pageSelection(payload.page);
     if (selection) payload.selected = selection;
+    if (sampleRef) payload.sample_ref = sampleRef;
     while (payload.history.length && new TextEncoder().encode(JSON.stringify(payload)).length > 63000) {
       payload.history.splice(0,2);
     }
