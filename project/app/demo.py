@@ -116,18 +116,29 @@ def load_demo(db_path: Path | None = None) -> bool:
                        '125','250',100,200,0.0001,0.0002,1,NULL,?,'sample')""",
             (encode(counter_ids),),
         )
-        db.execute("""INSERT INTO service_baselines(device_id,port,allowed,note,data_source)
-                   VALUES ('sample-host-1',5201,0,'样例：不应开放','sample')""")
+        db.execute("""INSERT INTO service_baselines(device_id,port,protocol,allowed,note,data_source)
+                   VALUES ('sample-host-1',5201,'tcp',0,'样例：不应开放','sample')""")
         check_id = db.execute(
-            """INSERT INTO service_checks(device_id,port,observed_at,state,error,data_source)
-               VALUES ('sample-host-1',5201,'2026-10-13T09:00:05Z','open',NULL,'sample')"""
+            """INSERT INTO service_checks(device_id,port,protocol,observed_at,state,error,data_source)
+               VALUES ('sample-host-1',5201,'tcp','2026-10-13T09:00:05Z','open',NULL,'sample')"""
         ).lastrowid
         db.execute(
+            """INSERT INTO service_changes(device_id,port,protocol,change_type,from_state,
+               to_state,observed_at,data_source)
+               VALUES ('sample-host-1',5201,'tcp','first_observed',NULL,'open',
+                       '2026-10-13T09:00:05Z','sample')""")
+        risk_id = db.execute(
             """INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,
                resolved_at,evidence,data_source)
                VALUES ('sample-host-1','unexpected_open_tcp_5201','warning','open',
                        '2026-10-13T09:00:05Z','2026-10-13T09:00:05Z',NULL,?,'sample')""",
             (encode({"check_id": check_id, "port": 5201, "basis": "构造服务基线"}),),
+        ).lastrowid
+        db.execute(
+            """INSERT INTO risk_events(risk_id,action,from_state,to_state,actor,at,note)
+               VALUES (?,'created',NULL,'open','system','2026-10-13T09:00:05Z',
+                       '构造样例：基线声明 5201 不应开放，主动检查观测到开放；不代表已确认漏洞')""",
+            (risk_id,),
         )
         db.execute(
             """INSERT INTO tasks(task_id,type,task_state,client_device_id,server_device_id,

@@ -95,7 +95,7 @@
       row(technical,'身份依据',item.identity_basis);
       const addresses=health.discovery?.query_status==='ok'?'当前接口地址见配置页':item.addresses.map(a=>a.address).join('、');
       row(technical,'接口地址',addresses);
-      const config=el('a','查看接口与地址明细');config.href='#config';box.append(config);
+      const config=el('a','查看接口与地址明细');config.href='#config/addresses';box.append(config);
       for(const event of health.events||[]){const link=el('a',`故障 #${event.event_id} · ${event.type==='interface_oper_down'?'接口运行异常':'连通性异常'}`,'topology-evidence');link.href=`/events/${event.event_id}`;box.append(link);}
       for(const risk of health.risks||[]){const link=el('a',`风险 #${risk.risk_id} · ${typeof window.named==='function'?window.named(risk.rule_id):risk.rule_id.startsWith('tcp_port_scan_')?'入站扫描线索':risk.rule_id==='snmp_common_default_read_access'?'默认 SNMP 凭据可读':risk.rule_id}`,'topology-evidence');link.href=`/risks/${risk.risk_id}`;box.append(link);}
     }else{
@@ -113,17 +113,18 @@
   function paint(container, detailId) {
     const root=$(container);if(!root)return;root.replaceChildren();
     const coords={DEV:[620,55],R1:[170,325],R2:[380,325],R3:[170,600],R4:[380,600],R5:[700,325],R6:[605,600],R7:[800,600],R8:[1050,325],R9:[955,600],R10:[1150,600]};
-    let extra=0;for(const node of graph.nodes)if(!coords[node.node_id])coords[node.node_id]=[120+(extra%5)*240,790+Math.floor(extra++/5)*150];
-    const height=extra?900+Math.floor((extra-1)/5)*150:740;
+    let extra=0;for(const node of graph.nodes)if(!coords[node.node_id])coords[node.node_id]=[120+(extra%5)*240,795+Math.floor(extra++/5)*180];
+    const height=extra?905+Math.floor((extra-1)/5)*180:740;
     const drawing=svg('svg',{viewBox:`0 0 1280 ${height}`,role:'group','aria-label':'机器与接口子网状态图'});
     drawing.style.width=`${zoom*100}%`;if(fitted)drawing.style.minWidth='0';
+    const captions=svg('g',{'pointer-events':'none'});
     const bands=[[50,245,425,'子网 1 · R1—R4'],[530,245,345,'子网 2 · R5—R7'],[900,245,340,'子网 3 · R8—R10']];
-    for(const [x,y,w,title] of bands){drawing.append(svg('rect',{x,y,width:w,height:460,rx:20,fill:'#f8fafc',stroke:'#e2e8f0'}),svg('text',{x:x+20,y:y+32,class:'topology-zone'},title));}
+    for(const [x,y,w,title] of bands){drawing.append(svg('rect',{x,y,width:w,height:460,rx:20,fill:'#f8fafc',stroke:'#e2e8f0'}));captions.append(svg('text',{x:x+20,y:y+32,class:'topology-zone'},title));}
     const buses={};
     for(const [i,bus] of graph.buses.entries()){
       const isMain=bus.label==='192.168.0.0/24', isThird=bus.label==='192.168.3.0/29';
       const b=isMain?{x:170,y:180,w:880}:isThird?{x:955,y:460,w:195}:{x:70,y:710+i*25,w:1140};buses[bus.bus_id]=b;
-      drawing.append(svg('rect',{x:b.x,y:b.y-5,width:b.w,height:10,rx:5,fill:'#e2e8f0',stroke:'#94a3b8'}),svg('text',{x:b.x+b.w/2,y:b.y-18,'text-anchor':'middle',class:'topology-network'},`${bus.label} · 共享子网`));
+      drawing.append(svg('rect',{x:b.x,y:b.y-5,width:b.w,height:10,rx:5,fill:'#e2e8f0',stroke:'#94a3b8'}));captions.append(svg('text',{x:b.x+b.w/2,y:b.y-18,'text-anchor':'middle',class:'topology-network'},`${bus.label} · 共享子网`));
     }
     const matchIds=new Set(graph.nodes.filter(matches).map(n=>n.node_id));
     const alertOnly=$('topology-alerts-only')?.checked;
@@ -139,13 +140,19 @@
       if(!bus){const x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;g.append(svg('text',{x,y:y-13,'text-anchor':'middle',class:'topology-edge-label'},edge.network.replace('192.168.','')));}
       activate(g,()=>choose('edge',edge.edge_id,container),`${edge.network} ${edge.health.label}，查看接口依据`);drawing.append(g);
     }
-    for(const node of graph.nodes){
+    drawing.append(captions);
+    for(const [index,node] of graph.nodes.entries()){
       const [x,y]=coords[node.node_id],h=node.health;
       const g=svg('g',{'data-node-id':node.node_id,'data-state':h.state,class:'topology-machine'});
       g.setAttribute('opacity',!matches(node)||(alertOnly&&h.state==='healthy')?.2:1);
       if(selected?.type==='node'&&selected.id===node.node_id)g.append(svg('circle',{cx:x,cy:y,r:43,fill:'none',stroke:'#0f172a','stroke-width':2}));
       g.append(svg('circle',{cx:x,cy:y,r:34,fill:COLORS[h.state],stroke:'#fff','stroke-width':4}));
-      g.append(svg('text',{x,y:y+6,'text-anchor':'middle',fill:'#fff','font-size':18,'font-weight':700},node.label));
+      const compact=/^[A-Za-z0-9]{1,3}$/.test(node.label);
+      if(!compact){
+        const label=node.label.length>13?node.label.slice(0,12)+'…':node.label;
+        g.append(svg('text',{x,y:y-51,'text-anchor':'middle',class:'topology-node-name'},label));
+      }
+      g.append(svg('text',{x,y:y+6,'text-anchor':'middle',fill:'#fff','font-size':18,'font-weight':700},compact?node.label:'N'+(index+1)));
       g.append(svg('circle',{cx:x+28,cy:y-27,r:12,fill:'#fff',stroke:COLORS[h.state],'stroke-width':2}),svg('text',{x:x+28,y:y-22,'text-anchor':'middle',fill:COLORS[h.state],'font-size':17,'font-weight':700},SYMBOLS[h.state]));
       g.append(svg('text',{x,y:y+58,'text-anchor':'middle',class:'topology-address'},node.address),svg('text',{x,y:y+80,'text-anchor':'middle',class:'topology-node-status'},h.label+(node.test_roles.length?' · 测试角色':'')));
       g.append(svg('title',{},`${node.label} ${node.address} ${h.label}：${h.reasons.join('；')}`));

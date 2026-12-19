@@ -2,15 +2,29 @@
 (() => {
   const views = ['overview','fault','config','performance','accounting','security','operations'];
   const titles = ['概览','故障管理','配置管理','性能管理','计费管理','安全管理','运行与采集'];
+  // The config panel keeps its sections in tabs so a phone does not need to
+  // scroll past six stacked tables. "#config/routes" opens the routes tab.
+  const configTabs = ['devices','interfaces','addresses','discovery','routes','topology'];
+  function showConfigTab(requested) {
+    const activeTab = configTabs.includes(requested) ? requested : configTabs[0];
+    for (const name of configTabs) $('config-tab-' + name).hidden = name !== activeTab;
+    for (const link of document.querySelectorAll('.subnav a')) {
+      if (link.getAttribute('data-config-tab') === activeTab) link.setAttribute('aria-current','page');
+      else link.removeAttribute('aria-current');
+    }
+  }
   function navigate() {
-    const requested = location.hash.slice(1);
+    const [requested, tab] = location.hash.slice(1).split('/');
     const active = views.includes(requested) ? requested : 'overview';
-    for (const id of views) $(id).hidden = id !== active;
+    // Panel ids are prefixed so a "#security" URL has no matching element and
+    // the browser does not scroll before navigate() positions the view.
+    for (const id of views) $('view-' + id).hidden = id !== active;
     for (const link of document.querySelectorAll('nav a')) {
       if (link.hash === '#' + active) link.setAttribute('aria-current','page');
       else link.removeAttribute('aria-current');
     }
     document.title = `${titles[views.indexOf(active)]} · 第 2 组网络管理`;
+    if (active === 'config') showConfigTab(tab);
     window.scrollTo(0,0);
   }
   window.addEventListener('hashchange', navigate);

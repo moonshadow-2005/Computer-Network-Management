@@ -20,7 +20,11 @@ const names = {
   ping_unreachable:'主机连续不可达', interface_oper_down:'接口运行状态异常',
   snmp_common_default_read_access:'默认 SNMP 凭据可读管理信息',
   possible_telnet_service_tcp_23:'TCP/23 开放，需核实明文管理服务',
+  created:'规则首次命中', resolved:'规则不再命中/状态解除',
+  token:'管理令牌接口', 'local-gateway':'本机回环网关', system:'采集器或被动传感器',
 };
+const actionNames = {created:'创建', acknowledged:'确认', resolved:'解除'};
+const actorNames = {token:'管理令牌接口', 'local-gateway':'本机回环网关', system:'采集器/被动传感器'};
 const fieldNames = {
   sensor_id:'监听点',session_id:'监听会话',source_ip:'观测到的来源 IP',target_ip:'目标 IP',
   source_scope:'来源范围（external 为配置网段外）',window_start:'窗口开始（UTC）',window_seconds:'窗口长度（秒）',
@@ -49,6 +53,24 @@ function named(value) {
   return names[value] || show(value);
 }
 function time(value) { return value ? new Date(value).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}) : '未记录'; }
+
+function renderTimeline(items) {
+  const root = $('risk-events'); root.replaceChildren();
+  if (!items || !items.length) {
+    const empty = document.createElement('li'); empty.className = 'empty';
+    empty.textContent = '这条风险还没有状态事件记录（旧数据或手动写入）。';
+    root.append(empty); return;
+  }
+  for (const item of items) {
+    const entry = document.createElement('li'), head = document.createElement('p'), note = document.createElement('p');
+    head.className = 'timeline-head';
+    head.textContent = `${actionNames[item.action] || item.action}：`
+      + `${item.from_state ? named(item.from_state) : '（无）'} → ${named(item.to_state)} · ${time(item.at)}`;
+    note.className = 'footer-note';
+    note.textContent = `写入方：${actorNames[item.actor] || item.actor}（技术标识，非实名）` + (item.note ? `；${item.note}` : '');
+    entry.append(head, note); root.append(entry);
+  }
+}
 function fields(root, entries) {
   root.replaceChildren();
   for (const [key, value] of entries) {
@@ -94,13 +116,15 @@ function renderRecord(item) {
     ['接口信息采样时间', time(item.interface_context?.sampled_at)], ['业务影响', item.impact_note || '需结合实际业务确认'], ['关联证据数', item.evidence_count],
     ['确认情况', item.acknowledged_at ? '已确认' : '待确认'], ['确认时间', time(item.acknowledged_at)]);
   else entries.push(['风险级别', named(item.level)],
-    ['确认情况', item.state === 'acknowledged' ? '已确认（未单独记录确认时间）' : named(item.state)]);
+    ['确认情况', item.state === 'acknowledged' ? '已确认（见下方状态时间线）' : named(item.state)]);
   fields($('detail-fields'), entries);
   for (const id of ['detail-overview','detail-evidence-panel','detail-manage']) $(id).hidden = false;
+  $('detail-events').hidden = isEvent;
   $('detail-notice').textContent = isEvent
     ? '证据是关联的历史观测，不会在打开详情时重新探测设备；确认不会将故障标记为恢复。'
-    : '此页显示这条风险最近一次保存的证据；风险提示不等于已经确认漏洞或攻击。';
+    : '此页显示这条风险最近一次保存的证据；风险提示不等于已经确认漏洞或攻击。确认和解除都会留下带写入方标识的事件。';
   if (!isEvent) {
+    renderTimeline(item.events);
     $('risk-evidence').hidden = false;
     fields($('risk-evidence'), Object.entries(item.evidence || {}).map(([key, value]) => [fieldNames[key] || key, value]));
     $('evidence-help').textContent = '按字段展示全部已保存证据；原始数据可在下方展开。';
@@ -169,7 +193,7 @@ async function loadDetail() {
   record = null; updateAck();
   $('detail-refresh').disabled = true;
   $('detail-notice').textContent = '正在读取告警信息…';
-  for (const id of ['detail-overview','detail-evidence-panel','detail-manage']) $(id).hidden = true;
+  for (const id of ['detail-overview','detail-events','detail-evidence-panel','detail-manage']) $(id).hidden = true;
   try {
     const item = await request(`${kind}/${recordId}`);
     if (requestId !== detailRequest) return;

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from app.core.db import Database, decode, encode
+from app.modules.risk_audit import record_risk_event
 
 
 def stamp(seconds: float) -> str:
@@ -185,9 +186,11 @@ class ScanDetector:
             db.execute("UPDATE risks SET last_seen=?,evidence=? WHERE risk_id=?",
                        (stamp(window.last), encode(evidence), previous["risk_id"]))
         else:
-            db.execute("""INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,evidence,data_source)
+            risk_id = db.execute("""INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,evidence,data_source)
                           VALUES (?,?,'warning','open',?,?,?,?)""",
-                       (self.policy.device_id, rule, stamp(window.first), stamp(window.last), encode(evidence), self.data_source))
+                       (self.policy.device_id, rule, stamp(window.first), stamp(window.last), encode(evidence), self.data_source)).lastrowid
+            record_risk_event(db, risk_id, "created", None, "open", "system", stamp(window.first),
+                              f"被动传感器 {self.policy.sensor_id} 聚合窗口命中扫描阈值；只记录线索，不证明入侵")
 
     def flush(self, now: float, *, state: str = "running", error: str | None = None):
         if now < self.last_tick or now - self.last_tick > 20:
@@ -237,6 +240,8 @@ class ScanDetector:
                     evidence["resolution"] = "采集持续可用期间，至少 300 秒未再命中扫描阈值；不代表漏洞修复或来源安全。"
                     db.execute("UPDATE risks SET state='resolved',resolved_at=?,evidence=? WHERE risk_id=?",
                                (stamp(now), encode(evidence), risk["risk_id"]))
+                    record_risk_event(db, risk["risk_id"], "resolved", risk["state"], "resolved",
+                                      "system", stamp(now), evidence["resolution"])
             db.execute("""UPDATE scan_sensors SET state=?,updated_at=?,last_packet_at=?,counters=?,error=?
                           WHERE sensor_id=? AND session_id=?""",
                        (state, stamp(now), stamp(self.last_packet) if self.last_packet is not None else None,
