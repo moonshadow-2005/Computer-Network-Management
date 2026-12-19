@@ -31,6 +31,8 @@ class NodeStub {
   setAttribute(name,value) { this[name] = value; }
   addEventListener(type,fn) { this.handlers[type] = fn; }
   emit(type) { return this.handlers[type]({preventDefault() {}}); }
+  dispatchEvent(event) { this.handlers[event.type]?.(event); }
+  scrollTo() {}
   querySelector(selector) { return this.options.find(opt => selector === '[value="' + opt.value + '"]'); }
   closest(tag) { assert.equal(tag,'label'); return this.label ||= new NodeStub('label'); }
   showModal() { this.open = true; }
@@ -55,9 +57,13 @@ function setup(local, streaming = true) {
     createElement:tag => new NodeStub(tag),
     createTextNode(text) { const node = new NodeStub('#text'); node.textContent = text; return node; },
     querySelector() { return null; },
-    querySelectorAll() { return Array.from(html.matchAll(/href="(#[^"]+)"/g), ([,hash]) => ({hash})); },
+    querySelectorAll() {
+      return [...html.matchAll(/<nav\b[^>]*>([\s\S]*?)<\/nav>/g)].flatMap(([,nav]) =>
+        Array.from(nav.matchAll(/<a href="(#[^"]+)"[^>]*>(.*?)<\/a>/g),
+          ([,hash,label]) => ({hash,textContent:label.replace(/<[^>]*>/g,'')})));
+    },
   };
-  const state = {calls:[], changes:[], reads:[], admin:ids.get('admin-token'), get, ids, location:{hash:'#security/scans'}};
+  const state = {calls:[], changes:[], reads:[], admin:ids.get('admin-token'), get, ids, location:{hash:'#security/scans'},window:new NodeStub('window')};
   const NmsAuth = {local,available:local,ready:Promise.resolve(),prepare:async options => {
     if (local) options.headers = {'Content-Type':'application/json', 'X-NMS-Local-Auth':'1'};
     return options;
@@ -101,7 +107,7 @@ function setup(local, streaming = true) {
     scheduled.delete(next[0]);
     return next[0]();
   };
-  const context = {document,window:new NodeStub('window'),NmsAuth,location:state.location,
+  const context = {document,window:state.window,NmsAuth,location:state.location,Event,
     named:value => ({live:'真实采集',sample:'演示样例',up:'开启',down:'关闭',sample_gap:'采样间隔过长'})[value] || value || '未知',
     performance:{now:() => ms}, setInterval:fn => { timers.add(fn); return fn; }, clearInterval:fn => timers.delete(fn),
     requestAnimationFrame:setImmediate, cancelAnimationFrame:clearImmediate,
@@ -452,6 +458,104 @@ async function verifyOperations() {
   assert.equal(state.calls.at(-1).action_ref,undefined);
 }
 
+async function verifyNavigation() {
+  const s = setup(true);
+  const {get,ask,find,ids} = s;
+  const rates = {href:'#performance/rates',target:'r-0-1:2',label:'<img src=x onerror=bad>'};
+  const iperf = {href:'#performance/iperf',target:'',label:'性能 → 网络测速'};
+  const latency = {href:'#performance/latency',target:'dev',label:'性能 → 时延与丢包'};
+  const selected = [];
+  for (const [id,values] of [['metric-trend-interface',['dev:1','r-0-1:2']],['ping-trend-device',['host-1','dev']],
+                           ['traffic-interface',['dev:1','r-0-1:2']]]) {
+    const select = ids.get(id);
+    select.value = values[0];
+    select.options = values.map(value => ({value}));
+    select.addEventListener('change', () => selected.push([id,select.value]));
+  }
+  function reply(navigation,model='站内导航',open_page=true) {
+    s.reply = async () => ({ok:true,status:200,json:async () => ({status:'ok',data:{
+      answer:'[点击](https://bad.invalid/) <a href="#operations">伪造</a>',model,navigation,open_page
+    }})});
+  }
+  const visit = () => s.window.emit('hashchange');
+  await get('open').emit('click');
+  reply([{href:'https://bad.invalid/#operations'},{href:'#performance/iperf?key=leak'},{href:'#operations/missing'}]);
+  await ask('打开网络测速');
+  assert.equal(find('destination').length,0);
+  assert.equal(find('new-window').length,0);
+  assert.equal(find('answer')[0].children.length,0);
+  assert.equal(get('dialog').open,true);
+  reply([rates],'fixture');
+  await ask('打开接口速率');
+  assert.equal(get('dialog').open,true,'a model response cannot auto-open pages');
+  const shortcut = find('destination')[0], link = find('new-window')[0];
+  assert.equal(shortcut.textContent,'性能 → 接口速率 · r-0-1:2');
+  assert.equal(link.href,'/#performance/rates');
+  assert.equal(link.target,'_blank');
+  assert.equal(link.rel,'noopener noreferrer');
+  get('dialog').handlers.click({target:{closest:()=>link}});
+  assert.equal(get('dialog').open,true);
+  shortcut.emit('click');
+  visit();
+  assert.equal(s.location.hash,rates.href);
+  assert.equal(get('dialog').open,false);
+  assert.deepEqual(selected,[['metric-trend-interface',rates.target]]);
+  await get('open').emit('click');
+  reply([iperf], '站内导航',false);
+  await ask('打开网络测速');
+  assert.equal(get('dialog').open,true);
+  assert.deepEqual(s.calls.at(-1).page_ref,{href:rates.href,target:rates.target});
+  assert.equal(s.calls.at(-1).history.length,4);
+  reply([iperf]);
+  for (const text of ['不要打开测速','哪里看网络测速？','打开新窗口看网络测速','打开测速还是接口速率？']) {
+    await ask(text);
+    assert.equal(get('dialog').open,true);
+    assert.equal(s.location.hash,rates.href);
+  }
+  reply([latency,iperf]);
+  await ask('打开性能页面');
+  assert.equal(get('dialog').open,true);
+  assert.equal(find('destination').at(-2).dataset.href,latency.href);
+  assert.deepEqual(find('new-window').slice(-2).map(link => link.href),['/#performance/latency','/#performance/iperf']);
+  reply([latency]);
+  await ask('请打开 DEV 的时延页面');
+  assert.equal(s.calls.at(-1).page_ref,undefined,'ambiguous destinations must not carry the previous page forward');
+  visit();
+  assert.equal(get('dialog').open,false);
+  assert.equal(s.location.hash,latency.href);
+  assert.deepEqual(selected.at(-1),['ping-trend-device','dev']);
+  await get('open').emit('click');
+  reply([iperf]);
+  await ask('请打开网络测速');
+  visit();
+  assert.equal(get('dialog').open,false);
+  assert.equal(s.location.hash,iperf.href);
+  await get('open').emit('click');
+  await ask('打开对应窗口');
+  assert.deepEqual(s.calls.at(-1).page_ref,{href:iperf.href,target:''});
+  assert.equal(get('dialog').open,false);
+  assert.equal(s.changes.length,0);
+  assert.equal(s.reads.length,0);
+  await get('open').emit('click');
+  reply([{href:'#accounting/interfaces',target:rates.target}]);
+  await ask('跳转到接口流量');
+  visit();
+  assert.deepEqual(selected.at(-1),['traffic-interface',rates.target]);
+  assert.equal(ids.get('traffic-csv').hidden,true);
+  assert.match(ids.get('traffic-result').textContent,/统计流量/);
+  await get('open').emit('click');
+  get('clear').emit('click');
+  reply([{...latency,target:'host-3'}]);
+  await ask('打开时延页面');
+  assert.equal(s.calls.at(-1).page_ref,undefined);
+  assert.equal(get('dialog').open,true);
+  assert.equal(s.location.hash,'#accounting/interfaces');
+  assert.match(get('status').textContent,/没有 host-3.*保留当前页面/);
+  assert.equal(ids.get('ping-trend-device').value,'dev','unknown target must not select a guessed device');
+  assert.equal(selected.length,3);
+  assert.equal(s.changes.length,0);
+}
+
 async function main() {
   assert.doesNotMatch(script,/innerHTML|localStorage|sessionStorage|document\.cookie/);
   const manual = setup(false);
@@ -518,6 +622,7 @@ async function main() {
   await verifyProgress();
   await verifySamples();
   await verifyOperations();
-  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、测速、采集等待、受控确认、分片流、计时、断连与 JSON 兼容。');
+  await verifyNavigation();
+  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、导航、测速、采集等待、受控确认、分片流、计时、断连与 JSON 兼容。');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

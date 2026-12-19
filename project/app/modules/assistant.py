@@ -62,7 +62,7 @@ _INTENTS = (
     ("overview", r"概览|总体|概况|巡检|健康|全网|总结"),
 )
 _REVIEW = re.compile(r"(?:请|帮我|请帮我)?\s*(?:确认(?:知悉)?|标记已知悉)\s*(告警|故障|风险)(?:记录)?\s*(?:编号|#)?\s*([1-9][0-9]{0,11})[。！! ]*")
-_SYSTEM = """你是第2组课程实验网络的网管助手。使用简明中文，先给直接结论，再用本轮证据和北京时间解释，最后给可操作的站内步骤。默认在250字内，按需展开。不要输出思考过程、代码、外部链接或命令。用自然中文表达字段含义，不要照抄内部英文字段名。总风险包含样例时分开说明，样例不算实网风险。
+_SYSTEM = """你是第2组课程实验网络的网管助手。使用简明中文，先给直接结论，再用本轮证据和北京时间解释，站内页面名称只用本轮提供的直达页面。网页会显示直达按钮，不要猜测菜单、位置或分区，不要编写链接。概览不含接口速率或流量统计，速率图在“性能 → 接口速率”，按时间统计字节在“计费 → 接口流量”，测速记录在“性能 → 网络测速”。默认在250字内，按需展开。不要输出思考过程、代码、外部链接或命令。用自然中文表达字段含义，不要照抄内部英文字段名。总风险包含样例时分开说明，样例不算实网风险。
 快照是查询时生成的汇总，不能代替各台设备的采样时间。直接引用快照的北京时间，不推测距今多久。采集轮次 running 表示后台正在轮询，不能因此否定已有快照。监听的 stale 表示心跳过期，当前覆盖未知，不能断言停止、没有探测或发生入侵。建议先等本轮采集结束再刷新心跳。
 本助手能查询监测记录，也可在聊天中准备限速测速或重新采集，用户核对并点击确认后由站内服务执行。需要主动测试时可建议发送“帮我发起一次主动流量查询”或“请对 DEV 执行一轮采集”。不要笼统声称只能被动查询。当前是结果解读或普通问答，文字不会触发新任务。历史提案不代表已执行。task 和 run 是按编号核实的测速任务和采集轮次，按状态说明是否成功。测速优先解释接收速率、实际传输量、重传和测试限制。无法查到指定编号时不得替换成最新记录。
 samples 是本轮真实查询结果，优先引用其中的编号、对象、北京时间、数据来源和数值。只引用实际返回的样本，不编造编号或时间。指定样本未找到或查询失败应明确说明，不得拿邻近记录或分段均值代替。
@@ -179,6 +179,153 @@ def _target(question, turns, selected=""):
             except ValueError:
                 continue
     return ""
+
+
+# All destinations correspond to real secondary menu links in index.html.
+# Model text, URLs and HTML never supply a destination or an auto-open flag.
+_DESTINATIONS = {
+    "#overview": ("概览", r"概览|总览|首页|主页|仪表盘|网络状态图"),
+    "#performance/rates": ("性能 → 接口速率", r"速率|实时流量|流量曲线|利用率"),
+    "#performance/latency": ("性能 → 时延与丢包", r"时延|延迟|丢包|ping|rtt"),
+    "#performance/iperf": ("性能 → 网络测速", r"测速|iperf|网速|吞吐量|主动流量|流量测试|流量查询测试"),
+    "#accounting/interfaces": ("计费 → 接口流量", r"接口流量|流量统计|流量报表|累计流量|流量计费|接口字节"),
+    "#accounting/pairs": ("计费 → 网元对流量", r"网元对|测试传输量|主机对流量"),
+    "#fault/current": ("故障 → 当前故障", r"当前故障|故障告警|活动告警|告警列表"),
+    "#fault/observations": ("故障 → 观察记录", r"观察记录|待观察"),
+    "#fault/history": ("故障 → 恢复历史", r"恢复历史|历史故障|故障历史|已恢复"),
+    "#fault/diagnostics": ("故障 → 故障诊断", r"诊断|故障排查"),
+    "#fault/ping": ("故障 → 连通样本", r"连通样本|连通性样本"),
+    "#config/devices": ("配置 → 设备", r"设备列表|设备清单|设备管理|设备页|机器列表"),
+    "#config/interfaces": ("配置 → 接口", r"接口列表|接口清单|接口状态|接口配置|接口页"),
+    "#config/addresses": ("配置 → IP 地址", r"ip\s*地址|地址表|地址历史"),
+    "#config/discovery": ("配置 → 地址发现", r"地址发现"),
+    "#config/routes": ("配置 → 路由", r"路由表|路由页|路由信息"),
+    "#config/topology": ("配置 → 逻辑拓扑", r"拓扑|子网关系"),
+    "#config/snapshots": ("配置 → 配置快照", r"快照|配置比较|配置变化"),
+    "#security/risks": ("安全 → 风险记录", r"风险|安全隐患"),
+    "#security/scans": ("安全 → 扫描监测", r"扫描|被动监听|入站探测"),
+    "#security/baselines": ("安全 → 服务基线", r"基线"),
+    "#security/checks": ("安全 → 检查记录", r"检查记录|端口检查"),
+    "#security/changes": ("安全 → 服务变化", r"服务变化|端口变化"),
+    "#security/rules": ("安全 → 判定规则", r"判定规则|风险规则"),
+    "#operations/collect": ("运行 → 采集管理", r"采集管理|管理授权|手动采集|采集设置"),
+    "#operations/runs": ("运行 → 采集记录", r"采集记录|采集轮次|运行记录|采集历史"),
+    "#operations/limits": ("运行 → 写操作限流", r"限流|频率限制"),
+}
+_OPEN_PAGE = re.compile(r"打开|跳转|跳到|切到|切换到|带我去|带我到|进入|转到|前往|直达")
+_FIND_PAGE = re.compile(r"(?:在哪|哪里|哪儿)(?:里|儿)?(?:能|可以)?(?:看|查|找|打开)|"
+                        r"(?:入口|窗口|页|菜单|按钮)在哪|(?:流量|速率|时延|测速|采集|拓扑|故障|风险)在哪|"
+                        r"哪个(?:页|窗|界面|菜单|入口|位置)|怎么(?:查看|找到|进入)|"
+                        r"(?:给我|给个|发我|对应|相关|直接|显示).{0,12}(?:页面|网页|窗口|入口|链接|界面)|新窗口")
+_REFER_PAGE = re.compile(r"对应|相关|刚才|上面|上个|前面|这个|那个|这里|它|该页|在哪|哪里|链接|窗口")
+_GENERIC_PAGES = (
+    ("故障|告警", "#fault/current"), ("设备|机器", "#config/devices"),
+    ("路由(?!器)", "#config/routes"), ("接口", "#config/interfaces"),
+    ("采集", "#operations/collect"), ("性能", "#performance/latency"),
+    ("安全", "#security/risks"), ("计费", "#accounting/interfaces"),
+    ("配置", "#config/devices"), ("运行", "#operations/collect"),
+)
+
+
+def _destinations(text):
+    """Resolve page names locally. A vague traffic question has more than one answer."""
+    matches = [href for href, (_, pattern) in _DESTINATIONS.items() if re.search(pattern, text, re.I)]
+    if "#overview" in matches and len(matches) > 1:
+        matches.remove("#overview")
+    if "#performance/iperf" in matches and "#performance/rates" in matches and "接口" not in text:
+        matches.remove("#performance/rates")
+    if "#security/rules" in matches and "风险规则" in text:
+        matches.remove("#security/risks")
+    if "#performance/rates" in matches and re.search(
+            r"流量\s*(?:和|与|/|、|或)|接口速率\s*(?:和|与|/|、|或)\s*流量", text):
+        if "#accounting/interfaces" not in matches:
+            matches.insert(1, "#accounting/interfaces")
+    elif "流量" in text and not any(h.startswith(("#accounting/", "#performance/")) for h in matches):
+        matches += ["#accounting/interfaces", "#performance/rates", "#accounting/pairs"]
+    if not matches:
+        matches = [href for pattern, href in _GENERIC_PAGES if re.search(pattern, text)][:1]
+    return matches[:3]
+
+
+def _page_link(href, target=""):
+    if href not in _DESTINATIONS:
+        return None
+    try:
+        target = validate_target(target)
+    except ValueError:
+        target = ""
+    if href in ("#performance/rates", "#accounting/interfaces"):
+        target = target if ":" in target else ""
+    elif href.startswith("#fault/") or href in ("#performance/latency", "#security/risks", "#config/snapshots"):
+        target = target.partition(":")[0]
+    else:
+        target = ""
+    return {"href": href, "label": _DESTINATIONS[href][0], "target": target}
+
+
+def _page_request(question, turns, body, stream):
+    """Page-only requests are local and have priority over all action intents."""
+    opening = bool(_OPEN_PAGE.search(question))
+    if not opening and not _FIND_PAGE.search(question):
+        return None
+    if re.search(r"不要|不用|别|禁止|无需|不要跳|别跳|不想|不能打开|无法打开|打不开|打开失败|"
+                 r"打开.{0,6}端口|端口.{0,5}打开|监听端口|开启服务", question):
+        return None
+    if re.search(r"外部链接|外网|站外|已隐藏|://|javascript:|data:", question, re.I):
+        _bad("只能打开网管系统菜单中的页面，请直接写页面名称。")
+    target = _target(question, [])
+    pages = _destinations(question)
+    if not pages and _REFER_PAGE.search(question):
+        ref = body.get("page_ref")
+        if isinstance(ref, dict) and isinstance(ref.get("href"), str) and ref["href"] in _DESTINATIONS:
+            pages = [ref["href"]]
+            target = target or ref.get("target", "")
+        else:
+            previous = next((item["content"] for item in reversed(turns) if item["role"] == "user"), "")
+            pages = _destinations(previous)
+            target = target or _target(previous, [])
+    if not pages:
+        if not (opening or re.search(r"窗口|页面|链接|入口", question)):
+            return None
+        message = "请告诉我想打开的页面，例如“打开接口速率”或“打开网络测速”。"
+    elif len(pages) > 1:
+        message = ("看每秒进出速率选“接口速率”，看一段时间的累计字节数选“接口流量”。"
+                   if "#performance/rates" in pages and "#accounting/interfaces" in pages
+                   else "请选择要查看的页面。")
+        if "#accounting/pairs" in pages:
+            message += "“网元对流量”只统计成功测速的传输量。"
+    else:
+        message = "对应页面是“" + _DESTINATIONS[pages[0]][0] + "”。"
+        if pages[0] == "#performance/iperf":
+            message += "打开页面不会发起测速。"
+        if pages[0].startswith("#accounting/"):
+            message += "选好时间范围后，点击“统计流量”。"
+    links = [_page_link(href, target) for href in pages]
+    auto = opening and len(links) == 1 and not re.search(r"新窗口|另开|新标签|链接|怎么|如何|哪个|哪里|在哪|吗|[?？]", question)
+    if stream is not None:
+        stream.send({"type": "delta", "text": message})
+    return {"answer": message, "model": "站内导航", "navigation": links,
+            "open_page": auto, "actions": [], "evidence": []}
+
+
+def _related_pages(question, evidence, target):
+    """Link to the actual data view even when the current page is the overview."""
+    links = {}
+    for item in evidence:
+        group = item.get("samples")
+        if group and group.get("rows"):
+            row = group["rows"][0]
+            href = {"ping": "#performance/latency", "metric": "#performance/rates",
+                    "counter": "#performance/rates", "status": "#config/interfaces"}[group["kind"]]
+            links.setdefault(href, _page_link(href, row.get("interface_id") or row.get("device_id")))
+    for href in _destinations(question):
+        if href in _DESTINATIONS and href not in links:
+            links[href] = _page_link(href, target)
+    for item in evidence:
+        href = item.get("href")
+        if href in _DESTINATIONS:
+            links.setdefault(href, _page_link(href, target))
+    return list(links.values())[:3]
 
 
 def _actions(question, facts):
@@ -328,7 +475,8 @@ def _propose(kind, question, scope, read, progress, stream):
              summary="服务已启用，尚未提交任务。")
     if stream is not None:
         stream.send({"type": "delta", "text": message})
-    return {"answer": message, "model": "站内操作", "evidence": [], "actions": [action]}
+    return {"answer": message, "model": "站内操作", "evidence": [], "actions": [action],
+            "navigation": [_page_link("#performance/iperf" if speed else "#operations/collect")]}
 
 
 def _receipt(raw, question, ref):
@@ -676,6 +824,11 @@ def _execute(operation, body, read, profile, stream=None):
     progress("planning", "正在选择要查询的监测数据")
     question, turns, page = _context(body,key)
     scope = body.get("scope", "auto")
+    if not isinstance(scope, str) or (scope != "auto" and scope not in tool_names):
+        _bad("不支持该查询类别。")
+    page_request = _page_request(question, turns, body, stream)
+    if page_request is not None:
+        return page_request
     review = _REVIEW.fullmatch(question)
     cache = {}
 
@@ -730,8 +883,9 @@ def _execute(operation, body, read, profile, stream=None):
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             result = {"unavailable":[name]}
         facts[name] = result
-        if name == "performance" and ":" in target:
+        if name == "performance" and (":" in target or (not target and "#performance/rates" in _destinations(question))):
             href = "#performance/rates"
+            title = "接口速率"
         elif name == "traffic" and ":" not in target:
             href = "#accounting/pairs"
         elif name == "config" and (not target or ":" in target):
@@ -786,14 +940,17 @@ def _execute(operation, body, read, profile, stream=None):
                 for ident in dict.fromkeys(ids[:2]):
                     detail({"kind": "counter", "target": row["interface_id"], "record_id": ident})
     queried = datetime.fromisoformat(evidence[-1]["time"]).astimezone(_BJT)
+    navigation = _related_pages(question, evidence, target)
     bundle = {"当前页面": page, "目标": target, "本轮只读证据": facts, "问题": question,
+              "可直达页面": [item["label"] for item in navigation],
               "查询时间（北京时间）": queried.isoformat(timespec="seconds")}
     progress("generating", "正在等待模型回答")
     answer = call([{"role":"system","content":_SYSTEM}, *turns,
                    {"role":"user","content":json.dumps(bundle,ensure_ascii=False,allow_nan=False)}], answer=True)
     if SECRET_PATTERN.search(answer) or key in answer:
         raise ProviderError(502,"模型输出含疑似敏感内容，已阻止显示。")
-    return {"answer":answer, "model":model, "evidence":evidence, "actions":_actions(question,facts)}
+    return {"answer":answer, "model":model, "evidence":evidence, "actions":_actions(question,facts),
+            "navigation": navigation}
 
 
 def _release(_future):

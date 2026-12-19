@@ -5,11 +5,12 @@
   const provider = el('provider'), version = el('version'), endpoint = el('base-url');
   const key = el('key'), model = el('model'), question = el('question');
   const messages = el('messages'), form = el('form');
-  const routes = new Set(Array.from(document.querySelectorAll('.app-bar nav a, .subnav a'), a => a.hash));
+  const routes = new Map(Array.from(document.querySelectorAll('.app-bar nav a, .subnav a'),
+    a => [a.hash,a.textContent.trim()]));
   const currentPage = () => routes.has(location.hash) ? location.hash : '#overview';
   const token = () => document.getElementById('admin-token').value.trim();
   const history = [];
-  let sampleRef = null, actionRef = null;
+  let sampleRef = null, actionRef = null, pageRef = null, pendingPage = null;
   let conversation = 0;
   let available = {}, started = false, busy = false, secret = '', keyOrigin = '';
   const node = (tag, text, className) => {
@@ -243,6 +244,7 @@
     history.length = 0;
     sampleRef = null;
     actionRef = null;
+    pageRef = null;
     question.value = '';
     el('scope').value = 'auto';
     el('welcome').hidden = false;
@@ -357,14 +359,17 @@
     const value = document.getElementById(id).value;
     return /^[\w:-]{1,40}$/.test(value) ? value : '';
   }
-  function pageSelection(page) {
-    const field = {
+  function selectionControl(page) {
+    if (page.split('/')[0] === '#fault') return 'fault-device';
+    return {
       '#performance':'ping-trend-device', '#performance/latency':'ping-trend-device',
       '#performance/rates':'metric-trend-interface', '#config/snapshots':'config-diff-device',
       '#accounting':'traffic-interface', '#accounting/interfaces':'traffic-interface',
       '#security':'risk-filter-device', '#security/risks':'risk-filter-device'
     }[page];
-    if (page.split('/')[0] === '#fault') return selected('fault-device');
+  }
+  function pageSelection(page) {
+    const field = selectionControl(page);
     return field ? selected(field) : '';
   }
   function shortcuts() {
@@ -436,10 +441,89 @@
   el('close').addEventListener('click', () => dialog.close());
   el('clear').addEventListener('click', () => { clearChat(); shortcuts(); question.focus(); });
   dialog.addEventListener('click', event => {
-    if (event.target.closest('a')) dialog.close();
+    const link = event.target.closest('a');
+    if (link && link.target !== '_blank') dialog.close();
     if (event.target === dialog && event.clientX < dialog.getBoundingClientRect().left) dialog.close();
   });
-  window.addEventListener('hashchange', () => { if (dialog.open) shortcuts(); });
+  window.addEventListener('hashchange', () => {
+    // views.js has now activated the requested subpage and enabled its filters.
+    if (pendingPage?.href === location.hash) applyTarget(pendingPage);
+    pendingPage = null;
+    if (dialog.open) shortcuts();
+  });
+
+  function targetControl({href,target}) {
+    const id = selectionControl(href);
+    if (!id || !target) return;
+    const select = document.getElementById(id);
+    if (select && Array.from(select.options).some(o => !o.disabled && o.value === target)) return select;
+  }
+  function applyTarget({href,target}) {
+    const select = targetControl({href,target});
+    if (!select || select.disabled || select.value === target) return;
+    const id = selectionControl(href);
+    select.value = target;
+    select.dispatchEvent(new Event('change',{bubbles:true}));
+    if (id === 'traffic-interface') {
+      document.getElementById('traffic-csv').hidden = true;
+      document.getElementById('traffic-result').textContent = '已选择 ' + target + '，核对时间范围后点击“统计流量”。';
+    } else if (id === 'risk-filter-device') {
+      document.getElementById('risk-filter-note').textContent = '已选择 ' + target + '，请应用筛选后核对风险记录。';
+    }
+  }
+  function visit(page) {
+    if (!routes.has(page.href)) return;
+    if (page.target && !targetControl(page)) {
+      status('可选对象中没有 ' + page.target + '，已保留当前页面。请刷新后再试。',true);
+      return;
+    }
+    pageRef = page;
+    dialog.close();
+    if (location.hash === page.href) {
+      applyTarget(page);
+      window.scrollTo(0,0);
+    } else {
+      pendingPage = page;
+      location.hash = page.href;
+    }
+  }
+  function explicitVisit(text) {
+    const command = text.trim().replace(/[ \t]+/g,'').replace(/[。！!]+$/,'');
+    // A question, alternative, negation or new-window request needs a click.
+    if (/[\n?？；;，,、。]|不|别|禁止|取消|无需|哪里|在哪|哪儿|哪个|如何|怎么|是否|为什么|吗|么|或|还是|同时|然后|并且|新(?:的|建)?(?:窗|开|标签|页面|浏览器)|另|弹窗|外部|链接|独立窗口/.test(command)) return false;
+    return /^(?:请|麻烦|你|现在|直接|帮我|给我|为我|替我|帮忙|我想)*(?:打开|跳转|跳到|切换到|切到|进入|前往|转到|直达|带我去|带我到).+/.test(command);
+  }
+  function navigation(reply, data) {
+    if (!Array.isArray(data.navigation) || !data.navigation.length) return;
+    const pages = [];
+    for (const item of data.navigation.slice(0,3)) {
+      if (!routes.has(item?.href)) continue;
+      const target = item.target ?? '';
+      if (typeof target !== 'string' || (target && !/^(?:dev|r\d{1,2}|r-\d+-\d+|host-[123]|sample-router|sample-host-\d+)(?::[1-9]\d{0,8})?$/i.test(target))) continue;
+      if (!pages.some(p => p.href === item.href && p.target === target)) pages.push({href:item.href,target});
+    }
+    if (!pages.length) return;
+    const unique = data.navigation.length === 1;
+    pageRef = unique ? pages[0] : null;
+    const group = node('div','','assistant-navigation');
+    for (const page of pages) {
+      const primary = page.href.split('/')[0];
+      const label = (primary === page.href ? '' : routes.get(primary) + ' → ') + routes.get(page.href);
+      const destination = button(label + (page.target ? ' · ' + page.target : ''),'assistant-destination');
+      destination.dataset.href = page.href;
+      destination.dataset.target = page.target;
+      destination.addEventListener('click', () => visit(page));
+      const link = node('a','新窗口打开','assistant-new-window');
+      link.href = '/' + page.href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = '新窗口只打开对应页面，不带入筛选条件和手填令牌';
+      link.setAttribute('aria-label','新窗口打开' + label);
+      group.append(destination,link);
+    }
+    reply.append(group);
+    if (unique && data.open_page === true && data.model === '站内导航' && !data.actions?.length) return pages[0];
+  }
 
   const sampleTypes = {ping:'Ping', metric:'接口速率', counter:'原始计数器', status:'接口状态'};
   const sampleId = value => Number.isSafeInteger(value) && value > 0;
@@ -898,6 +982,7 @@
     const meta = node('div', '', 'assistant-meta');
     meta.append(node('strong','网管助手'),node('span',data.model));
     reply.append(meta,trace,answerText(data.answer));
+    const destination = navigation(reply,data);
     if (data.evidence?.length) {
       reply.append(node('div','数据依据','assistant-sources'));
       for (const item of data.evidence) reply.append(evidenceCard(item));
@@ -909,6 +994,7 @@
       const ref = samples.rows.map(row => sampleReference(samples.kind,row)).find(Boolean);
       if (ref) sampleRef = ref;
     }
+    return destination;
   }
   function chatPayload(config, text) {
     const payload = {...config, question:text, scope:el('scope').value, page:currentPage(), history:history.slice(-8)};
@@ -916,6 +1002,7 @@
     if (selection) payload.selected = selection;
     if (sampleRef) payload.sample_ref = sampleRef;
     if (actionRef) payload.action_ref = actionRef;
+    if (pageRef) payload.page_ref = pageRef;
     while (payload.history.length && new TextEncoder().encode(JSON.stringify(payload)).length > 63000) {
       payload.history.splice(0,2);
     }
@@ -945,14 +1032,16 @@
     question.value = '';
     const work = startProgress();
     try {
+      const originPage = location.hash;
       const data = await request('ask', chatPayload(config,text), work);
       if (!data?.answer) throw new Error('助手没有返回结论，请稍后重试。');
-      answer(data, work.trace());
+      const destination = answer(data, work.trace());
       history.push({role:'user',content:text},{role:'assistant',content:data.answer.slice(0,3000)});
       if (history.length > 8) history.splice(0,2);
-      // Preparing an operation is local and does not verify the model key.
-      if (data.model !== '站内操作') connection('已连接 · ' + version.value, 'connected');
+      // Local operations and menu navigation do not verify the model key.
+      if (!['站内操作','站内导航'].includes(data.model)) connection('已连接 · ' + version.value, 'connected');
       status();
+      if (destination && dialog.open && location.hash === originPage && explicitVisit(text)) visit(destination);
     } catch (error) {
       user.remove();
       question.value = text;

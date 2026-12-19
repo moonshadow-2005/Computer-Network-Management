@@ -228,6 +228,42 @@ html:has(#assistant-dialog[open]) { overflow: hidden; }
 .assistant-trace li { display: grid; grid-template-columns: 56px minmax(0,1fr); gap: 6px; line-height: 1.6; }
 .assistant-trace li + li { margin-top: 6px; }
 .assistant-sources { font-size: 12px; font-weight: 600; color: #5f6d86; margin: 13px 0 6px; }
+.assistant-navigation {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  margin-top: 13px;
+  gap: 7px 10px;
+}
+#assistant-dialog .assistant-destination {
+  justify-content: space-between;
+  text-align: left;
+  min-width: 0;
+  min-height: 40px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#assistant-dialog .assistant-destination::after { content: '→'; font-size: 16px; }
+#assistant-dialog .assistant-destination:not(:first-child) {
+  background: white;
+  border: 1px solid #dddafa;
+  color: var(--accent-strong);
+}
+#assistant-dialog .assistant-destination:not(:first-child):hover { background: var(--accent-soft); }
+.assistant-new-window {
+  display: inline-flex;
+  align-items: center;
+  min-height: 38px;
+  gap: 4px;
+  color: var(--accent-strong);
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+.assistant-new-window::after { content: '↗'; font-size: 14px; }
+.assistant-new-window:hover { text-decoration: underline; }
 .assistant-evidence {
   display: grid;
   gap: 3px;

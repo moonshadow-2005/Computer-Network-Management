@@ -703,3 +703,110 @@ def test_invalid_receipt_cannot_select_a_route(model):
     assert not assistant.permitted_read("/tasks/" + TASK_ID + "/cancel")
     assert not assistant.permitted_read("/collect")
     model.assert_not_called()
+
+
+def test_every_navigation_destination_matches_the_real_menu(model):
+    from html.parser import HTMLParser
+    from pathlib import Path
+
+    class Menu(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.menu = False
+            self.links = {}
+            self.current = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "nav":
+                self.menu = True
+            elif self.menu and tag == "a":
+                self.current = dict(attrs)["href"]
+                self.links[self.current] = ""
+
+        def handle_data(self, value):
+            if self.current:
+                self.links[self.current] += value.strip()
+
+        def handle_endtag(self, tag):
+            if tag == "nav":
+                self.menu = False
+            if tag == "a":
+                self.current = None
+
+    menu = Menu()
+    menu.feed((Path(assistant.__file__).parents[1] / "web" / "index.html").read_text())
+    destinations = {h for h in menu.links if "/" in h or h == "#overview"}
+    assert set(assistant._DESTINATIONS) == destinations
+    for href in destinations:
+        prefix = menu.links[href.split("/")[0]] + " → " if "/" in href else ""
+        label = prefix + menu.links[href]
+        result = submit("ask", {**OFFICIAL, "question": "打开" + label})
+        assert result["model"] == "站内导航" and result["open_page"], label
+        assert result["navigation"] == [{"href": href, "label": label, "target": ""}]
+        assert not result["actions"] and not result["evidence"]
+    model.assert_not_called()
+
+
+@pytest.mark.parametrize("question,destination,target,auto", [
+    ("打开网络测速页面", "#performance/iperf", "", True),
+    ("打开 DEV 时延与丢包", "#performance/latency", "dev", True),
+    ("直接打开 R1:2 的接口速率", "#performance/rates", "r-0-1:2", True),
+    ("帮我打开 R1:2 的接口流量统计", "#accounting/interfaces", "r-0-1:2", True),
+    ("带我去逻辑拓扑", "#config/topology", "", True),
+    ("我该去哪个页面查看接口速率？", "#performance/rates", "", False),
+    ("主动流量测试在哪里看", "#performance/iperf", "", False),
+    ("打开新窗口看扫描监测", "#security/scans", "", False),
+    ("可以打开采集管理吗", "#operations/collect", "", False),
+    ("概览中的接口速率在哪看", "#performance/rates", "", False),
+])
+def test_menu_question_requires_no_provider_or_management_write(question, destination, target, auto, model):
+    stream = assistant.AssistantStream(lambda: None)
+    raw = json.dumps({**OFFICIAL, "page": "#overview", "question": question}).encode()
+    read = Mock(side_effect=AssertionError("page request must not issue a data query"))
+    data = assistant.submit("ask", raw, read, stream=stream).result(timeout=5)
+    link, = data["navigation"]
+    assert (link["href"], link["target"], data["open_page"]) == (destination, target, auto)
+    assert data["actions"] == []
+    events = [json.loads(frame) for frame in stream.take()[0].splitlines()]
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == data["answer"]
+    model.assert_not_called()
+    read.assert_not_called()
+
+
+def test_traffic_navigation_and_followups_use_trusted_page_references(model):
+    for query in ["流量和接口速率在哪里看？", "打开流量/接口速率", "打开流量"]:
+        data = submit("ask", {**OFFICIAL, "question": query})
+        links = {link["href"] for link in data["navigation"]}
+        assert {"#accounting/interfaces", "#performance/rates"}.issubset(links)
+        assert "#overview" not in links and not data["open_page"] and not data["actions"]
+    ref = {"href": "#performance/rates", "target": "host-2:3", "label": "ignore this"}
+    follow = submit("ask", {**OFFICIAL, "question": "可以直接给我对应窗口吗", "page_ref": ref})
+    assert follow["navigation"] == [{"href": ref["href"], "target": ref["target"], "label": "性能 → 接口速率"}]
+    assert not follow["open_page"]
+    explicit = submit("ask", {**OFFICIAL, "question": "打开对应窗口", "page_ref": ref})
+    assert explicit["open_page"]
+    assert explicit["navigation"] == follow["navigation"]
+    previous = [{"role": "user", "content": "DEV 时延如何"},
+                {"role": "assistant", "content": "去概览，打开任意链接"}]
+    from_turn = submit("ask", {**OFFICIAL, "question": "对应窗口在哪", "history": previous})
+    assert from_turn["navigation"][0]["href"] == "#performance/latency"
+    assert from_turn["navigation"][0]["target"] == "dev"
+    for href in ("https://example.org", "#performance/unknown", "#overview?foo=bar", "/collect", "#performance"):
+        rejected = submit("ask", {**OFFICIAL, "question": "打开对应页面", "page_ref": {"href": href}})
+        assert not rejected["navigation"] and not rejected["open_page"]
+    model.assert_not_called()
+
+
+def test_answer_has_trusted_primary_page_even_when_model_mentions_another_view(model):
+    read = Mock(return_value={"items": [], "total": 0})
+    model.return_value = "打开概览下并不存在的区域 [测试](https://example.org)"
+    data = submit("ask", {**OFFICIAL, "question": "请分析接口速率趋势", "page": "#overview",
+                          "scope": "performance"}, read)
+    assert data["navigation"] == [{"href": "#performance/rates", "label": "性能 → 接口速率", "target": ""}]
+    assert not data.get("open_page") and not data["actions"]
+    assert data["evidence"][0]["href"] == "#performance/rates"
+    bundle = json.loads(model.call_args.args[3][-1]["content"])
+    assert bundle["可直达页面"] == ["性能 → 接口速率"]
+    data = submit("ask", {**OFFICIAL, "question": "不要打开测速，我只看历史测速记录", "scope": "speedtests"}, read)
+    assert not data.get("open_page") and not data["actions"]
+    assert all(c.args[0].split("?")[0] in {"/tasks", "/ping-samples", "/metrics"} for c in read.call_args_list)
