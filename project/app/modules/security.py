@@ -4,11 +4,42 @@ import socket
 
 from app.core.db import Database, encode, utc_now
 from app.modules.risk_audit import record_risk_event
+from app.modules.scan_detection import ScanPolicy
 
 # Probes only use TCP connect. The protocol column exists so baselines and
 # checks can be extended without another schema change, but accepting a value
 # that is never actually probed would overstate what the record proves.
 SERVICE_PROTOCOLS = ("tcp",)
+
+
+class BaselineChanged(LookupError):
+    """The baseline disappeared or changed while the network check ran."""
+
+
+def scan_policy_snapshot(sensors: list[dict]) -> dict:
+    """The sensor has a separate environment from the dashboard process."""
+    defaults = {
+        "fast_window_seconds": 60, "fast_port_threshold": ScanPolicy.fast_ports,
+        "slow_window_seconds": 900, "slow_port_threshold": ScanPolicy.slow_ports,
+        "slow_active_minutes": ScanPolicy.slow_minutes, "quiet_seconds": ScanPolicy.quiet_seconds,
+    }
+    # Prefer a running sensor, then the most recent available live report.
+    candidates = [s for s in sensors if s["data_source"] == "live"
+                  and isinstance(s["config"], dict)
+                  and all(type(s["config"].get(k)) is int and s["config"][k] > 0 for k in defaults)]
+    sensor = max(candidates, key=lambda s: (s["effective_state"] == "running", s["updated_at"]),
+                 default=None)
+    if sensor is None:
+        return {**defaults, "source": "defaults", "sensor_id": None, "updated_at": None,
+                "source_note": "暂无真实传感器配置，显示默认阈值。",
+                "coverage": "仅配置的本机目标 IP 入站 TCP SYN，不代表整个实验网络。",
+                "limitations": "不覆盖 UDP、无 SYN、分布式或低于阈值的探测。"}
+    active = sensor["effective_state"] == "running"
+    sensor_id = sensor["sensor_id"]
+    return {**sensor["config"], "source": "sensor" if active else "last_report",
+            "sensor_id": sensor_id, "updated_at": sensor["updated_at"],
+            "source_note": (f"采用传感器 {sensor_id} 上报的阈值。" if active else
+                            f"显示传感器 {sensor_id} 上次上报的阈值，当前监听状态需核对。")}
 
 
 def _policy_risk(db, device_id: str, rule: str, observed_at: str, present: bool,
@@ -89,19 +120,24 @@ def _record_service_change(db, device_id: str, port: int, protocol: str,
 def record_service_check(database: Database, device_id: str, port: int,
                          state: str, error: str | None = None,
                          data_source: str = "live", observed_at: str | None = None,
-                         protocol: str = "tcp", actor: str = "system") -> dict:
+                         protocol: str = "tcp", actor: str = "system",
+                         expected_baseline: dict | None = None) -> dict:
     if state not in {"open", "closed", "unavailable"}:
         raise ValueError("invalid service state")
     if protocol not in SERVICE_PROTOCOLS:
         raise ValueError("only tcp service probing is supported")
     observed_at = observed_at or utc_now()
     with database.connect() as db:
+        # Acquire the write transaction after the network operation. The
+        # comparison and history writes must see one stable baseline.
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         baseline = db.execute(
-            "SELECT allowed FROM service_baselines WHERE device_id=? AND port=?",
-            (device_id, port),
+            "SELECT * FROM service_baselines WHERE device_id=? AND port=? AND protocol=?",
+            (device_id, port, protocol),
         ).fetchone()
-        if baseline is None:
-            raise LookupError("service baseline is required before probing")
+        if baseline is None or (expected_baseline is not None and dict(baseline) != expected_baseline):
+            raise BaselineChanged("service baseline missing or changed")
         previous = db.execute(
             """SELECT state FROM service_checks WHERE device_id=? AND port=? AND protocol=?
                ORDER BY check_id DESC LIMIT 1""",
@@ -188,7 +224,7 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
                            (current["sampled_at"], current["sampled_at"], encode(evidence), opened["risk_id"]))
                 record_risk_event(db, opened["risk_id"], "resolved", opened["state"], "resolved",
                                   "system", current["sampled_at"],
-                                  f"最近 {consecutive} 个有效采样未再达到 {threshold_pct}%，风险状态解除")
+                                  f"当前有效采样 #{metric_id} 的已知方向利用率均低于 {threshold_pct}%，风险状态解除")
             return opened["risk_id"] if opened else None
         recent = db.execute(
             """SELECT * FROM metric_samples WHERE interface_id=? AND metric_id<=?

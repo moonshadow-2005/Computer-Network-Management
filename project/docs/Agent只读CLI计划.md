@@ -136,7 +136,7 @@ SKILL.md 里两种都写，并提醒：在 `project/` 目录下运行更好（�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `NMS_URL` | `http://127.0.0.1:8011` | 服务地址；只允许 `http://` / `https://` |
+| `NMS_URL` | `http://127.0.0.1:8011` | 服务地址只允许 `http://` / `https://`，禁止内嵌用户名和密码 |
 | `NMS_TIMEOUT` | `10` | 秒，1–120 |
 
 不读取 `NMS_API_TOKEN`。不接受 `--token`；出现该参数直接报错退出。
@@ -148,8 +148,8 @@ SKILL.md 里两种都写，并提醒：在 `project/` 目录下运行更好（�
 | `--json` | 默认输出，机器可读 |
 | `--table` | 人读表格（简单对齐，不引第三方库） |
 | `--format csv` | 仅列表类命令；扁平化后写 CSV |
-| `--out PATH` | 把结果写入文件；stdout 只打印一行 JSON 元信息 |
-| `--limit N` | 默认 50，服务端上限 500 |
+| `--out PATH` | 按选定格式写入文件，CSV 可加 `--bom`。全部请求失败时保留旧文件 |
+| `--limit N` | 默认 50，一般上限 500，`evidence` 上限 100 |
 | `--offset N` | 默认 0 |
 | `--timeout N` | 覆盖 `NMS_TIMEOUT` |
 | `--verbose` | 把 URL、耗时、HTTP 状态打到 stderr |
@@ -647,4 +647,3 @@ python -m pytest -q
 4. **手工验收**：demo（`run.py --port 8011`）上 `health`、`overview`、`topology`、`devices`、`interfaces`、`brief --since 24h`、`events`（含 `--format csv` / `--table`）、`risk 1`、`export traffic`、`export traffic-pairs`、`--out`、`schema`、`skill` 均正常，全部只发 GET；`risk 999` 退出 4，`--token` 退出 2。`--out` 写 `%TEMP%` 在本机 DSH 沙箱下会被 Python 拒绝（PermissionError），改写到 `project/data/` 验证通过；普通终端不受此限。
 5. **指针文件**：仓库根 `AGENTS.md` 的第 6 条指针已写入本机文件，但该文件被 `.gitignore` 第 17 行 `/AGENTS.md` 忽略，因此不进入提交；未绕过 `.gitignore`。
 6. **未做**：未新增 API、未改 `APP_VERSION`、未写数据库、未导入 FastAPI、未改前端；未执行 `git push`。
-

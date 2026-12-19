@@ -22,17 +22,30 @@ async function check(authenticated, marker, unavailable = false) {
   const available = marker === '1' && !unavailable;
   assert.equal(get('admin-token').label.hidden, available);
   assert.equal(get('detail-token').label.hidden, available);
-  if (available && !expected) {
-    await assert.rejects(context.NmsAuth.prepare({method:'POST'}),/本机授权暂不可用/);
-    return;
+  for (const path of ['/health', '/settings/write-limits/other', '/risks?next=/settings/write-limits']) {
+    const ordinary = {};
+    assert.equal(await context.NmsAuth.prepare(ordinary, path), ordinary);
   }
-  const options = await context.NmsAuth.prepare({method:'POST',headers:{'X-Admin-Token':'manual-value'}});
-  if (expected) {
-    assert.equal(options.headers['X-NMS-Local-Auth'],'1');
-    assert.equal(options.headers['X-Admin-Token'],undefined);
-    assert.match(get('auth-status').textContent,/本机管理员已连接/);
-  } else {
-    assert.equal(options.headers['X-Admin-Token'],'manual-value');
+  for (const [method, path] of [['POST', undefined], ['DELETE', '/service-baselines/host-1/5201'],
+      ['put', '/settings/write-limits'], [undefined, '/settings/write-limits'],
+      ['GET', '/settings/write-limits?refresh=1']]) {
+    const input = {method, headers:{'X-Admin-Token':'manual-value','X-NMS-Actor':'client-input',
+      'Content-Type':'application/json'}};
+    if (available && !expected) {
+      await assert.rejects(context.NmsAuth.prepare(input,path),/本机授权暂不可用/);
+      continue;
+    }
+    const options = await context.NmsAuth.prepare(input,path);
+    if (expected) {
+      assert.equal(options.headers['X-NMS-Local-Auth'],'1');
+      assert.equal(options.headers['X-Admin-Token'],undefined);
+      assert.equal(options.headers['X-NMS-Actor'],undefined);
+      assert.equal(options.headers['Content-Type'],'application/json');
+      assert.match(get('auth-status').textContent,/本机管理员已连接/);
+    } else {
+      assert.equal(options.headers['X-Admin-Token'],'manual-value');
+      assert.equal(options.headers['X-NMS-Local-Auth'],undefined);
+    }
   }
   assert.equal(requests.length,1);
   assert.equal(requests[0].options.headers['X-NMS-Local-Auth'],'1');
@@ -43,5 +56,5 @@ async function check(authenticated, marker, unavailable = false) {
   await check(false,null);
   await check(false,'1');
   await check(false,null,true);
-  console.log('自动授权前端检查通过：凭据不进入页面、授权状态显示、直连与故障回退。');
+  console.log('本机授权、限流读写、基线删除、普通查询与故障回退检查通过。');
 })().catch(error => {console.error(error);process.exitCode=1;});

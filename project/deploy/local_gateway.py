@@ -19,10 +19,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 AUTH_PATH = "/api/v1/auth/status"
-WRITE_PATH = re.compile(
-    r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"
-    r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel)$"
-)
+LIMITS_PATH = "/api/v1/settings/write-limits"
+ADMIN_READS = {AUTH_PATH, LIMITS_PATH}
+WRITE_PATHS = {
+    "POST": re.compile(
+        r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"
+        r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel)"
+    ),
+    "PUT": re.compile(re.escape(LIMITS_PATH)),
+    "DELETE": re.compile(r"/api/v1/service-baselines/[a-zA-Z0-9_-]+/([1-9][0-9]{0,4})"),
+}
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailer", "transfer-encoding", "upgrade"}
 
@@ -145,6 +151,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.forward()
 
+    def do_PUT(self):
+        self.forward()
+
+    def do_DELETE(self):
+        self.forward()
+
     def do_OPTIONS(self):
         self.reject(403, "Cross-origin access is not enabled.")
 
@@ -157,7 +169,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         if parsed.scheme or parsed.netloc or not self.path.startswith("/") or self.path.startswith("//"):
             return self.reject(400, "Invalid local path.")
-        if self.headers.get("Origin") not in (None, server.origin):
+        origins = self.headers.get_all("Origin", [])
+        if origins and origins != [server.origin]:
             return self.reject(403, "Origin is not allowed.")
         if self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
             return self.reject(403, "Cross-origin access is not allowed.")
@@ -171,14 +184,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject(400, "Invalid body size.")
         if size < 0 or size > 65536 or (self.command == "GET" and size):
             return self.reject(413, "Request body is too large or unexpected.")
-        authorize = self.command == "POST" or parsed.path == AUTH_PATH
+        mutation = self.command != "GET"
+        authorize = mutation or parsed.path in ADMIN_READS
         if authorize:
-            if self.headers.get("X-NMS-Local-Auth") != "1":
+            if self.headers.get_all("X-NMS-Local-Auth", []) != ["1"]:
                 return self.reject(403, "Local authorization header is required.")
-            if self.command == "POST":
-                if self.headers.get("Origin") != server.origin:
+            if mutation:
+                if origins != [server.origin]:
                     return self.reject(403, "Same-origin browser request required.")
-                if not WRITE_PATH.fullmatch(parsed.path):
+                allowed = WRITE_PATHS.get(self.command)
+                match = allowed and allowed.fullmatch(parsed.path)
+                if not match or (self.command == "DELETE" and int(match[1]) > 65535):
                     return self.reject(403, "This path is not allowed for local administration.")
         body = self.rfile.read(size) if size else None
         # Forward only an explicit header allowlist. Never forward arbitrary credentials or cookies.
@@ -186,6 +202,7 @@ class Handler(BaseHTTPRequestHandler):
                    if name in self.headers}
         if authorize:
             headers["X-Admin-Token"] = server.token
+            headers["X-NMS-Actor"] = "local-gateway"
         upstream = http.client.HTTPConnection("127.0.0.1", server.upstream_port, timeout=70)
         try:
             upstream.request(self.command, self.path, body=body, headers=headers)

@@ -55,7 +55,8 @@ def gateway():
             pass
 
         def do_GET(self):
-            calls.append({"path": self.path, "headers": dict(self.headers), "method": self.command})
+            calls.append({"path": self.path, "headers": dict(self.headers), "method": self.command,
+                          "body": self.rfile.read(int(self.headers.get("Content-Length", "0")))})
             body = json.dumps({"status": "ok", "data": {"authenticated": True}}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -64,6 +65,8 @@ def gateway():
             self.wfile.write(body)
 
         do_POST = do_GET
+        do_PUT = do_GET
+        do_DELETE = do_GET
 
     with running(ThreadingHTTPServer(("127.0.0.1", 0), Upstream)) as upstream:
         with running(Gateway(0, upstream.server_port, TOKEN)) as server:
@@ -85,13 +88,64 @@ def test_gateway_keeps_token_out_of_browser_and_read_requests(gateway):
     assert calls[-1]["headers"]["X-Admin-Token"] == TOKEN
     assert TOKEN.encode() not in body and TOKEN not in str(headers)
     assert "Set-Cookie" not in headers and headers["Cache-Control"] == "no-store"
-    request("/api/v1/health", headers={"X-Admin-Token": "do-not-forward", "Cookie": "ignore=me"})
+    request("/api/v1/health", headers={"X-Admin-Token": "do-not-forward", "Cookie": "ignore=me",
+                                       "X-NMS-Actor": "system", "X-NMS-Local-Auth": "1"})
     assert "X-Admin-Token" not in calls[-1]["headers"] and "Cookie" not in calls[-1]["headers"]
+    assert "X-NMS-Actor" not in calls[-1]["headers"]
     for path in ("/api/v1/events/42/acknowledge", "/api/v1/risks/5/acknowledge"):
         code, _, body = request(path, "POST", {"Origin": server.origin, "X-NMS-Local-Auth": "1",
                                              "Sec-Fetch-Site": "same-origin"})
         assert code == 200 and calls[-1]["headers"]["X-Admin-Token"] == TOKEN
+        assert calls[-1]["headers"]["X-NMS-Actor"] == "local-gateway"
         assert TOKEN.encode() not in body
+
+
+def test_gateway_settings_and_baseline_authorization(gateway):
+    server, request, calls = gateway
+    browser = {"X-NMS-Local-Auth": "1", "Sec-Fetch-Site": "same-origin",
+               "X-Admin-Token": "discard-me", "X-NMS-Actor": "system"}
+    settings = "/api/v1/settings/write-limits"
+    payload = b'{"global_enabled":true}'
+    for method, path, body in [
+        ("GET", settings, None),
+        ("PUT", settings, payload),
+        ("DELETE", "/api/v1/service-baselines/host-1/5201", None),
+    ]:
+        headers = dict(browser)
+        if method != "GET":
+            headers["Origin"] = server.origin
+        if body:
+            headers["Content-Type"] = "application/json"
+        code, response_headers, response_body = request(path, method, headers, body)
+        assert code == 200
+        sent = calls[-1]
+        assert (sent["method"], sent["path"], sent["body"]) == (method, path, body or b"")
+        assert sent["headers"]["X-Admin-Token"] == TOKEN
+        assert sent["headers"]["X-NMS-Actor"] == "local-gateway"
+        assert "X-NMS-Local-Auth" not in sent["headers"]
+        assert TOKEN.encode() not in response_body and TOKEN not in str(response_headers)
+
+
+def test_gateway_rejects_wrong_method_or_missing_protection(gateway):
+    server, request, calls = gateway
+    settings = "/api/v1/settings/write-limits"
+    baseline = "/api/v1/service-baselines/host-1/5201"
+    headers = {"X-NMS-Local-Auth": "1", "Origin": server.origin}
+    for method, path in [("GET", settings), ("PUT", settings), ("DELETE", baseline)]:
+        assert request(path, method, {"Origin": server.origin})[0] == 403
+        assert request(path, method, {**headers, "Origin": "https://other.example"})[0] == 403
+        if method != "GET":
+            assert request(path, method, {"X-NMS-Local-Auth": "1"})[0] == 403
+    for method, path in [
+        ("PUT", baseline), ("POST", baseline), ("DELETE", settings), ("POST", settings),
+        ("DELETE", "/api/v1/collect"), ("PUT", "/api/v1/events/42/acknowledge"),
+        ("DELETE", "/api/v1/service-baselines/host-1/65536"),
+        ("DELETE", "/api/v1/service-baselines/host-1/0"),
+        ("DELETE", "/api/v1/service-baselines/host-1%2Fdev/80"),
+        ("DELETE", baseline + "/extra"), ("PUT", settings + "/extra"),
+    ]:
+        assert request(path, method, headers)[0] == 403
+    assert not calls
 
 
 @pytest.mark.parametrize("path,method,headers", [

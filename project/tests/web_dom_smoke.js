@@ -113,7 +113,7 @@ async function main() {
     }
     if (path.endsWith('/security/policy')) return reply({
       risk_level:'warning',risk_level_note:'本项目只输出警告级线索。',
-      scan:{fast_window_seconds:60,fast_port_threshold:8,slow_window_seconds:900,slow_port_threshold:20,
+      scan:{source_note:'采用传感器实际配置。',fast_window_seconds:60,fast_port_threshold:12,slow_window_seconds:900,slow_port_threshold:20,
         slow_active_minutes:3,quiet_seconds:300,coverage:'仅本机地址',limitations:'不覆盖 UDP 与无 SYN 扫描'},
       service_probe:{protocols:['tcp'],timeout_s:1.0,requires_baseline:true,
         writes_history:['service_checks','service_changes']},
@@ -130,7 +130,10 @@ async function main() {
         !(item.device_id === decodeURIComponent(device) && item.port === Number(port)));
       return reply({deleted:true, note:'只删除期望配置；历史检查和风险记录保留。'});
     }
-    if (path.endsWith('/overview')) return reply({counts:{devices:2, interfaces:1, active_events:0, open_risks:0}});
+    if (path.endsWith('/overview')) return reply({
+      counts:{devices:2, machines:2, interfaces:1, active_events:0, open_risks:1, unresolved_risks:1},
+      recent_unresolved_risks:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',level:'warning',
+        state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample'}]});
     if (path.endsWith('/devices')) return reply({items:devices});
     if (path.endsWith('/interfaces')) return reply({items:[{
       interface_id:'r-0-1:2', device_id:'r-0-1', description:'eth0', admin_status:'up', oper_status:'up',
@@ -261,6 +264,7 @@ async function main() {
     }
     if (path.endsWith('/risks')) {
       state.riskQueries.push(new URL(url, 'http://local').search);
+      if (new URL(url,'http://local').searchParams.get('state') === 'resolved') return reply(empty);
       return reply({items:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',
         level:'warning',state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample',
         evidence:{summary:'证据摘要'.repeat(100),basis:'不应在主页完整展开的原始字段'}}],total:1});
@@ -288,6 +292,11 @@ async function main() {
           updated_at:'2026-10-13T10:00:00Z', updated_by:'fixture-actor',
           scopes:state.writeLimits.scopes.map(scope => body.scopes?.[scope.scope]
             ? {...scope, ...body.scopes[scope.scope]} : scope)});
+      }
+      if (state.deferLimitRead && options.method !== 'PUT') {
+        const previous = JSON.parse(JSON.stringify(state.writeLimits));
+        await new Promise(resolve => {state.finishLimitRead = resolve;});
+        return reply(previous);
       }
       return reply(state.writeLimits);
     }
@@ -347,7 +356,7 @@ async function main() {
   assert.match(elements.get('service-checks').textContent, /未知（未能确认）/);
   assert.match(elements.get('service-checks').textContent, /TCP connect did not confirm port state/);
   assert.match(elements.get('security-policy').textContent, /本项目只输出警告级线索/);
-  assert.match(elements.get('security-policy').textContent, /≥8 个 TCP 端口/);
+  assert.match(elements.get('security-policy').textContent, /采用传感器实际配置。60 秒内 ≥12 个 TCP 端口/);
   assert.match(elements.get('security-policy').textContent, /不是经过验证的操作人身份/);
   assert.match(elements.get('service-changes').textContent, /host-1.*22.*tcp.*由关闭转为开放/);
   assert.match(elements.get('service-changes').textContent, /关闭（连接被拒绝） → 开放/);
@@ -435,8 +444,16 @@ async function main() {
   assert.ok(acknowledgedButton && acknowledgedButton.disabled);
 
   const limitInputs = findNodes(elements.get('write-limit-rows'), 'input');
+  state.deferLimitRead = true;
+  const pendingRead = context.refresh(true);
+  for (let i=0; i<50 && !state.finishLimitRead; i++) await new Promise(resolve => setTimeout(resolve,2));
+  assert.ok(state.finishLimitRead);
   limitInputs[0].value = '5';
   await elements.get('save-write-limits').handlers.click();
+  state.deferLimitRead = false;
+  state.finishLimitRead();
+  await pendingRead;
+  assert.equal(findNodes(elements.get('write-limit-rows'), 'input')[0].value, '5');
   assert.equal(state.writeLimitRequests.length, 1);
   assert.equal(state.writeLimitRequests[0].token, 'test-token');
   assert.deepEqual(state.writeLimitRequests[0].body.scopes.events_ack,
@@ -446,6 +463,10 @@ async function main() {
   await elements.get('reset-write-limits').handlers.click();
   assert.equal(findNodes(elements.get('write-limit-rows'), 'input')[0].value, '30');
   assert.match(elements.get('write-limit-note').textContent,/已填入默认值/);
+  const draft = findNodes(elements.get('write-limit-rows'), 'input')[0];
+  draft.value = '17';
+  await context.refresh(true);
+  assert.equal(findNodes(elements.get('write-limit-rows'), 'input')[0].value,'17');
 
   document.getElementById('traffic-interface').value = 'r-0-1:2';
   document.getElementById('traffic-direction').value = 'out';
@@ -512,6 +533,23 @@ async function main() {
   assert.match(elements.get('security-result').textContent, /未知（连接未能确认端口状态）/);
   assert.match(elements.get('security-result').textContent, /不可达不表示端口已关闭/);
 
+  const filter = elements.get('risk-filter-apply');
+  document.getElementById('risk-filter-state').value = 'resolved';
+  await filter.handlers.click();
+  assert.match(elements.get('dash-risks').textContent, /待处理/);
+  assert.doesNotMatch(elements.get('risks').textContent, /sample-rule/);
+  const beforeTimeFilter = state.riskQueries.length;
+  document.getElementById('risk-filter-from').value = '2026-12-01T18:00';
+  await filter.handlers.click();
+  assert.equal(state.riskQueries.length, beforeTimeFilter);
+  assert.match(elements.get('risk-filter-note').textContent, /同时填写/);
+  document.getElementById('risk-filter-to').value = '2026-12-01T19:00';
+  await filter.handlers.click();
+  const filterParams = new URLSearchParams(state.riskQueries.at(-1));
+  assert.equal(filterParams.get('from'),'2026-12-01T10:00:00.000Z');
+  assert.equal(filterParams.get('to'),'2026-12-01T11:00:00.000Z');
+  document.getElementById('risk-filter-from').value = '';
+  document.getElementById('risk-filter-to').value = '';
   document.getElementById('risk-filter-state').value = 'open';
   document.getElementById('risk-filter-device').value = 'host-1';
   await elements.get('risk-filter-apply').handlers.click();

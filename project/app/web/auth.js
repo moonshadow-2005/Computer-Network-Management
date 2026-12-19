@@ -1,5 +1,6 @@
 // The local gateway keeps the DEV token outside the browser.
 (() => {
+  const isMutation = method => ['POST', 'PUT', 'DELETE'].includes(method?.toUpperCase());
   // Bound both headers and JSON body reads. Never retry a timed-out mutation:
   // the server may already have accepted it even if its response was lost.
   globalThis.NmsRequest = async (url, options = {}) => {
@@ -10,7 +11,7 @@
     let timedOut = false;
     // Manual collection waits for the whole round (currently >30s). Give
     // writes 75s, covering the local gateway's 70s upstream deadline.
-    const mutation = options.method?.toUpperCase() === 'POST';
+    const mutation = isMutation(options.method);
     const timeoutMs = mutation ? 75000 : 30000;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
@@ -59,13 +60,18 @@
     ready,
     get local() { return state.local; },
     get available() { return state.available; },
-    async prepare(options) {
-      if (options.method?.toUpperCase() !== 'POST') return options;
+    async prepare(options, path = '') {
+      const method = options.method?.toUpperCase() || 'GET';
+      const readSettings = method === 'GET' && path.split('?')[0] === '/settings/write-limits';
+      if (!isMutation(method) && !readSettings) return options;
       await ready;
       if (state.available && !state.local) throw new Error('本机授权暂不可用，请检查连接或更新本机加密凭据。');
       if (!state.local) return options;
-      const headers = {...options.headers, 'X-NMS-Local-Auth':'1'};
-      delete headers['X-Admin-Token'];
+      const headers = {...options.headers};
+      for (const key of Object.keys(headers)) {
+        if (['x-admin-token','x-nms-actor','x-nms-local-auth'].includes(key.toLowerCase())) delete headers[key];
+      }
+      headers['X-NMS-Local-Auth'] = '1';
       return {...options, headers};
     },
   };

@@ -24,14 +24,14 @@
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `NMS_URL` | `http://127.0.0.1:8011` | 服务地址，只允许 `http://` / `https://`；端口只表示地址，数据是 `sample` 还是 `live` 看 `data_source` |
+| `NMS_URL` | `http://127.0.0.1:8011` | 仅填写 HTTP 或 HTTPS 服务根地址和可选端口。含用户名、密码、路径或查询的地址会在请求前被拒绝。数据来源以 `data_source` 为准 |
 | `NMS_TIMEOUT` | `10` | 秒，1–120；单次可用 `--timeout N` 覆盖 |
 
 三条硬规则：(1) CLI 不读取、不打印、不保存管理令牌，不接受 `--token`（传了按用法错误退出 2）；(2) 先 `health` / `overview`，再下钻，不要一上来拉全表；(3) 默认输出 JSON 信封，大结果先 `--out` 落盘再分析。
 
-常用全局参数：`--json`（默认）、`--table`（人读）、`--format csv`、`--out PATH`、`--limit N`（默认 50，服务端上限 500）、`--offset N`、`--timeout N`、`--verbose`（URL/耗时/HTTP 状态写 stderr）、`--help`（每个命令显示 GUI 位置）。时间窗用 `--since 30m|24h|7d` 或成对的 `--from`/`--to`（ISO 8601 带时区，缺一个退出 2）；服务端按 `[from,to)` 过滤。
+常用全局参数：`--json`（默认）、`--table`（人读）、`--format csv`、`--out PATH`、`--limit N`（普通分页默认 50，最大 500，`evidence` 最大 100）、`--offset N`、`--timeout N`、`--verbose`（URL/耗时/HTTP 状态写 stderr）、`--help`（每个命令显示 GUI 位置）。时间窗用 `--since 30m|24h|7d` 或成对的 `--from`/`--to`（ISO 8601 带时区，缺一个退出 2）；服务端按 `[from,to)` 过滤。
 
-命令总览（按功能域分组；命令名与 `--help` / `schema` 一致，参数细节以 `--help` 为准；列表命令都支持 `--limit`/`--offset` 与 `--since` 或成对 `--from`/`--to`）：
+命令总览（按功能域分组；命令名与 `--help` / `schema` 一致，参数细节以 `--help` 为准；分页和时间窗支持情况见各命令的帮助）：
 - **基础**：`health`、`overview`、`openapi --out`、`schema`、`skill`
 - **配置管理**：`devices`、`interfaces`、`addresses`（`--latest` / `--discovery`）、`discoveries`、`routes`、`topology`、`snapshots`、`config-diff --before/--after`
 - **故障管理**：`events`（`--state active|recovered`、`--evidence-limit`）、`event ID`、`evidence EVENT_ID`、`diagnostics`、`ping-samples`、`interface-status-samples`
@@ -113,7 +113,7 @@ nmsctl brief --since 24h
 - `active_events=0` 只说明当前没有活跃告警记录，不能证明设备或网络一切顺畅；告警规则只覆盖已配置检测项。
 - 最近采集时间较旧只说明采样较早，不能据此判断设备离线。
 - 采集轮次 `succeeded` 只说明该轮过程完成，不表示所有设备都已可用；逐设备结果看 `collector-runs`。
-- `brief.warnings` 非空说明有段失败，不能把该段当“没有记录”；失败段不会被填成空数组。
+- `brief.warnings` 非空说明有部分查询失败。失败段显示为 `null`。六项请求全部失败时，错误写到标准输出，退出码为 7，已有的 `--out` 文件保持原样。
 - `sample` 是构造样例，`configured` 是配置值，`document` 是文档候选清单。
 - `unresolved_risks` 是 open + acknowledged 的合计，不等于两段都“未看过”。
 
@@ -131,7 +131,7 @@ nmsctl ping-samples --device host-1 --since 7d
 nmsctl interface-status-samples --interface host-1:2 --since 7d
 ```
 **关键字段**：`state`（`active`/`recovered`）、`acknowledged_at`、`evidence_count`、`evidence_truncated`、`sample_available`、`query_status`、`invalid_reason`、`sampled_at`、`data_source`；`impact_note`、`interface_context`（当前接口名与采样时间，不证明事件发生时的名称）；`diagnostics` 的证据、关联接口、陈旧标志与排查建议。
-**输出**：告警列表/详情信封；`event` 默认预览 3 个证据编号；`evidence` 是分页样本；`diagnostics` 只列本轮取得样本的设备。
+**输出**：告警列表/详情信封；`event` 默认预览 3 个证据编号，`event` 和 `events` 的 `--evidence-limit` 取值为 0 到 50。`evidence` 每页最多取 100 条样本。`diagnostics` 只列本轮取得样本的设备。
 **不能下什么结论**
 - `sample_available=false` 表示原始样本缺失，不是“测量结果为 0”。
 - `query_status` 不是 `ok` 时结果未知，不能写成设备宕机、接口关闭或丢包 100%。
@@ -254,14 +254,17 @@ nmsctl risks --state open --limit 20 --out risks.json
 nmsctl export traffic-pairs --from ... --to ... --out pairs.csv
 ```
 
-普通命令 `--out PATH` 写**完整信封**，stdout 只打印一行 path/bytes 元信息；`--format csv` 只对列表 `items` 生效，stdout/文件只含 CSV 行（嵌套对象压成一行 JSON 字符串），元信息写 stderr，默认无 BOM（Excel 需要时加 `--bom`），以 `= + - @` 开头的单元格导出时加前导 `'`；`export traffic` / `export traffic-pairs` 直接返回 CSV，用 `--out` 保存，不要再加 `--format csv`；`openapi` 取服务端结构，`schema` 取本地命令表（`read_only: true`），`skill` 打印本文件；`--help` 每个命令都带 GUI 位置。
+- 查询成功时，`--out PATH` 按选定格式保存，标准输出只打印一行文件路径和字节数等信息。默认格式为完整的 JSON 信封。使用 `--table` 时，单个对象按字段和值展示，列表按记录展示。
+- 对列表使用 `--format csv`，标准输出或文件中只含 CSV 行。来源等信息写到标准错误。嵌套对象会压成一行 JSON，以 `= + - @` 开头的单元格会加前导 `'`。默认无 BOM，需要在 Excel 中打开时可加 `--bom`。
+- `export traffic` 和 `export traffic-pairs` 直接保存服务端 CSV，保留原有换行，无需再加 `--format csv`。
+- `openapi` 取服务端结构，`schema` 取本地命令表（`read_only: true`），`skill` 打印本文件。每个命令的 `--help` 都给出网页中的对应位置。
 
 分页统一为 `items/total/limit/offset/has_more`（`has_more = offset + len(items) < total`）；`has_more` 不自动翻页，也不提供 `--all`，全量请循环 `--offset` 到 `has_more=false` 或出错，并处理中途失败（不要跳过失败段当全量）。
 
 给后续 agent 的最小交接：命令与时间窗、`data_source`、`request_id`、文件绝对路径；注明哪些字段缺失（`null`/`query_status`/`invalid_reason`）以及不能下什么结论。
 
 **不能下什么结论**（落盘/导出场景）
-- `--out` 的 stdout 只是元信息，不是数据本身；判断成功仍看 `ok`，不能只凭“有输出”。
+- 用 `--out` 时请检查退出码和 `ok`。如果查询失败，目标路径上可能仍然是上一次生成的文件。
 - CSV 不含信封的 `data_source`/`request_id`，不能当完整证据链。
 - 没看到 `has_more=false` 不能声称已经拿全。
 - 不要手抄几十行 JSON 进对话，也不要为“整齐”改写字段名或补 0；临时文件放系统临时目录，不留在仓库工作区。

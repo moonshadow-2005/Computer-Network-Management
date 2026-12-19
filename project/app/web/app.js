@@ -72,7 +72,7 @@ function updateNetworkControls(health) {
 }
 
 async function api(path, options = {}) {
-  if (globalThis.NmsAuth) options = await globalThis.NmsAuth.prepare(options);
+  if (globalThis.NmsAuth) options = await globalThis.NmsAuth.prepare(options, path);
   if (['POST','PUT','DELETE'].includes(options.method?.toUpperCase()) && !options.headers?.['X-Admin-Token']?.trim()
       && options.headers?.['X-NMS-Local-Auth'] !== '1') {
     throw new Error('请先在导航“运行 → 管理令牌”填写启动服务时设置的令牌。');
@@ -267,9 +267,11 @@ function riskQuery() {
 }
 function renderPolicy(data) {
   const root = $('security-policy'); root.replaceChildren();
+  const scan = data.scan;
+  const duration = seconds => seconds % 60 === 0 && seconds > 60 ? (seconds / 60) + ' 分钟' : seconds + ' 秒';
   const cards = [
     ['风险级别', data.risk_level_note || '所有线索固定为警告级；只表示需要核实，不代表已验证漏洞。'],
-    ['被动扫描阈值', `60 秒内 ≥${data.scan.fast_port_threshold} 个 TCP 端口，或 15 分钟内 ≥${data.scan.slow_port_threshold} 个端口且跨至少 ${data.scan.slow_active_minutes} 个分钟；采集恢复后安静 ${data.scan.quiet_seconds} 秒才解除。覆盖限制：${data.scan.limitations}`],
+    ['被动扫描阈值', `${scan.source_note || ''}${duration(scan.fast_window_seconds)}内 ≥${scan.fast_port_threshold} 个 TCP 端口，或 ${duration(scan.slow_window_seconds)}内 ≥${scan.slow_port_threshold} 个端口且跨至少 ${scan.slow_active_minutes} 个分钟。连续正常监听且 ${duration(scan.quiet_seconds)}未再命中才解除。${scan.limitations || ''}`],
     ['主动端口检查', `协议 ${data.service_probe.protocols.join('、')}；超时 ${data.service_probe.timeout_s} 秒；先保存基线才能检查；每次检查写入 ${data.service_probe.writes_history.join('、')}。`],
     ['高利用率', `接口最近 ${data.utilization.consecutive_samples} 条真实样本均 ≥${data.utilization.threshold_pct}% 才提示；只表示链路饱和，不归属攻击来源。`],
     ['状态写入方', `actor 记录 ${data.actors.map(x => `${x}`).join('、')}：${data.actor_note}`],
@@ -860,7 +862,7 @@ async function refresh(background = false) {
         `至少 ${x.port_count}：${x.ports.join('、')}${x.ports_truncated ? '（列表截断）' : ''}`,
         `${x.syn_packets} / ${x.active_minutes}`, localTime(x.last_seen), badge(x.data_source)]), failures);
     $('scan-window-note').textContent = scanWindowsResult.status === 'fulfilled'
-      ? (scanWindowsResult.value.note || '仅展示命中阈值的观测窗口。') + ' 未命中不等于没有扫描；对应告警与确认入口见下方风险记录。'
+      ? (scanWindowsResult.value.note || '仅展示命中阈值的观测窗口。') + ' 未命中不等于没有扫描；对应告警与确认入口见上方风险记录。'
       : '扫描记录读取失败，当前状态未知。';
     renderResource(risksResult, '风险', 'risks', ['编号', '设备', '规则', '级别', '状态', '最近', '证据摘要', '来源', '详情'],
       items => items.map(x => [x.risk_id, x.device_id, named(x.rule_id),
@@ -873,7 +875,7 @@ async function refresh(background = false) {
       riskFilters.to ? `结束 ${localTime(riskFilters.to)}` : '',
     ].filter(Boolean);
     $('risk-filter-note').textContent = activeFilters.length
-      ? `当前筛选：${activeFilters.join('；')}。未解除不等于已修复；确认只表示已查看线索。`
+      ? `当前筛选：${activeFilters.join('；')}。确认只表示已查看线索。`
       : '默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。';
     renderResource(runsResult, '采集记录', 'runs', ['开始', '完成', '状态', '详情'], items => items.map(x => [localTime(x.started_at), localTime(x.finished_at),
       badge(x.state), x.details.map(y => `${y.device_id || '系统'}: ${named(y.status)}`).join('；')]), failures);
@@ -926,7 +928,7 @@ async function refresh(background = false) {
       scan: scanStatusResult.status === 'fulfilled' ? scanStatusResult.value : null,
       devices: devices.items,
       events: overviewEventsResult.status === 'fulfilled' ? overviewEventsResult.value.items : null,
-      risks: risksResult.status === 'fulfilled' ? risksResult.value.items : null,
+      risks: overviewResult.status === 'fulfilled' ? overviewResult.value.recent_unresolved_risks ?? null : null,
     });
     if (overviewEventsResult.status !== 'fulfilled') failures.push('最近告警');
     const select = $('traffic-interface'), current = select.value; select.replaceChildren();
@@ -938,7 +940,8 @@ async function refresh(background = false) {
     for (const x of interfaces.items) { const option = document.createElement('option'); option.value = x.interface_id; option.textContent = `${x.interface_id} · ${x.description || '未命名接口'}`; select.append(option); }
     select.value = interfaces.items.some(x => x.interface_id === current) ? current : preferredObservation(interfaces.items) || '';
     $('view-updated').textContent = `视图更新：${localTime(new Date().toISOString())}（北京时间）${failures.length ? ' · 部分失败' : ''}`;
-    await loadWriteLimits();
+    await loadWriteLimits(isCurrent);
+    if (!isCurrent()) return;
     $('notice').textContent = failures.length
       ? `部分数据读取失败：${failures.join('、')}。成功区块仍已更新，请检查对应提示后重试。`
       : ordinaryNotice;
@@ -1030,9 +1033,17 @@ $('traffic-form').addEventListener('submit', async event => {
 });
 let writeLimitConfig = null;
 const writeLimitInputs = {};
+let limitRevision = 0;
+let savingLimits = false;
+let savedLimitValues = '';
+
+function hasLimitDraft() {
+  return writeLimitConfig && JSON.stringify(readWriteLimitInputs()) !== savedLimitValues;
+}
 
 function renderWriteLimits(config) {
   writeLimitConfig = config;
+  for (const key of Object.keys(writeLimitInputs)) delete writeLimitInputs[key];
   $('write-limit-global').checked = config.global_enabled !== false;
   const wrap = $('write-limit-rows');
   wrap.replaceChildren();
@@ -1065,6 +1076,7 @@ function renderWriteLimits(config) {
     body.append(row);
   });
   tableElement.append(body); wrap.append(tableElement);
+  savedLimitValues = JSON.stringify(readWriteLimitInputs());
   $('write-limit-note').textContent = config.updated_at
     ? `共 ${(config.scopes || []).length} 类写操作；上次保存 ${localTime(config.updated_at)}（${config.updated_by || '未知'}）。${config.persistence || ''}`
     : `共 ${(config.scopes || []).length} 类写操作；当前为默认值，尚未保存过修改。${config.persistence || ''}`;
@@ -1082,32 +1094,51 @@ function readWriteLimitInputs() {
   return {global_enabled: $('write-limit-global').checked, scopes};
 }
 
-async function loadWriteLimits() {
+async function loadWriteLimits(isCurrent) {
+  if (savingLimits || hasLimitDraft()) return;
+  const revision = ++limitRevision;
+  const mayRender = () => isCurrent() && revision === limitRevision && !savingLimits && !hasLimitDraft();
   const note = $('write-limit-note');
   if (!note) return;
   try {
     const config = await api('/settings/write-limits',
       {headers:{'X-Admin-Token':$('admin-token').value}});
-    renderWriteLimits(config);
+    if (mayRender()) renderWriteLimits(config);
   } catch (error) {
+    if (!mayRender()) return;
+    writeLimitConfig = null;
     $('write-limit-rows').replaceChildren();
     $('save-write-limits').disabled = true;
     $('reset-write-limits').disabled = true;
-    note.textContent = `限流配置读取失败：${error.message}。需要管理令牌；填写后点击“刷新数据”重试。`;
+    note.textContent = `限流配置读取失败，${error.message}`;
   }
 }
 
 $('save-write-limits').addEventListener('click', async () => {
+  if (savingLimits || !writeLimitConfig) return;
+  const payload = JSON.stringify(readWriteLimitInputs());
+  savingLimits = true;
+  ++limitRevision;
   $('save-write-limits').disabled = true;
+  $('reset-write-limits').disabled = true;
   $('write-limit-note').textContent = '正在保存限流配置…';
   try {
     const config = await api('/settings/write-limits', {method:'PUT', headers:{'Content-Type':'application/json',
-      'X-Admin-Token':$('admin-token').value}, body:JSON.stringify(readWriteLimitInputs())});
-    renderWriteLimits(config);
-    $('write-limit-note').textContent = `限流配置已保存。${config.persistence || ''}`;
+      'X-Admin-Token':$('admin-token').value}, body:payload});
+    if (payload === JSON.stringify(readWriteLimitInputs())) {
+      renderWriteLimits(config);
+      $('write-limit-note').textContent = `限流配置已保存。${config.persistence || ''}`;
+    } else {
+      writeLimitConfig = config;
+      savedLimitValues = payload;
+      $('write-limit-note').textContent = '已保存上次提交的配置，后续修改尚未保存。';
+    }
   } catch (error) {
     $('write-limit-note').textContent = `保存失败：${error.message}`;
+  } finally {
+    savingLimits = false;
     $('save-write-limits').disabled = false;
+    $('reset-write-limits').disabled = false;
   }
 });
 $('reset-write-limits').addEventListener('click', () => {
@@ -1159,14 +1190,17 @@ $('baseline-form').addEventListener('submit', async event => {
 });
 $('baseline-device').addEventListener('change', syncBaselineForm);
 $('risk-filter-apply').addEventListener('click', () => {
-  const toIso = value => value ? new Date(value).toISOString() : '';
+  const toIso = value => value ? new Date(value + '+08:00').toISOString() : '';
   const from = $('risk-filter-from').value, to = $('risk-filter-to').value;
-  if (from && to && new Date(from) >= new Date(to)) {
+  if (Boolean(from) !== Boolean(to)) {
+    $('risk-filter-note').textContent = '请同时填写北京时间的开始和结束时间，或同时留空。'; return;
+  }
+  if (from && to && toIso(from) >= toIso(to)) {
     $('risk-filter-note').textContent = '开始时间必须早于结束时间。'; return;
   }
   riskFilters = {state:$('risk-filter-state').value, device_id:$('risk-filter-device').value,
     from:toIso(from), to:toIso(to)};
-  refresh();
+  return refresh();
 });
 $('risk-filter-reset').addEventListener('click', () => {
   $('risk-filter-state').value = ''; $('risk-filter-device').value = '';

@@ -32,7 +32,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -312,12 +312,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for table in ("devices", "interfaces", "routes", "ping_samples", "metric_samples", "events", "risks"):
             counts[table] = database.row(f"SELECT COUNT(*) AS n FROM {table}")["n"]
         counts["active_events"] = database.row("SELECT COUNT(*) AS n FROM events WHERE state='active'")["n"]
-        counts["open_risks"] = database.row("SELECT COUNT(*) AS n FROM risks WHERE state='open'")["n"]
-        counts["unresolved_risks"] = database.row("SELECT COUNT(*) AS n FROM risks WHERE state IN ('open','acknowledged')")["n"]
+        # Read global counts and the five most recent unresolved rows from one
+        # snapshot, independent of filters and pagination in the security panel.
+        with database.connect() as db:
+            db.execute("BEGIN")
+            totals = db.execute("""SELECT COUNT(*) AS unresolved, COUNT(CASE WHEN state='open' THEN 1 END) AS pending
+                                   FROM risks WHERE state IN ('open','acknowledged')""").fetchone()
+            counts.update(open_risks=totals["pending"], unresolved_risks=totals["unresolved"])
+            recent_risks = [dict(row) for row in db.execute(
+                """SELECT risk_id,device_id,rule_id,level,state,last_seen,data_source FROM risks
+                   WHERE state IN ('open','acknowledged') ORDER BY last_seen DESC,risk_id DESC LIMIT 5""")]
         run = database.row("SELECT * FROM collector_runs ORDER BY run_id DESC LIMIT 1")
         if run:
             run["details"] = decode(run["details"], [])
-        return reply({"counts": counts, "latest_collector_run": run,
+        return reply({"counts": counts, "latest_collector_run": run, "recent_unresolved_risks": recent_risks,
                       "notice": "设备初始清单来自课程文档；实际采样需查看 data_source 与时间。"},
                      data_source="mixed")
 
@@ -669,24 +677,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/security/policy")
     async def security_policy():
-        def env_int(name: str, default: int) -> int:
-            try:
-                return int(os.environ.get(name, default))
-            except ValueError:
-                return default
+        from app.modules.security import scan_policy_snapshot
+
+        sensors = scan_status(database, time.time())["items"]
         return reply({
             "risk_level": "warning",
             "risk_level_note": "本项目只输出 warning 级别线索，不写“高危/中危”，以免把启发式线索说成已确认漏洞。",
-            "scan": {
-                "fast_window_seconds": 60,
-                "fast_port_threshold": env_int("NMS_SCAN_FAST_PORTS", 8),
-                "slow_window_seconds": 900,
-                "slow_port_threshold": env_int("NMS_SCAN_SLOW_PORTS", 20),
-                "slow_active_minutes": 3,
-                "quiet_seconds": 300,
-                "coverage": "仅配置的本机目标 IP 入站 TCP SYN；不代表整个实验网络。",
-                "limitations": "未检测 UDP、无 SYN 的扫描、分布式扫描或低于阈值的探测；不确认漏洞和入侵。",
-            },
+            "scan": scan_policy_snapshot(sensors),
             "service_probe": {
                 "protocols": list(SERVICE_PROTOCOLS), "timeout_s": 1.0,
                 "requires_baseline": True, "writes_history": ["service_checks", "service_changes"],
@@ -741,22 +738,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                               "不是经过验证的操作人身份；事件按写入顺序排列。")
         return reply(item, data_source=item["data_source"])
 
+    async def risk_actor(x_nms_actor: str | None = Header(default=None)) -> str:
+        # A transport hint only. The management token is still required and
+        # a caller cannot nominate a system action or an arbitrary identity.
+        return "local-gateway" if x_nms_actor == "local-gateway" else "token"
+
     @app.post("/api/v1/risks/{risk_id}/acknowledge", dependencies=[Depends(write_guard("risks_ack"))])
-    async def acknowledge_risk(risk_id: int):
+    async def acknowledge_risk(risk_id: int, actor: str = Depends(risk_actor)):
         with database.connect() as db:
-            found = db.execute("SELECT * FROM risks WHERE risk_id=?", (risk_id,)).fetchone()
-            if found is None:
+            # A concurrent sensor may have already resolved the risk.
+            changed = db.execute(
+                "UPDATE risks SET state='acknowledged' WHERE risk_id=? AND state='open'", (risk_id,)
+            ).rowcount
+            if changed:
+                record_risk_event(db, risk_id, "acknowledged", "open", "acknowledged", actor,
+                                  note="已确认知悉，风险仍需复核")
+            elif not db.execute("SELECT 1 FROM risks WHERE risk_id=?", (risk_id,)).fetchone():
                 raise HTTPException(404, "risk not found")
-            if found["state"] == "open":
-                db.execute("UPDATE risks SET state='acknowledged' WHERE risk_id=?", (risk_id,))
-                record_risk_event(db, risk_id, "acknowledged", "open", "acknowledged", "token",
-                                  note="通过管理令牌接口确认；确认表示已看过线索，不代表已修复")
         result = database.row("SELECT * FROM risks WHERE risk_id=?", (risk_id,))
         result["evidence"] = decode(result["evidence"], {})
         return reply(result, data_source=result["data_source"])
 
     @app.post("/api/v1/security/probe", dependencies=[Depends(write_guard("probe"))])
-    async def security_probe(body: ProbeRequest):
+    async def security_probe(body: ProbeRequest, actor: str = Depends(risk_actor)):
+        from app.modules.security import BaselineChanged
+
         if not settings.enable_live or not settings.enable_service_probe:
             raise HTTPException(503, "service probe is disabled")
         if body.protocol not in SERVICE_PROTOCOLS:
@@ -764,15 +770,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         device = database.row("SELECT * FROM devices WHERE device_id=?", (body.device_id,))
         if not device or device["role"] not in ("router-candidate", "test-host"):
             raise HTTPException(404, "managed target not found")
-        if not database.row(
-            "SELECT port FROM service_baselines WHERE device_id=? AND port=? AND protocol=?",
+        baseline = database.row(
+            "SELECT * FROM service_baselines WHERE device_id=? AND port=? AND protocol=?",
             (body.device_id, body.port, body.protocol),
-        ):
+        )
+        if baseline is None:
             raise HTTPException(422, "configure a service baseline before probing")
         state, error = await asyncio.to_thread(check_tcp, device["address"], body.port)
-        return reply(record_service_check(database, body.device_id, body.port, state, error,
-                                          protocol=body.protocol, actor="token"),
-                     data_source="live")
+        try:
+            result = record_service_check(database, body.device_id, body.port, state, error,
+                                          protocol=body.protocol, actor=actor, expected_baseline=baseline)
+        except BaselineChanged as exc:
+            raise HTTPException(409, "检查期间服务基线已删除或变更，请刷新后重新核对。") from exc
+        return reply(result, data_source="live")
 
     @app.get("/api/v1/collector-runs")
     async def collector_runs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):

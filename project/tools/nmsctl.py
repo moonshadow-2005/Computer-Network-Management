@@ -6,7 +6,7 @@
 - 只使用标准库，不依赖第三方包；可在 Windows 与 Linux 上直接运行。
 - 只发送 GET 请求；不读取、不打印、不保存管理令牌，也不提供任何写命令。
 - 默认输出机器可读的 JSON 信封；`--table` 供人工查看，`--format csv`
-  只对列表命令生效，`--out` 把完整信封写入文件。
+  只对列表命令生效，`--out` 按所选格式保存结果。
 - 退出码：0 成功；1 内部/解析/5xx；2 用法与 400/422；3 401/403；
   4 404；5 409；6 429；7 503/拒绝/超时/DNS 等网络类错误。
 """
@@ -161,6 +161,7 @@ class Command:
     raw_csv: bool = False
     local: str = ""
     limit_default: int = DEFAULT_LIMIT
+    limit_max: int = MAX_LIMIT
 
 
 # 常用参数；只在需要的命令里出现。
@@ -283,7 +284,7 @@ COMMANDS: tuple[Command, ...] = (
         flags=(
             Flag("--state", "state", "choice", choices=("active", "recovered"), help="active 或 recovered"),
             DEVICE,
-            Flag("--evidence-limit", "evidence_limit", "int", help="每条事件返回的证据编号条数"),
+            Flag("--evidence-limit", "evidence_limit", "int", help="每条事件返回的证据编号条数（0–50）"),
         ),
         paginated=True,
         time_window=True,
@@ -294,7 +295,7 @@ COMMANDS: tuple[Command, ...] = (
         "故障管理 → “查看详情”",
         "单条故障详情与证据预览",
         path="/api/v1/events/{event_id}",
-        flags=(Flag("--evidence-limit", "evidence_limit", "int", default=3, help="证据编号条数（默认 3）"),),
+        flags=(Flag("--evidence-limit", "evidence_limit", "int", default=3, help="证据编号条数（0–50，默认 3）"),),
         positionals=(("event_id", "int"),),
     ),
     _c(
@@ -304,6 +305,7 @@ COMMANDS: tuple[Command, ...] = (
         path="/api/v1/events/{event_id}/evidence",
         positionals=(("event_id", "int"),),
         paginated=True,
+        limit_max=100,
         list_data=True,
     ),
     _c(
@@ -704,7 +706,7 @@ def _parse_tokens(
                     raise UsageError("--out 路径不能为空")
                 options.out_path = text
             elif name == "--limit":
-                options.limit = _parse_int(text, "--limit", 1, MAX_LIMIT)
+                options.limit = _parse_int(text, "--limit", 1, command.limit_max)
                 options.limit_given = True
             elif name == "--offset":
                 options.offset = _parse_int(text, "--offset", 0)
@@ -740,7 +742,9 @@ def _parse_tokens(
             index += 1
         else:
             text, index = _take_value(tokens, index, flag.flag)
-        if flag.kind == "int":
+        if flag.key == "evidence_limit":
+            values[flag.key] = _parse_int(text, flag.flag, 0, 50)
+        elif flag.kind == "int":
             values[flag.key] = _parse_int(text, flag.flag)
         elif flag.kind == "choice":
             if text not in flag.choices:
@@ -1155,7 +1159,7 @@ def _items_from_data(data: Any) -> list[Any]:
 
 def _to_csv(items: Sequence[Any], bom: bool) -> str:
     if not items:
-        return ""
+        return "\ufeff" if bom else ""
     rows: list[dict[str, str]] = []
     columns: list[str] = []
     for item in items:
@@ -1181,12 +1185,15 @@ def _to_csv(items: Sequence[Any], bom: bool) -> str:
 def _write_text_file(path_text: str, text: str) -> tuple[Path, int]:
     path = Path(os.path.expanduser(path_text))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path, len(text.encode("utf-8"))
+    # Preserve server CSV line endings even on Windows. Report the actual bytes written.
+    return path, path.write_bytes(text.encode("utf-8"))
 
 
 def _render_table(data: Any) -> str:
-    rows = _items_from_data(data) if isinstance(data, (dict, list)) else []
+    if isinstance(data, dict) and not isinstance(data.get("items"), list):
+        rows = [{"field": key, "value": value} for key, value in data.items()]
+    else:
+        rows = _items_from_data(data)
     if not rows:
         return "（无记录）"
     columns: list[str] = []
@@ -1227,14 +1234,21 @@ def _emit_meta(stream: Any, value: dict[str, Any]) -> None:
 def _emit_envelope(
     command: Command, options: Options, envelope: dict[str, Any], runtime: Runtime
 ) -> int:
-    text = _dumps(envelope) + "\n"
+    if options.output_format == "csv":
+        text = _to_csv(_items_from_data(envelope["data"]), options.bom)
+    elif options.output_format == "table":
+        data = envelope.get("data", envelope)
+        if envelope.get("warnings") and "data" in envelope:
+            data = {**data, "warnings": envelope["warnings"]}
+        text = _render_table(data) + "\n"
+    else:
+        text = _dumps(envelope) + "\n"
     if options.out_path:
         path, size = _write_text_file(options.out_path, text)
         _emit_meta(runtime.out, {"ok": True, "path": str(path), "bytes": size})
-        return 0
+    else:
+        runtime.out.write(text)
     if options.output_format == "csv":
-        csv_text = _to_csv(_items_from_data(envelope.get("data")), options.bom)
-        runtime.out.write(csv_text)
         _emit_meta(
             runtime.err,
             {
@@ -1245,11 +1259,6 @@ def _emit_envelope(
                 "generated_at": envelope.get("generated_at"),
             },
         )
-        return 0
-    if options.output_format == "table":
-        runtime.out.write(_render_table(envelope.get("data")) + "\n")
-        return 0
-    runtime.out.write(text)
     return 0
 
 
@@ -1269,9 +1278,17 @@ def _emit_failure(
 
 def _resolve_base_url(environment: dict[str, str]) -> str:
     raw = (environment.get("NMS_URL") or DEFAULT_URL).strip()
-    parts = urllib.parse.urlsplit(raw)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise UsageError(f"NMS_URL 必须是 http/https 地址，收到 {raw!r}")
+    # URLs are included in output and verbose logs. Reject credentials before
+    # requests and never echo the raw input, even on malformed IPv6/port errors.
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        raise UsageError("NMS_URL 的主机名或端口无效") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
+        raise UsageError("NMS_URL 必须是有效的 http/https 服务地址")
+    if parts.username is not None or parts.password is not None or "@" in urllib.parse.unquote(parts.netloc):
+        raise UsageError("NMS_URL 不能包含用户名或密码")
     if parts.query or parts.fragment or parts.path not in ("", "/"):
         raise UsageError("NMS_URL 不能包含路径、查询或片段")
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", "")).rstrip("/")
@@ -1398,12 +1415,8 @@ def _run_brief(command: Command, options: Options, values: dict[str, Any], runti
             "warnings": warnings,
             "error": {"kind": "unavailable", "status": failure.status, "message": "所有核心段均读取失败", "retryable": True, "retry_after": failure.retry_after},
         }
-        text = _dumps(envelope) + "\n"
-        if options.out_path:
-            path, size = _write_text_file(options.out_path, text)
-            _emit_meta(runtime.out, {"ok": False, "path": str(path), "bytes": size})
-            return 7
-        runtime.out.write(text)
+        # A failed refresh must not replace the last successful snapshot.
+        runtime.out.write(_dumps(envelope) + "\n")
         return 7
     envelope = {
         "ok": True,
@@ -1413,13 +1426,7 @@ def _run_brief(command: Command, options: Options, values: dict[str, Any], runti
         "warnings": warnings,
         "retrieved_at": _format_z(runtime.now()),
     }
-    if options.out_path:
-        text = _dumps(envelope) + "\n"
-        path, size = _write_text_file(options.out_path, text)
-        _emit_meta(runtime.out, {"ok": True, "path": str(path), "bytes": size})
-        return 0
-    runtime.out.write(_dumps(envelope) + "\n")
-    return 0
+    return _emit_envelope(command, options, envelope, runtime)
 
 
 def _run_risk(command: Command, options: Options, positionals: list[Any], runtime: Runtime) -> int:
@@ -1458,13 +1465,7 @@ def _run_risk(command: Command, options: Options, positionals: list[Any], runtim
         data["related_evidence_note"] = "风险记录未关联故障事件（event_id 为空），不能由此判断设备状态。"
     envelope = _success_envelope(command.name, url, parsed, data, runtime.now)
     envelope["warnings"] = warnings
-    if options.out_path:
-        text = _dumps(envelope) + "\n"
-        out_path, size = _write_text_file(options.out_path, text)
-        _emit_meta(runtime.out, {"ok": True, "path": str(out_path), "bytes": size})
-        return 0
-    runtime.out.write(_dumps(envelope) + "\n")
-    return 0
+    return _emit_envelope(command, options, envelope, runtime)
 
 
 # ---------------------------------------------------------------------------
@@ -1498,6 +1499,7 @@ def _schema() -> dict[str, Any]:
                     {"name": label, "type": kind} for label, kind in command.positionals
                 ],
                 "paginated": command.paginated,
+                "limit_max": command.limit_max if command.paginated else None,
                 "time_window": command.time_window,
                 "time_required": command.time_required,
                 "raw_csv": command.raw_csv,
@@ -1510,7 +1512,7 @@ def _schema() -> dict[str, Any]:
         "version": VERSION,
         "default_url": DEFAULT_URL,
         "env": {
-            "NMS_URL": "服务地址，默认 http://127.0.0.1:8011",
+            "NMS_URL": "服务地址，默认 http://127.0.0.1:8011，不接受用户名或密码",
             "NMS_TIMEOUT": f"请求超时秒数，默认 {DEFAULT_TIMEOUT}，范围 {MIN_TIMEOUT}–{MAX_TIMEOUT}",
         },
         "exit_codes": {str(code): kind for kind, code in EXIT_CODES.items()},
@@ -1557,8 +1559,8 @@ def _global_help() -> str:
         "全局选项:",
         "  --json | --table          输出格式（默认 json）",
         "  --format csv              列表命令只输出 CSV 行",
-        "  --out PATH                把完整信封写入文件，stdout 只打印 path/bytes",
-        "  --limit N                 默认 50，服务端上限 500",
+        "  --out PATH                按选定格式保存，成功时 stdout 只打印文件元信息",
+        "  --limit N                 普通分页默认 50，最大 500（evidence 最大 100）",
         "  --offset N                默认 0",
         "  --timeout N               覆盖 NMS_TIMEOUT，范围 1–120",
         "  --verbose                 把请求 URL/状态/耗时写到 stderr",
@@ -1596,7 +1598,7 @@ def _command_help(command: Command) -> str:
     if command.time_required:
         lines.append("必填: 时间窗口（--since 或 --from/--to）")
     if command.paginated:
-        lines.append("分页: --limit（默认 50，最大 500）、--offset；结果含 has_more")
+        lines.append(f"分页使用 --limit（默认 {command.limit_default}，最大 {command.limit_max}）和 --offset，结果含 has_more")
     if command.flags:
         lines.append("")
         lines.append("选项:")
@@ -1618,7 +1620,7 @@ def _command_help(command: Command) -> str:
             [
                 "",
                 "说明: 依次读取 health、overview、活跃故障、待处理风险、扫描状态、最近采集；",
-                "      单段失败只产生 warning，全部失败时退出 7。",
+                "      单段失败只产生 warning，全部失败时退出 7，保留已有的输出文件。",
             ]
         )
     if command.name == "risk":
@@ -1641,7 +1643,7 @@ def _command_help(command: Command) -> str:
 def _configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="")
         except (AttributeError, ValueError):
             pass
 

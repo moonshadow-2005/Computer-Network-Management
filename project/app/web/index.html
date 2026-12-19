@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#12304c">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.6.0">
-  <script defer src="/static/auth.js?v=0.6.0"></script>
-  <script defer src="/static/app.js?v=0.6.0"></script>
-  <script defer src="/static/views.js?v=0.6.0"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.6.1">
+  <script defer src="/static/auth.js?v=0.6.1"></script>
+  <script defer src="/static/app.js?v=0.6.1"></script>
+  <script defer src="/static/views.js?v=0.6.1"></script>
 </head>
 <body>
   <header>
@@ -45,7 +45,7 @@
           <div class="dash-list" id="dash-events"><p class="dash-empty">正在读取告警…</p></div>
         </article>
         <article class="dash-card">
-          <h3>待处理风险 <a class="dash-more" href="#security">全部</a></h3>
+          <h3>未解除风险 <a class="dash-more" href="#security">全部</a></h3>
           <div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div>
         </article>
       </div>
@@ -177,8 +177,8 @@
       <div class="form-row">
         <label>状态 <select id="risk-filter-state"><option value="">全部（含已解除）</option><option value="open">待处理</option><option value="acknowledged">已确认</option><option value="resolved">已解除</option></select></label>
         <label>设备 <select id="risk-filter-device"><option value="">全部设备</option></select></label>
-        <label>开始 <input id="risk-filter-from" type="datetime-local"></label>
-        <label>结束 <input id="risk-filter-to" type="datetime-local"></label>
+        <label>开始（北京时间） <input id="risk-filter-from" type="datetime-local"></label>
+        <label>结束（北京时间） <input id="risk-filter-to" type="datetime-local"></label>
         <button id="risk-filter-apply" type="button">应用筛选</button>
         <button id="risk-filter-reset" type="button" class="secondary">清除筛选</button>
       </div>
@@ -193,7 +193,7 @@
       <p id="scan-summary" class="footer-note" role="status">正在读取监听状态；尚不能判断是否存在扫描。</p>
       <div id="scan-sensors" class="table-wrap"></div>
       <details><summary>监听方法与覆盖限制</summary>
-        <p class="footer-note">同一来源对同一目标：60 秒内至少 8 个不同 TCP 端口，或 15 分钟内至少 20 个端口且跨至少 3 个分钟，产生疑似扫描记录。连续 3 个一分钟窗口命中也标记持续探测。以下显示实际配置；固定窗口边界可能漏检。</p>
+        <p class="footer-note">对同一来源和目标，系统按时间窗统计探测的不同 TCP 端口数。具体阈值和来源见“规则与判定口径”。连续 3 个一分钟窗口命中会标记持续探测，固定窗口边界可能漏检。</p>
         <p class="footer-note">只覆盖已配置监听地址的入站 TCP SYN。“外部”指配置内部网段之外，不等于已确认公网攻击者；来源 IP 可能被伪造。不覆盖整个实验网、UDP、无 SYN 或分布式扫描。</p>
       </details>
       <h3>最近命中的扫描窗口</h3><div id="scan-windows" class="table-wrap"></div>

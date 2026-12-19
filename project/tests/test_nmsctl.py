@@ -225,6 +225,34 @@ def test_brief_all_sections_failing_returns_7():
     assert payload["error"]["retryable"] is True
 
 
+def test_brief_full_failure_never_overwrites_successful_snapshot(tmp_path):
+    target = tmp_path / "brief.json"
+    args = ["brief", "--out", str(target)]
+    code, out, _, _ = run(args, lambda *_: response(200, envelope({"items": []})))
+    assert code == 0 and json.loads(out)["ok"]
+    previous = target.read_bytes()
+    code, out, _, calls = run(args, lambda *_: response(503, error_envelope("NOT_READY", "offline")))
+    assert code == 7 and len(calls.calls) == 6
+    assert not json.loads(out)["ok"]
+    assert target.read_bytes() == previous
+
+
+def test_evidence_specific_pagination_and_preview_bounds():
+    def handler(*args):
+        return response(200, envelope({"items": [], "total": 0}))
+
+    code, out, _, transport = run(["evidence", "--help"], handler)
+    assert code == 0 and "最大 100" in out and not transport.calls
+    code, _, _, transport = run(["evidence", "9", "--limit", "100"], handler)
+    assert code == 0 and query_of(transport.calls[0]["url"])["limit"] == ["100"]
+    for args in (["evidence", "9", "--limit", "101"], ["events", "--evidence-limit", "51"],
+                 ["event", "9", "--evidence-limit", "-1"]):
+        code, _, _, transport = run(args, handler)
+        assert code == 2 and not transport.calls
+    code, _, _, transport = run(["events", "--limit", "500", "--evidence-limit", "0"], handler)
+    assert code == 0 and query_of(transport.calls[0]["url"])["evidence_limit"] == ["0"]
+
+
 def test_pagination_has_more_and_window_conversion():
     def handler(method, url, headers):
         return response(200, envelope({"items": [{"event_id": index} for index in range(5)], "total": 12}))
@@ -295,6 +323,55 @@ def test_csv_json_cells_formula_guard_and_bom():
     code, out, _err, _transport = run(["events", "--format", "csv", "--bom"], handler)
     assert code == 0
     assert out.startswith("\ufeff")
+
+
+@pytest.mark.parametrize("bom", [False, True])
+def test_out_csv_matches_stream_with_optional_bom_and_exact_size(tmp_path, bom):
+    def handler(*args):
+        return response(200, envelope({"items":[{"event_id":7, "note":"=需核对"}], "total":1}))
+
+    target = tmp_path / "events.csv"
+    args = ["events", "--since", "24h", "--format", "csv"]
+    if bom:
+        args.append("--bom")
+    code, stream, _, _ = run(args, handler)
+    assert code == 0
+    code, out, err, _ = run([*args, "--out", str(target)], handler)
+    assert code == 0
+    raw = target.read_bytes()
+    assert raw == stream.encode("utf-8")
+    assert raw.startswith(b"\xef\xbb\xbf") == bom
+    assert raw.decode("utf-8-sig").splitlines() == ["event_id,note", "7,'=需核对"]
+    assert json.loads(out) == {"ok":True, "path":str(target), "bytes":len(raw)}
+    assert json.loads(err)["data_source"] == "sample"
+
+
+@pytest.mark.parametrize("subcommand", [["traffic", "--interface", "host-1:2"], ["traffic-pairs"]])
+def test_export_csv_preserves_server_crlf_and_writes_only_one_bom(tmp_path, subcommand):
+    content = "\ufefffrom,to\r\n甲,乙\r\n"
+    target = tmp_path / "traffic.csv"
+    code, out, _, _ = run(
+        ["export", *subcommand, "--since", "30m", "--bom", "--out", str(target)],
+        lambda *_: response(200, content),
+    )
+    assert code == 0
+    assert target.read_bytes() == content.encode("utf-8")
+    assert json.loads(out)["bytes"] == target.stat().st_size
+
+
+@pytest.mark.parametrize("command,data,expected", [
+    ("health", {"database":"ok", "live_enabled":False}, ["database", "ok", "live_enabled", "false"]),
+    ("overview", {"counts":{"active_events":2}}, ["counts", "active_events", "2"]),
+    ("events", {"items":[], "total":0}, ["无记录"]),
+])
+def test_table_output_handles_object_and_empty_page(tmp_path, command, data, expected):
+    target = tmp_path / "report.txt"
+    handler = lambda *_: response(200, envelope(data))
+    code, text, _, _ = run([command, "--table"], handler)
+    assert code == 0 and all(value in text for value in expected)
+    code, meta, _, _ = run([command, "--table", "--out", str(target)], handler)
+    assert code == 0 and json.loads(meta)["bytes"] == target.stat().st_size
+    assert target.read_text(encoding="utf-8") == text
 
 
 def test_out_writes_full_envelope_and_prints_only_meta(tmp_path):
@@ -399,6 +476,27 @@ def test_env_overrides_default_url_and_timeout_validation():
     code, out, _err, _transport = run(["health"], handler, env={"NMS_TIMEOUT": "999"})
     assert code == 2
     assert out == ""
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://reader:fixture-secret@example.invalid",
+    "http://fixture-secret@example.invalid",
+    "http://reader%3Afixture-secret%40example.invalid",
+    "http://reader:fixture-secret@[broken",
+    "http://example.invalid:fixture-secret",
+    "ftp://reader:fixture-secret@example.invalid",
+    "http://example.invalid?password=fixture-secret",
+])
+def test_invalid_base_url_does_not_leak_to_network_logs_or_files(tmp_path, base_url):
+    target = tmp_path / "sensitive.json"
+    code, out, err, transport = run(
+        ["events", "--verbose", "--out", str(target)],
+        lambda *_: response(200, envelope({"items":[]})),
+        env={"NMS_URL":base_url},
+    )
+    assert code == 2 and "NMS_URL" in err
+    assert "fixture-secret" not in out + err
+    assert not transport.calls and not target.exists()
 
 
 def test_unknown_shared_flag_and_help_do_not_network():
