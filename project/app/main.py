@@ -28,6 +28,7 @@ from app.core.network_inventory import registered_nodes
 from app.modules.diagnostics import diagnose
 from app.modules.security import SERVICE_PROTOCOLS, check_tcp, record_service_check
 from app.modules.scan_detection import scan_status
+from app.modules.team_auth import team_admin
 from app.modules.risk_audit import ACTORS, risk_events as risk_event_rows, record_risk_event
 from app.modules.write_limits import RateLimited, WriteLimiter, actor_id
 from app.service import CollectorService
@@ -238,7 +239,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token = os.environ.get("NMS_API_TOKEN")
         if not token:
             raise HTTPException(503, "write operations require NMS_API_TOKEN")
-        if not x_admin_token or not hmac.compare_digest(token, x_admin_token):
+        if not x_admin_token or not x_admin_token.isascii():
+            raise HTTPException(401, "invalid admin token")
+        if not hmac.compare_digest(token.encode(), x_admin_token.encode()) and not (
+                settings.enable_live and team_admin(x_admin_token)):
             raise HTTPException(401, "invalid admin token")
         return actor_id(x_admin_token)
 
