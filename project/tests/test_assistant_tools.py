@@ -93,6 +93,9 @@ class AssistantToolsTest(TestCase):
         self.assertEqual(result["node_states"], {"R1": "healthy"})
         self.assertEqual(result["link_states"], {"unknown": 1, "warning": 1})
         self.assertFalse(result["physical_links_verified"])
+        self.assertNotIn("freshness_seconds", result)
+        self.assertTrue(result["snapshot_at_beijing"].endswith("+08:00"))
+        self.assertIn("快照 " + result["snapshot_at_beijing"][11:19], evidence_summary("topology", result))
         self.check_private(result)
 
     def test_partial_faults_and_ack_eligibility(self):
@@ -138,7 +141,8 @@ class AssistantToolsTest(TestCase):
                "target_ip": "192.0.2.11", "source_scope": "external"}
         result = run_tool("scans", lambda p: page(sensor) if p.endswith("status") else page(hit))
         self.assertEqual(result["sensors"][0]["state"], "stale")
-        self.assertIn("监听运行 0/1", evidence_summary("scans", result))
+        self.assertIn("心跳过期，运行状态待核实", evidence_summary("scans", result))
+        self.assertNotIn("停止", evidence_summary("scans", result))
         self.assertEqual(result["loaded_live_by_scope"], {"external": 1})
         self.check_private(result)
 

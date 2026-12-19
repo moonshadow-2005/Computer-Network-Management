@@ -115,10 +115,18 @@ def _run(row):
                                for d in row.get("details", []))}
 
 
+def _graph_time(graph):
+    # freshness_seconds is a validity threshold for individual observations,
+    # not the age of this graph. Use its generation timestamp directly.
+    timestamp = _date(graph["generated_at"])
+    if timestamp:
+        return timestamp.astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    return None
+
+
 def _availability(data):
     graph = data["machine_graph"]
-    return {"generated_at": _stamp(_date(graph["generated_at"])),
-            "freshness_seconds": _int(graph.get("freshness_seconds")),
+    return {"snapshot_at_beijing": _graph_time(graph),
             "machine_states": _counts(_choice(n["health"]["state"], _STATES) for n in graph["nodes"]),
             "link_states": _counts(_choice(e["health"]["state"], _STATES) for e in graph["edges"])}
 
@@ -142,8 +150,7 @@ def _topology(data, device):
 
     links = [[endpoint(e["source"]), endpoint(e["target"]), _choice(e["health"]["state"], _STATES)]
              for e in edges if not device or label in (e["source"], e["target"])]
-    return {"generated_at": _stamp(_date(graph["generated_at"])),
-            "freshness_seconds": _int(graph.get("freshness_seconds")),
+    return {"snapshot_at_beijing": _graph_time(graph),
             "node_states": {label: states[label]} if device else states,
             "device_aliases": {key: value for key, value in aliases.items() if not device or value == label},
             "link_states": _counts(link[2] for link in links), "logical_links": links[:32],
@@ -206,6 +213,7 @@ def _scans(data):
         config = row.get("config") or {}
         return {"device_id": _id(row.get("device_id")), "data_source": _source(row),
                 "state": _choice(row["effective_state"], ("running", "starting", "stale", "stopped", "degraded", "error")),
+                "last_reported_state": _choice(row.get("state"), ("running", "starting", "stopped", "degraded", "error")),
                 "heartbeat_age_s": _number(row.get("heartbeat_age_s")),
                 "thresholds": {key: _int(config.get(key)) for key in (
                     "fast_window_seconds", "fast_port_threshold", "slow_window_seconds",
@@ -474,6 +482,8 @@ def evidence_summary(name: str, result: dict) -> str:
         add("未解除风险", counts.get("unresolved_risks"))
         if counts.get("sample_unresolved_risks"):
             add("其中样例", counts["sample_unresolved_risks"], " 条")
+        if result.get("snapshot_at_beijing"):
+            parts.append("快照 " + result["snapshot_at_beijing"][11:19] + "（北京时间）")
     elif name == "faults":
         if "loaded_by_status" in result:
             if (result.get("active_total") or 0) > result["loaded"]:
@@ -491,8 +501,18 @@ def evidence_summary(name: str, result: dict) -> str:
     elif name == "scans":
         if "sensors" in result:
             live = [s for s in result["sensors"] if s["data_source"] == "live"]
-            running = sum(s["state"] == "running" for s in live)
-            parts.append(f"监听运行 {running}/{len(live)}" if live else "未接入真实监听")
+            states = _counts(s["state"] for s in live)
+            if not live:
+                parts.append("未接入真实监听")
+            elif states.get("running"):
+                parts.append(f"监听运行 {states['running']}/{len(live)}")
+            for state, label in (("stale", "心跳过期，运行状态待核实"), ("degraded", "监听存在采集缺口"),
+                                 ("stopped", "监听已停止"), ("error", "监听报错"),
+                                 ("starting", "监听启动中"), ("unknown", "监听状态未知")):
+                if states.get(state):
+                    parts.append(label if len(live) == 1 else f"{label} {states[state]} 个")
+            if len(live) == 1:
+                add("上次心跳距查询", live[0].get("heartbeat_age_s"), " 秒")
         add("留存命中窗口", result.get("matched_windows_retained"))
     elif name == "performance":
         if "trend" in result:
