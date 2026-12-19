@@ -47,6 +47,15 @@ async function checkTrendFilters(context, state, pings, metrics) {
   const points = chart => findNodes(chart, 'circle');
   const ping = () => get('ping-trend-device').handlers.change({target:get('ping-trend-device')});
   const metric = () => get('metric-trend-interface').handlers.change({target:get('metric-trend-interface')});
+  const selected = get('metric-trend-interface');
+  assert.equal(selected.value, 'r-0-1:2', 'skip the operational interface without samples');
+  selected.value = 'dev:3';
+  await metric();
+  await context.refresh(true);
+  assert.equal(selected.value, 'dev:3', 'do not override an explicit choice with no samples');
+  assert.equal(points(rates).length, 0);
+  selected.value = 'r-0-1:2';
+  await metric();
   // A 12-day collection gap can occur with no failed query in between. Neither
   // the older valid point nor the invalid bookends should stretch the X axis.
   state.pingRows = [
@@ -104,6 +113,13 @@ async function checkTrendFilters(context, state, pings, metrics) {
   assert.equal(points(rates).length, 2);
   assert.equal(countNodes(rates, 'polyline'), 0);
   assert.match(get('metrics').textContent, /采样间隔过长/);
+  const candidates = ['empty', 'failed', 'measured'].map(interface_id =>
+    ({interface_id, description:'ens3', data_source:'live', oper_status:'up'}));
+  const invalid = {...metrics[2],interface_id:'failed'};
+  const zero = {...metrics[0],interface_id:'measured',in_rate_bps:0,out_rate_bps:0};
+  assert.equal(context.preferredRateInterface(candidates, [invalid, zero]), 'measured');
+  assert.equal(context.preferredRateInterface(candidates, [invalid]), 'failed');
+  assert.equal(context.preferredRateInterface(candidates, []), 'empty');
   state.metricRows = [metrics[2], {...metrics[3], in_rate_bps:-1, out_rate_bps:Infinity}];
   await metric();
   assert.equal(countNodes(rates, 'svg'), 0);
@@ -245,6 +261,9 @@ async function main() {
         state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample'}]});
     if (path.endsWith('/devices')) return reply({items:devices});
     if (path.endsWith('/interfaces')) return reply({items:[{
+      interface_id:'dev:3', device_id:'dev', description:'ens4', admin_status:'up', oper_status:'up',
+      reference_speed_bps:null, sampled_at:'2026-10-13T10:00:30Z', query_status:'ok', data_source:'sample',
+    }, {
       interface_id:'r-0-1:2', device_id:'r-0-1', description:'eth0', admin_status:'up', oper_status:'up',
       reference_speed_bps:1000000, sampled_at:'2026-10-13T10:00:30Z', query_status:'ok', data_source:'sample',
     }]});
@@ -382,6 +401,7 @@ async function main() {
     }
     if (path.endsWith('/metrics')) {
       if (state.failMetrics) return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture failure'}})};
+      if (new URL(url,'http://local').searchParams.get('interface_id') === 'dev:3') return reply(empty);
       return trendReply('metric', new URL(url, 'http://local').searchParams, state.metricRows || metrics);
     }
     if (path.endsWith('/traffic')) {

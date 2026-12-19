@@ -542,6 +542,18 @@ const rateSeries = [
   {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16',isValid:item => item.valid === true}
 ];
 
+function preferredRateInterface(interfaces, recent) {
+  // An operational management interface may never supply counter samples.
+  const observed = new Set(), drawable = new Set();
+  for (const row of recent) {
+    observed.add(row.interface_id);
+    if (rateSeries.some(series => trendValue(row,series) !== null)) drawable.add(row.interface_id);
+  }
+  return preferredObservation(interfaces.filter(item => drawable.has(item.interface_id))) ||
+    preferredObservation(interfaces.filter(item => observed.has(item.interface_id))) ||
+    preferredObservation(interfaces);
+}
+
 function trendSegments(samples, series) {
   const groups = [];
   let group;
@@ -984,13 +996,14 @@ async function refresh(background = false) {
     $('notice').hidden = liveEnabled && !failures.length;
     const [interfacesResult, routesResult, baselinesResult, checksResult, changesResult, risksResult,
       policyResult, runsResult, snapshotsResult, tasksResult, addressesResult, discoveriesResult,
-      scanWindowsResult] = await Promise.allSettled([
+      scanWindowsResult, recentRates] = await Promise.allSettled([
       api('/interfaces?limit=500'), api('/routes?limit=500'),
       api('/service-baselines'), api('/service-checks?limit=30'), api('/security/service-changes?limit=30'),
       api('/risks' + riskQuery()), api('/security/policy'),
       api('/collector-runs?limit=10'), api('/config-snapshots?limit=10'), api('/tasks?limit=10'),
       api('/interface-addresses?latest=true&limit=500'), api('/network-discoveries?latest=true&limit=500'),
-      api('/security/scan-windows?matched=true&limit=30')
+      api('/security/scan-windows?matched=true&limit=30'),
+      $('metric-trend-interface').value ? null : api('/metrics?limit=240')
     ]);
     if (!isCurrent()) return;
     const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考速率', '采样时间', '状态', '来源'],
@@ -1135,7 +1148,7 @@ async function refresh(background = false) {
       label:`${item.device_id} · ${item.address}`})), previousPingDevice || pingDevices[0]?.device_id, item => item.label);
     const metricSelect = $('metric-trend-interface');
     const previousInterface = metricSelect.value;
-    const preferredInterface = previousInterface || preferredObservation(interfaces.items);
+    const preferredInterface = previousInterface || preferredRateInterface(interfaces.items, recentRates.value?.items || []);
     setOptions(metricSelect, interfaces.items.map(item => ({value:item.interface_id,
       label:`${item.interface_id} · ${item.description || '未命名接口'} · ${named(item.data_source)}`})), preferredInterface, item => item.label);
     await Promise.all([snapshotsReady, faultsReady, loadPingTrend(pingSelect.value), loadMetricTrend(metricSelect.value)]);
