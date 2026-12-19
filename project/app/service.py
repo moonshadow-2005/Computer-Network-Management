@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,7 @@ class CollectorService:
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
+        self._pending_finish: tuple[str, str, str, int] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -58,8 +60,9 @@ class CollectorService:
         while not self._stop.wait(self.settings.poll_interval_s):
             try:
                 self.run_once()
-            except Exception:
-                # run_once persists a run error; the next cycle may still succeed.
+            except Exception as exc:
+                # A failed run-record write may leave no evidence in the DB.
+                logging.getLogger(__name__).warning("Collection cycle failed (%s)", type(exc).__name__)
                 continue
 
     def run_once(self, device_id: str | None = None) -> dict:
@@ -67,6 +70,24 @@ class CollectorService:
             raise RuntimeError("live collection is disabled; set NMS_ENABLE_LIVE=1 on DEV")
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("a collection cycle is already running")
+        try:
+            return self._run_locked(device_id)
+        finally:
+            # Both the initial INSERT and the final UPDATE can time out on a busy DB.
+            self._lock.release()
+
+    def _finish_pending_run(self) -> None:
+        if self._pending_finish is not None:
+            with self.database.connect() as db:
+                db.execute(
+                    "UPDATE collector_runs SET finished_at=?,state=?,details=? WHERE run_id=? AND state='running'",
+                    self._pending_finish,
+                )
+            self._pending_finish = None
+
+    def _run_locked(self, device_id: str | None) -> dict:
+        # Retry a failed status write without replaying device operations.
+        self._finish_pending_run()
         started = utc_now()
         details: list[dict] = []
         with self.database.connect() as db:
@@ -92,12 +113,8 @@ class CollectorService:
             details.append({"status": "error", "reason": str(exc)[:180]})
             raise
         finally:
-            with self.database.connect() as db:
-                db.execute(
-                    "UPDATE collector_runs SET finished_at=?,state=?,details=? WHERE run_id=?",
-                    (utc_now(), state, json.dumps(details, ensure_ascii=False), run_id),
-                )
-            self._lock.release()
+            self._pending_finish = (utc_now(), state, json.dumps(details, ensure_ascii=False), run_id)
+            self._finish_pending_run()
 
     def _collect_device(self, device: dict) -> dict:
         result = {"device_id": device["device_id"]}

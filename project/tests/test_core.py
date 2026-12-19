@@ -692,6 +692,30 @@ def test_iperf_cancel_terminates_started_ssh_processes(database, monkeypatch, ca
     assert all(process.terminated for process in processes)
 
 
+@pytest.mark.parametrize("operation", ["INSERT", "UPDATE"])
+def test_collection_recovers_after_run_record_write_error(database, monkeypatch, operation):
+    collector = CollectorService(database, replace(Settings(), enable_live=True))
+    visits = []
+
+    def observe(device):
+        visits.append(device["device_id"])
+        return {"status": "ok"}
+
+    monkeypatch.setattr(collector, "_collect_device", observe)
+    with database.connect() as db:
+        db.execute(f"""CREATE TRIGGER interrupt_run BEFORE {operation} ON collector_runs
+                       BEGIN SELECT RAISE(ABORT, 'temporary write failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="temporary write failure"):
+        collector.run_once("r-0-1")
+    with database.connect() as db:
+        db.execute("DROP TRIGGER interrupt_run")
+    result = collector.run_once("r-0-1")
+    assert result["state"] == "succeeded"
+    expected = 2 if operation == "UPDATE" else 1
+    assert visits == ["r-0-1"] * expected
+    assert database.rows("SELECT state FROM collector_runs") == [{"state": "succeeded"}] * expected
+
+
 def test_collector_pipeline_with_fake_snmp(database, monkeypatch):
     monkeypatch.setattr(CollectorService, "_host", lambda self, device: {"status": "ok"})
     class FakeSNMP:
