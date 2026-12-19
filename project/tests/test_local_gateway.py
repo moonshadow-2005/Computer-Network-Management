@@ -190,3 +190,57 @@ def test_auth_status_checks_credentials_without_mutation(tmp_path, monkeypatch):
                 assert (await client.get("/api/v1/collector-runs")).json()["data"]["items"] == []
                 assert (await client.get("/static/auth.js")).status_code == 200
     asyncio.run(verify())
+
+
+def test_assistant_uses_private_profile_without_forwarding_messages(gateway, monkeypatch):
+    server, request, calls = gateway
+    profile = {"endpoint": "https://model.example.com/v1", "api_key": "personal-example-only"}
+    monkeypatch.setattr(local_gateway, "load_model_profile", lambda: profile)
+    provider_calls = []
+
+    def complete(endpoint, key, model, messages):
+        provider_calls.append((endpoint, key, model, messages))
+        return "测试通过"
+
+    monkeypatch.setattr(local_gateway.assistant.provider, "complete", complete)
+    headers = {"Origin": server.origin, "X-NMS-Local-Auth": "1", "Content-Type": "application/json"}
+
+    def post(operation, **data):
+        code, response_headers, body = request("/api/v1/assistant/" + operation, "POST",
+                                              headers, json.dumps(data).encode())
+        assert response_headers["Cache-Control"] == "no-store"
+        for secret in [*profile.values(), TOKEN]:
+            assert secret.encode() not in body and secret not in str(response_headers)
+        return code, json.loads(body)["data"]
+
+    code, status = post("status")
+    assert code == 200 and status["local_profile"] and status["parallel"] == 2
+    assert not provider_calls
+    code, result = post("test", provider="local", version="1017")
+    assert code == 200 and result["connected"]
+    assert provider_calls[0][:3] == (*profile.values(), "DeepSeek-V4.1-Flash-1017")
+    assert post("test", provider="local", base_url="https://other.example.com")[0] == 422
+    assert post("test", provider="official", api_key=TOKEN)[0] == 422
+    assert post("ask", provider="local", question="请检查" + TOKEN)[0] == 422
+    assert len(provider_calls) == 1
+    code, result = post("ask", provider="local", question="查询拓扑", scope="topology")
+    assert code == 200 and result["answer"] == "测试通过" and result["actions"] == []
+    assert len(provider_calls) == 2 and TOKEN not in str(provider_calls)
+    assert all(r["method"] == "GET" and r["body"] == b"" for r in calls)
+    assert {r["path"] for r in calls} == {local_gateway.AUTH_PATH, "/api/v1/topology"}
+    assert "X-Admin-Token" not in calls[-1]["headers"] and profile["api_key"] not in str(calls)
+
+
+def test_assistant_rejects_untrusted_browser_or_invalid_dev_authorization(gateway, monkeypatch):
+    server, request, calls = gateway
+    path = "/api/v1/assistant/test"
+    headers = {"Origin": server.origin, "X-NMS-Local-Auth": "1", "Content-Type": "application/json"}
+    assert request(path, "GET")[0] == 403
+    assert request(path, "POST", {}, b"{}")[0] == 403
+    assert request(path, "POST", dict(headers, Origin="https://other.example.com"), b"{}")[0] == 403
+    assert request(path + "?key=bad", "POST", headers, b"{}")[0] == 403
+    assert request(path, "POST", {**headers, "Content-Type": "text/plain"}, b"{}")[0] == 415
+    monkeypatch.setattr(local_gateway.Handler, "assistant_read", lambda *args: {"authenticated": False})
+    monkeypatch.setattr(local_gateway, "load_model_profile", lambda: pytest.fail("private profile read"))
+    assert request(path, "POST", headers, b"{}")[0] == 401
+    assert not calls

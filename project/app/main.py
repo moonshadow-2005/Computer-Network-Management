@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
 from app.modules.alarm_status import AlarmSnapshot
+from app.modules.assistant_routes import register_assistant
 from app.modules.fault_config import acknowledge_event, diff_snapshots
 from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
 from app.modules.perf_accounting import pair_traffic_report, traffic_report
@@ -35,7 +36,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.7.0"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -264,6 +265,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return guard
 
+    register_assistant(app, require_admin, reply)
+
     @app.get("/api/v1/auth/status", dependencies=[Depends(require_admin)])
     async def auth_status():
         return reply({"authenticated": True}, data_source="none")
@@ -294,6 +297,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # The pages declare an inline SVG icon; this route keeps direct
         # /favicon.ico requests from turning into 404 noise in the logs.
         return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/static/assistant.js", include_in_schema=False)
+    async def assistant_js():
+        return Response((WEB / "assistant.js").read_bytes(), media_type="application/javascript; charset=utf-8")
+
+    @app.get("/static/assistant.css", include_in_schema=False)
+    async def assistant_style():
+        return Response((WEB / "assistant.css").read_bytes(), media_type="text/css; charset=utf-8")
 
     @app.get("/static/style.css", include_in_schema=False)
     async def style():
@@ -362,12 +373,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Group open items by what the evidence establishes. The states
             # belong to security review and do not drive availability alarms.
             groups = db.execute(
-                """SELECT count(CASE WHEN rule_id='snmp_common_default_read_access'
+                """SELECT count(CASE WHEN data_source='sample' THEN 1 END) AS samples,
+                          count(CASE WHEN rule_id='snmp_common_default_read_access'
                                    AND data_source='live' THEN 1 END) AS defaults,
                           count(CASE WHEN rule_id GLOB 'tcp_port_scan_*'
                                    AND data_source='live' THEN 1 END) AS scans
                    FROM risks WHERE state IN ('open','acknowledged')""").fetchone()
-            counts.update(default_snmp_risks=groups["defaults"], scan_observations=groups["scans"])
+            counts.update(default_snmp_risks=groups["defaults"], scan_observations=groups["scans"],
+                          sample_unresolved_risks=groups["samples"])
             recent_risks = [dict(row) for row in db.execute(
                 """SELECT risk_id,device_id,rule_id,level,state,last_seen,data_source FROM risks
                    WHERE state IN ('open','acknowledged') ORDER BY last_seen DESC,risk_id DESC LIMIT 5""")]

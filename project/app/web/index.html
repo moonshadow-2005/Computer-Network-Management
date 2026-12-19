@@ -6,11 +6,13 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.6.2&amp;ui=4">
-  <script defer src="/static/auth.js?v=0.6.2&amp;ui=4"></script>
-  <script defer src="/static/topology.js?v=0.6.2&amp;ui=4"></script>
-  <script defer src="/static/app.js?v=0.6.2&amp;ui=4"></script>
-  <script defer src="/static/views.js?v=0.6.2&amp;ui=4"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.7.0">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.7.0">
+  <script defer src="/static/auth.js?v=0.7.0"></script>
+  <script defer src="/static/topology.js?v=0.7.0"></script>
+  <script defer src="/static/app.js?v=0.7.0"></script>
+  <script defer src="/static/views.js?v=0.7.0"></script>
+  <script defer src="/static/assistant.js?v=0.7.0"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -26,6 +28,10 @@
       <div class="toolbar-actions">
         <span id="view-updated" role="status">正在读取…</span>
         <label class="auto"><input id="auto-refresh" type="checkbox" checked><span class="toggle"></span>自动刷新 <span>30s</span></label>
+        <button id="assistant-open" type="button" aria-haspopup="dialog" aria-controls="assistant-dialog" aria-label="网管助手">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4H7a4 4 0 0 0-4 4v7a4 4 0 0 0 4 4v3l5-3h5a4 4 0 0 0 4-4v-3M7 12h2l2-3 2 6 2-3h2M18 2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z"/></svg>
+          <span><span>网管</span>助手</span>
+        </button>
         <button id="refresh"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6 M4 20v-6h6 M20 10a8 8 0 0 0-15-2 M4 14a8 8 0 0 0 15 2"/></svg>刷新</button>
       </div>
     </div>
@@ -389,5 +395,96 @@
       </div>
     </section>
   </main>
+  <dialog id="assistant-dialog" aria-labelledby="assistant-title">
+    <div class="assistant-head">
+      <span class="assistant-icon">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4H7a4 4 0 0 0-4 4v7a4 4 0 0 0 4 4v3l5-3h5a4 4 0 0 0 4-4v-3M7 12h2l2-3 2 6 2-3h2M18 2c.4 2.6 1.4 3.6 4 4-2.6.4-3.6 1.4-4 4-.4-2.6-1.4-3.6-4-4 2.6-.4 3.6-1.4 4-4Z"/></svg>
+      </span>
+      <div><h2 id="assistant-title">网管助手</h2><span id="assistant-page"></span></div>
+      <button id="assistant-clear" type="button" aria-label="清空对话">新对话</button>
+      <button id="assistant-close" type="button" aria-label="关闭助手" autofocus><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+    </div>
+    <div id="assistant-body">
+      <div id="assistant-auth" hidden>
+        <p id="assistant-auth-note"></p>
+        <a href="#operations/collect">前往管理授权 →</a>
+      </div>
+      <details id="assistant-settings">
+        <summary>
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
+          <span>模型连接</span><span id="assistant-connection" role="status">正在检查授权…</span>
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="assistant-config">
+          <label>服务商
+            <select id="assistant-provider">
+              <option value="local" disabled>本机预配置</option>
+              <option value="official" selected>DeepSeek 官方</option>
+              <option value="custom">其他兼容服务</option>
+            </select>
+          </label>
+          <label>模型版本
+            <select id="assistant-version">
+              <option value="1214">Flash · 1214</option>
+              <option value="1017">Flash · 1017</option>
+            </select>
+          </label>
+          <label class="assistant-wide" hidden>服务地址（OpenAI 兼容）
+            <input type="url" id="assistant-base-url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="assistant-wide" hidden>模型 ID
+            <input id="assistant-model" placeholder="DeepSeek-V4.1-Flash-1214" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="assistant-wide">API Key
+            <input id="assistant-key" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴当前服务商的 API Key">
+          </label>
+          <p class="assistant-wide" id="assistant-help"></p>
+          <div class="assistant-wide assistant-controls">
+            <button type="button" id="assistant-test">测试连接</button>
+            <button type="button" id="assistant-disconnect">断开并清空</button>
+            <span>最多 2 路并发</span>
+          </div>
+        </div>
+      </details>
+      <div id="assistant-welcome">
+        <svg viewBox="0 0 210 76" fill="none" aria-hidden="true">
+          <path d="M19 38h28l11-18h22m-33 18 11 18h22m50-36h22l11 18h28m-61 18h22l11-18" stroke="#c8c6f5" stroke-width="1.6" stroke-linecap="round"/>
+          <g fill="white" stroke="#aaa6f2" stroke-width="2"><circle cx="19" cy="38" r="4"/><circle cx="47" cy="38" r="4"/><circle cx="163" cy="38" r="4"/><circle cx="191" cy="38" r="4"/></g>
+          <rect x="69" y="2" width="72" height="72" rx="26" fill="#efeeff"/>
+          <rect x="78" y="11" width="54" height="54" rx="18" fill="#5c55dc"/>
+          <path d="M87 39h8l6-12 7 22 6-12h9" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h3>想了解网络的哪一部分？</h3>
+        <p>我可以查监测记录、分析原因，并带你回到原始数据。</p>
+        <div id="assistant-prompts"></div>
+      </div>
+      <div id="assistant-messages" role="log" aria-label="对话记录" aria-live="polite"></div>
+    </div>
+    <form id="assistant-form">
+      <p id="assistant-status" role="status"></p>
+      <div class="assistant-compose">
+        <textarea id="assistant-question" rows="2" maxlength="3000" aria-label="向网管助手提问" placeholder="输入问题，Shift + Enter 换行" autocomplete="off"></textarea>
+        <div class="assistant-controls">
+          <label><span class="sr-only">查询范围</span>
+            <select id="assistant-scope">
+              <option value="auto">自动选择数据</option>
+              <option value="overview">全网概览</option>
+              <option value="topology">网络拓扑</option>
+              <option value="faults">故障诊断</option>
+              <option value="performance">性能趋势</option>
+              <option value="speedtests">网络测速</option>
+              <option value="traffic">流量计费</option>
+              <option value="security">安全风险</option>
+              <option value="scans">扫描监测</option>
+              <option value="config">配置变化</option>
+              <option value="operations">采集运行</option>
+            </select>
+          </label>
+          <button id="assistant-send" type="submit">发送<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
+        </div>
+      </div>
+      <p class="assistant-disclaimer">模型会收到脱敏后的问题、近期对话和监测摘要。请勿输入密码、令牌或个人信息。</p>
+    </form>
+  </dialog>
 </body>
 </html>

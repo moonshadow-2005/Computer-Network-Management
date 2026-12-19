@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hmac
 import http.client
 import json
 import os
@@ -15,8 +16,16 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+# direct_dashboard runs this gateway from deploy/ with Windows Python.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.modules import assistant
+from app.modules.assistant_provider import ProviderError, normalize_endpoint
 
 AUTH_PATH = "/api/v1/auth/status"
 LIMITS_PATH = "/api/v1/settings/write-limits"
@@ -24,7 +33,8 @@ ADMIN_READS = {AUTH_PATH, LIMITS_PATH}
 WRITE_PATHS = {
     "POST": re.compile(
         r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"
-        r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel)"
+        r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel"
+        r"|assistant/(?:status|test|ask))"
     ),
     "PUT": re.compile(re.escape(LIMITS_PATH)),
     "DELETE": re.compile(r"/api/v1/service-baselines/[a-zA-Z0-9_-]+/([1-9][0-9]{0,4})"),
@@ -39,7 +49,7 @@ def credential_path() -> Path:
     return Path(os.environ["LOCALAPPDATA"]) / "NMS-Team2" / "admin-token.dpapi"
 
 
-def crypt(data: bytes, *, decrypt: bool = False) -> bytes:
+def crypt(data: bytes, *, decrypt: bool = False, model_profile: bool = False) -> bytes:
     if os.name != "nt":
         raise RuntimeError("Windows DPAPI is required.")
     from ctypes import wintypes
@@ -49,7 +59,8 @@ def crypt(data: bytes, *, decrypt: bool = False) -> bytes:
 
     raw = ctypes.create_string_buffer(data)
     source = Blob(len(data), ctypes.cast(raw, ctypes.POINTER(ctypes.c_ubyte)))
-    entropy_raw = ctypes.create_string_buffer(b"NMS-Team2:DEV-admin:v1")
+    purpose = b"NMS-Team2:assistant:v1" if model_profile else b"NMS-Team2:DEV-admin:v1"
+    entropy_raw = ctypes.create_string_buffer(purpose)
     entropy = Blob(len(entropy_raw.value), ctypes.cast(entropy_raw, ctypes.POINTER(ctypes.c_ubyte)))
     output = Blob()
     library = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -62,7 +73,8 @@ def crypt(data: bytes, *, decrypt: bool = False) -> bytes:
                          wintypes.DWORD, ctypes.POINTER(Blob)]
     function.restype = wintypes.BOOL
     # CRYPTPROTECT_UI_FORBIDDEN, current-user scope (not LOCAL_MACHINE).
-    if not function(ctypes.byref(source), None if decrypt else "NMS Team2 DEV admin token",
+    label = "NMS Team2 assistant profile" if model_profile else "NMS Team2 DEV admin token"
+    if not function(ctypes.byref(source), None if decrypt else label,
                     ctypes.byref(entropy), None, None, 1, ctypes.byref(output)):
         raise RuntimeError("Windows could not decrypt this account's credential." if decrypt
                            else "Windows could not encrypt the credential.")
@@ -116,6 +128,59 @@ def load_token() -> str:
     return validate_token(crypt(credential_path().read_bytes(), decrypt=True).decode("ascii"))
 
 
+def store_model_profile(endpoint: str, key: str) -> None:
+    """Bind a personal key to a single origin under the current Windows user."""
+    key = validate_token(key)
+    if key.startswith("nms2_") or hmac.compare_digest(key, load_token()):
+        raise ValueError("Expected a model key.")
+    path = credential_path().with_name("assistant-profile.dpapi")
+    if not path.parent.is_dir():
+        raise RuntimeError("Initialize the local gateway first.")
+    raw = json.dumps({"endpoint":normalize_endpoint(endpoint), "api_key":key}).encode()
+    encrypted = crypt(raw, model_profile=True)
+    if not hmac.compare_digest(crypt(encrypted,decrypt=True,model_profile=True),raw):
+        raise RuntimeError("Could not verify encrypted assistant configuration.")
+    temporary = path.with_suffix(".new")
+    with temporary.open("xb") as stream:
+        stream.write(encrypted)
+    os.replace(temporary,path)
+
+
+def load_model_profile():
+    if os.name != "nt":
+        return None
+    try:
+        path = credential_path().with_name("assistant-profile.dpapi")
+        return json.loads(crypt(path.read_bytes(),decrypt=True,model_profile=True))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+@contextmanager
+def model_slot(operation):
+    """Share two nonblocking slots across this user's Windows gateway processes."""
+    if operation == "status" or os.name != "nt":
+        yield
+        return
+    import msvcrt
+
+    # The file contains no data. Windows releases byte locks when a process exits.
+    with credential_path().with_name("assistant-slots.lock").open("a+b", buffering=0) as stream:
+        for index in range(2):
+            stream.seek(index)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                continue
+            try:
+                yield
+            finally:
+                stream.seek(index)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        raise ProviderError(429, "本机两路模型请求都在处理中，请稍后再试。")
+
+
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -160,6 +225,45 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.reject(403, "Cross-origin access is not enabled.")
 
+    def assistant_read(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port, timeout=20)
+        try:
+            # Only the authorization check needs the dashboard credential.
+            headers = {"X-Admin-Token":self.server.token} if path == AUTH_PATH else {}
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("Dashboard read failed.")
+            return json.loads(response.read())["data"]
+        finally:
+            connection.close()
+
+    def serve_assistant(self, path, body):
+        # Do not pass any assistant message or API key through the SSH tunnel.
+        try:
+            if self.assistant_read(AUTH_PATH).get("authenticated") is not True:
+                return self.reject(401, "请重新连接本机管理员授权。")
+        except Exception:
+            return self.reject(503, "无法核对 DEV 授权，请检查本机连接。")
+        try:
+            operation = path.rsplit("/", 1)[-1]
+            with model_slot(operation):
+                task = assistant.submit(operation, body or b"",
+                                        lambda p: self.assistant_read("/api/v1"+p), load_model_profile(),
+                                        admin_token=self.server.token)
+                data = json.dumps({"status":"ok", "data":task.result(), "error":None}).encode()
+        except ProviderError as error:
+            return self.reject(error.status, str(error))
+        except Exception:
+            return self.reject(502, "助手无法完成请求，请检查模型连接和监测数据。")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def forward(self):
         self.connection.settimeout(75)
         server = self.server
@@ -197,6 +301,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not match or (self.command == "DELETE" and int(match[1]) > 65535):
                     return self.reject(403, "This path is not allowed for local administration.")
         body = self.rfile.read(size) if size else None
+        if parsed.path.startswith("/api/v1/assistant/"):
+            if self.command != "POST" or parsed.query or parsed.fragment:
+                return self.reject(403, "Invalid assistant request.")
+            if self.headers.get_content_type() != "application/json":
+                return self.reject(415, "Expected JSON.")
+            return self.serve_assistant(parsed.path, body)
         # Forward only an explicit header allowlist. Never forward arbitrary credentials or cookies.
         headers = {name: self.headers[name] for name in ("Accept", "Content-Type")
                    if name in self.headers}
