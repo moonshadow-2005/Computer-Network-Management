@@ -77,14 +77,16 @@ async function api(path, options = {}) {
   }
   const {response, body} = await globalThis.NmsRequest(base + path, options);
   if (!response.ok || body.status !== 'ok') {
+    let message = body.error?.message || `HTTP ${response.status}`;
     if (response.status === 401) {
-      if (globalThis.NmsAuth?.local) throw new Error('本机保存的授权已失效，请更新本机加密凭据并重新打开连接。');
-      throw new Error('管理令牌不正确，请在“运行 → 采集管理”核对个人令牌或服务的 NMS_API_TOKEN。');
+      message = globalThis.NmsAuth?.local ? '本机保存的授权已失效，请更新本机加密凭据并重新打开连接。'
+        : '管理令牌不正确，请在“运行 → 采集管理”核对个人令牌或服务的 NMS_API_TOKEN。';
+    } else if (response.status === 503 && message === 'write operations require NMS_API_TOKEN') {
+      message = '当前服务未启用管理写入。本地交互测试请使用 local 模式并设置管理令牌。';
     }
-    if (response.status === 503 && body.error?.message === 'write operations require NMS_API_TOKEN') {
-      throw new Error('当前服务未启用管理写入。本地交互测试请使用 local 模式并设置管理令牌。');
-    }
-    throw new Error(body.error?.message || `HTTP ${response.status}`);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
   return body.data;
 }

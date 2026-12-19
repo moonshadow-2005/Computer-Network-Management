@@ -9,7 +9,8 @@
   const currentPage = () => routes.has(location.hash) ? location.hash : '#overview';
   const token = () => document.getElementById('admin-token').value.trim();
   const history = [];
-  let sampleRef = null;
+  let sampleRef = null, actionRef = null;
+  let conversation = 0;
   let available = {}, started = false, busy = false, secret = '', keyOrigin = '';
   const node = (tag, text, className) => {
     const child = document.createElement(tag);
@@ -237,9 +238,11 @@
   }
 
   function clearChat() {
+    conversation++;
     messages.replaceChildren();
     history.length = 0;
     sampleRef = null;
+    actionRef = null;
     question.value = '';
     el('scope').value = 'auto';
     el('welcome').hidden = false;
@@ -393,9 +396,12 @@
     el('prompts').replaceChildren();
     for (const text of [prompts[page] || prompts[primary],
       primary === '#performance' ? samplePrompt : primary === '#fault' ? prompts['#operations'] : '有哪些观察记录尚未达到告警条件？',
-      primary === '#security' ? prompts['#overview'] : prompts['#security/scans']]) {
+      primary === '#security' ? prompts['#overview'] : prompts['#security/scans'],
+      '请从 host-1 向 host-2 发起一次测速，2 秒，10 Mbit/s。', '请对 DEV 执行一轮采集。']) {
       const prompt = button(text, 'assistant-prompt');
       prompt.addEventListener('click', () => {
+        if (busy) return;
+        if (text.includes('发起一次测速') || text.includes('执行一轮采集')) el('scope').value = 'auto';
         question.value = text;
         question.focus();
       });
@@ -539,9 +545,286 @@
     return card;
   }
 
+  // These are the only operation parameters the page will submit. Neither a
+  // URL nor a free-form label supplied with an assistant proposal is executed.
+  const testHosts = ['host-1','host-2','host-3'];
+  const collectionTargets = [null,'dev',...testHosts,
+    'r-0-1','r-0-2','r-1-5','r-1-6','r-0-5','r-2-2','r-0-8','r-3-2'];
+  const taskIdPattern = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+  const activeStates = ['pending','running'];
+  function validTest(params, hosts) {
+    return hosts.includes(params.client_device_id) && hosts.includes(params.server_device_id) &&
+      params.client_device_id !== params.server_device_id &&
+      Number.isInteger(params.duration_s) && params.duration_s >= 1 && params.duration_s <= 3 &&
+      Number.isInteger(params.target_bps) && params.target_bps % 1000000 === 0 &&
+      params.target_bps >= 1000000 && params.target_bps <= 10000000;
+  }
+  async function verifyOperation(test) {
+    const health = await api('/health', {cache:'no-store'});
+    if (health?.live_enabled !== true) throw new Error('当前未启用真实采集。');
+    if (!test) return;
+    const allowed = testHosts.filter(host => Array.isArray(health.iperf3_allowed_devices) &&
+      health.iperf3_allowed_devices.includes(host));
+    if (health.iperf3_enabled !== true || !validTest(test,allowed)) {
+      throw new Error('测速未启用，或所选主机不在当前测速名单内。');
+    }
+    return allowed;
+  }
+  function writeOptions(payload) {
+    return {method:'POST',mode:'same-origin',redirect:'error',headers:{
+      'Content-Type':'application/json','X-Admin-Token':token()
+    },body:JSON.stringify(payload)};
+  }
+  function operationError(error, speed) {
+    if (error.status === 409 || /already running|already in use/i.test(error.message)) {
+      return speed ? '测速端点正忙，本次未创建任务。请稍后重新提问。'
+        : 'DEV 正在采集，本次未创建新轮次。请稍后查看采集记录。';
+    }
+    if (error.status === 429) return '操作过于频繁，本次未执行。请稍后重试。';
+    if ([401,403,404,422,503].includes(error.status) || /管理令牌|授权/.test(error.message)) {
+      return '服务拒绝了请求，请核对管理授权、操作参数和服务开关。';
+    }
+    return '无法确定提交结果，未自动重试。请先到' + (speed ? '“性能 → 网络测速”' : '“运行 → 采集记录”') + '核实，避免重复执行。';
+  }
+  function describeTest(test) {
+    return test.client_device_id + ' → ' + test.server_device_id + ' · ' + test.duration_s + ' 秒 · ' +
+      test.target_bps / 1000000 + ' Mbit/s';
+  }
+  function editTest(box, test, hosts) {
+    const fields = node('div','','assistant-parameters');
+    function select(name, label, values, initial) {
+      const field = node('label',label);
+      const input = node('select','','assistant-' + name);
+      for (const [value,text] of values) {
+        const option = node('option',text);
+        option.value = String(value);
+        input.append(option);
+      }
+      input.value = String(initial);
+      field.append(input);
+      fields.append(field);
+      return input;
+    }
+    const directions = hosts.flatMap(from => hosts.filter(to => to !== from).map(to =>
+      [from + '/' + to, from + ' → ' + to]));
+    const direction = select('direction','测速方向',directions,test.client_device_id + '/' + test.server_device_id);
+    const duration = select('duration','时长',[1,2,3].map(n => [n,n + ' 秒']),test.duration_s);
+    const bandwidth = select('bandwidth','目标速率',Array.from({length:10},(_,i) => [i+1,(i+1) + ' Mbit/s']),test.target_bps/1000000);
+    box.append(fields);
+    return () => {
+      const [client,server] = direction.value.split('/');
+      const params = {client_device_id:client,server_device_id:server,duration_s:Number(duration.value),
+        target_bps:Number(bandwidth.value)*1000000};
+      if (!directions.some(([value]) => value === direction.value) || !validTest(params,hosts)) {
+        throw new Error('请使用列表中的方向、时长和目标速率。');
+      }
+      fields.remove();
+      return params;
+    };
+  }
+  function interpret(text) {
+    const btn = button('解读结果','assistant-interpret');
+    btn.addEventListener('click', () => {
+      if (busy) return;
+      el('scope').value = 'auto';
+      question.value = text;
+      question.focus();
+    });
+    return btn;
+  }
+  function resultFields(result, entries) {
+    result.replaceChildren();
+    for (const [term,value] of entries) result.append(node('dt',term),node('dd',String(value)));
+  }
+  function showRun({result,controls,note}, run) {
+    if (!sampleId(run?.run_id) || !Array.isArray(run.details)) throw new Error('Invalid collection response');
+    actionRef = {kind:'collect',id:run.run_id};
+    const ok = run.details.filter(item => item.status === 'ok').length;
+    note.textContent = '采集轮次 #' + run.run_id + ' · ' + named(run.state);
+    resultFields(result, [['开始时间',localTime(run.started_at) + '（北京时间）'],
+      ['结果数',run.details.length + ' 条'],['成功',ok + ' 条'],['需核实',(run.details.length - ok) + ' 条']]);
+    controls.replaceChildren(interpret('解读采集轮次 #' + run.run_id));
+    void refresh();
+  }
+
+  // Wait before the single write. Cancellation and expiration cannot replay
+  // an operation or cancel another user's existing collection cycle.
+  async function waitForCollector({controls,note}) {
+    const controller = new AbortController();
+    const stop = button('取消等待','assistant-queue-cancel');
+    const deadline = performance.now() + 60000;
+    let pause, wake, expired = false;
+    function cancel() {
+      stop.disabled = true;
+      controller.abort();
+      clearTimeout(pause);
+      wake?.();
+    }
+    stop.addEventListener('click',cancel);
+    controls.replaceChildren(stop);
+    const timer = setTimeout(() => { expired = true; cancel(); },60000);
+    try {
+      while (!controller.signal.aborted && performance.now() < deadline) {
+        const latest = await api('/collector-runs?limit=1',{signal:controller.signal,cache:'no-store'});
+        if (controller.signal.aborted || performance.now() >= deadline) break;
+        if (!Array.isArray(latest?.items)) throw new Error('无法核实当前采集状态。');
+        if (latest.items[0]?.state !== 'running') return true;
+        note.textContent = 'DEV 正在采集。等待当前轮次结束后提交一次，最多再等 ' +
+          Math.ceil((deadline - performance.now()) / 1000) + ' 秒。';
+        await new Promise(resolve => { wake = resolve; pause = setTimeout(resolve,2000); });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      clearTimeout(timer);
+      controls.replaceChildren();
+    }
+    note.textContent = (expired || performance.now() >= deadline ? '等待已超时' : '已取消等待') + '，未提交新一轮采集。';
+    return false;
+  }
+
+  function monitorTest({note,controls,result}, params, task) {
+    const id = task?.task_id;
+    if (typeof id !== 'string' || !taskIdPattern.test(id)) throw new Error('Invalid task ID');
+    const path = '/tasks/' + id;
+    const chat = conversation;
+    const check = button('查询状态','assistant-task-check');
+    const cancel = button('取消测速','assistant-task-cancel');
+    let timer, finished = false, revision = 0, polls = 0, cancelling = false;
+    const current = () => chat === conversation && !finished;
+    const measure = (value,unit) => Number.isFinite(value) && value >= 0 ? value + unit : '未知';
+    const throughput = value => Number.isFinite(value) && value >= 100000
+      ? (value / 1000000).toFixed(3) + ' Mbit/s' : measure(value,' bit/s');
+    function render(item) {
+      if (item.task_id !== id || item.type !== 'iperf3' || item.data_source !== 'live' ||
+          item.client_device_id !== params.client_device_id || item.server_device_id !== params.server_device_id ||
+          item.params?.duration_s !== params.duration_s || item.params?.target_bps !== params.target_bps ||
+          ![...activeStates,'succeeded','failed','cancelled'].includes(item.task_state)) {
+        throw new Error('Task identity changed');
+      }
+      const active = activeStates.includes(item.task_state);
+      const entries = [['任务编号',id],['状态',named(item.task_state)]];
+      if (item.finished_at) entries.push(['完成时间',localTime(item.finished_at) + '（北京时间）']);
+      if (item.task_state === 'succeeded') {
+        const data = item.result || {};
+        entries.push(['发送速率',throughput(data.sent_bps)],['接收速率',throughput(data.received_bps)],
+          ['发送字节',measure(data.sent_bytes,' 字节')],['接收字节',measure(data.received_bytes,' 字节')],
+          ['重传',measure(data.retransmits,' 次')]);
+      }
+      resultFields(result,entries);
+      if (active) {
+        note.textContent = cancelling ? '已请求取消，正在核实任务状态…' : '已提交测速，正在查询结果…';
+        controls.replaceChildren(check,cancel);
+        check.disabled = false;
+        if (++polls <= 25) timer = setTimeout(() => query(false),1200);
+        else note.textContent = '任务仍在运行。可继续查询状态，系统不会重复提交。';
+      } else {
+        finished = true;
+        actionRef = {kind:'iperf3',id};
+        note.textContent = item.task_state === 'succeeded' ? '真实测速已完成。结果仅代表本次限速测试。'
+          : item.task_state === 'cancelled' ? '测速已取消。' : '测速失败，请在网络测速页查看错误。';
+        controls.replaceChildren(interpret('解读测速任务 ' + id));
+        void refresh();
+      }
+    }
+    async function query(cancelTask) {
+      if (!current() || (cancelTask ? cancel.disabled : check.disabled)) return;
+      clearTimeout(timer);
+      const version = ++revision;
+      check.disabled = true;
+      if (cancelTask) {
+        cancelling = true;
+        cancel.disabled = true;
+        note.textContent = '正在请求取消测速…';
+      }
+      try {
+        const next = cancelTask ? await api(path + '/cancel',writeOptions({})) : await api(path,{cache:'no-store'});
+        if (current() && version === revision) render(next);
+      } catch (error) {
+        if (!current() || version !== revision) return;
+        note.textContent = (cancelTask ? '取消结果未知。' : '未能核实任务状态。') + '请查询状态，不要重复提交。';
+        check.disabled = false;
+        if (cancelTask) timer = setTimeout(() => query(false),1200);
+      }
+    }
+    check.addEventListener('click', () => query(false));
+    cancel.addEventListener('click', () => query(true));
+    render(task);
+  }
+
+  function appendOperation(parent, action) {
+    const speed = action.kind === 'iperf3';
+    const fields = speed ? ['client_device_id','server_device_id','duration_s','target_bps'] : ['device_id'];
+    if (Object.keys(action).some(key => !['kind','label','detail',...fields].includes(key))) return;
+    if (speed ? !validTest(action,testHosts) : !collectionTargets.includes(action.device_id)) return;
+    const box = node('div','','assistant-operation');
+    box.dataset.kind = action.kind;
+    const target = action.device_id === 'dev' ? 'DEV' : action.device_id;
+    const scope = node('div',speed ? describeTest(action) : target === null ? '全部受管设备' : '仅 ' + target,'assistant-operation-scope');
+    const note = node('p',speed ? '确认后会在两端产生真实测试流量。' : '确认后将读取设备状态并保存新样本。','assistant-operation-note');
+    note.setAttribute('role','status');
+    const settings = node('div');
+    const result = node('dl','','assistant-operation-result');
+    const controls = node('div','','assistant-operation-controls');
+    const preview = button('核对操作','assistant-preview');
+    const decline = button('放弃','assistant-decline');
+    controls.append(preview,decline);
+    box.append(node('strong',speed ? '发起受控测速' : '执行一轮采集'),scope,note,settings,result,controls);
+    parent.append(box);
+    let closed = false;
+    decline.addEventListener('click', () => {
+      if (closed || busy) return;
+      closed = true;
+      settings.replaceChildren();
+      controls.replaceChildren();
+      note.textContent = '已放弃，未提交。';
+    });
+    preview.addEventListener('click', async () => {
+      if (closed || busy || preview.disabled) return;
+      preview.disabled = true;
+      lock(true);
+      note.textContent = '正在核对实时服务状态…';
+      try {
+        const hosts = await verifyOperation(speed ? action : null);
+        const readTest = speed ? editTest(settings,action,hosts) : null;
+        const execute = button(speed ? '确认发起测速' : '确认执行采集','assistant-execute');
+        if (speed) scope.textContent = 'iperf3 · TCP';
+        note.textContent = speed ? '将按下方方向和参数产生真实测试流量。'
+          : '将采集并保存真实数据。如 DEV 正忙，最多等 60 秒再提交一次。';
+        controls.replaceChildren(execute,decline);
+        execute.addEventListener('click', async () => {
+          if (closed || busy || execute.disabled) return;
+          closed = true;
+          execute.disabled = true;
+          lock(true);
+          controls.replaceChildren();
+          note.textContent = '正在复核操作…';
+          let submitting = false;
+          try {
+            const test = speed ? readTest() : null;
+            if (speed) scope.textContent = describeTest(test);
+            else if (!await waitForCollector({controls,note})) return;
+            await verifyOperation(test);
+            submitting = true;
+            note.textContent = speed ? '正在提交测速…' : '正在执行采集，请等待本轮结果…';
+            if (speed) monitorTest({note,controls,result},test,await api('/tasks/iperf3',writeOptions(test)));
+            else showRun({note,controls,result},await api('/collect',writeOptions(action.device_id ? {device_id:action.device_id} : {})));
+          } catch (error) {
+            note.textContent = submitting ? operationError(error,speed) : '未提交。' + error.message;
+            settings.replaceChildren();
+          } finally { lock(false); }
+        });
+      } catch (error) {
+        note.textContent = '未提交。' + error.message;
+        controls.replaceChildren(decline);
+      } finally { lock(false); }
+    });
+  }
+
   // Model text never supplies a URL. Re-read the exact live record before both
   // preview and submission, and never retry an ambiguous write automatically.
   function appendAction(parent, action) {
+    if (action.kind === 'iperf3' || action.kind === 'collect') return appendOperation(parent,action);
     if (!['ack_event', 'ack_risk'].includes(action.kind) || !Number.isSafeInteger(action.id) ||
         action.id < 1 || !action.device_id || !action.last_seen) return;
     const event = action.kind === 'ack_event';
@@ -632,6 +915,7 @@
     const selection = pageSelection(payload.page);
     if (selection) payload.selected = selection;
     if (sampleRef) payload.sample_ref = sampleRef;
+    if (actionRef) payload.action_ref = actionRef;
     while (payload.history.length && new TextEncoder().encode(JSON.stringify(payload)).length > 63000) {
       payload.history.splice(0,2);
     }
@@ -666,7 +950,8 @@
       answer(data, work.trace());
       history.push({role:'user',content:text},{role:'assistant',content:data.answer.slice(0,3000)});
       if (history.length > 8) history.splice(0,2);
-      connection('已连接 · ' + version.value, 'connected');
+      // Preparing an operation is local and does not verify the model key.
+      if (data.model !== '站内操作') connection('已连接 · ' + version.value, 'connected');
       status();
     } catch (error) {
       user.remove();

@@ -76,12 +76,13 @@ function setup(local, streaming = true) {
     const data = url.endsWith('/status')
       ? {local_profile:local,models:{'1017':true,'1214':true},parallel:2,busy:0}
       : url.endsWith('/test') ? {connected:true,model:'fixture'}
-      : {answer:'<img src=x onerror=oops>',model:'fixture',
+      : {answer:'<img src=x onerror=oops>',model:state.model || 'fixture',
         evidence:[{href:'#security/scans',title:'监测'},{href:'https://bad.invalid/',title:'恶意外链'}],
         actions:state.actions || []};
     return {ok:true,status:200,json:async () => ({status:'ok',data})};
   };
   const api = async (url,options) => {
+    if (state.handleApi) return state.handleApi(url,options);
     if (options?.method === 'POST') {
       state.changes.push(url);
       return {state:'acknowledged'};
@@ -93,12 +94,21 @@ function setup(local, streaming = true) {
   const timers = new Set();
   state.tick = seconds => { ms += seconds * 1000; timers.forEach(callback => callback()); };
   state.timers = timers;
+  const scheduled = new Map();
+  state.fire = delay => {
+    const next = [...scheduled].find(([,value]) => value === delay);
+    assert.ok(next,'missing scheduled callback: ' + delay);
+    scheduled.delete(next[0]);
+    return next[0]();
+  };
   const context = {document,window:new NodeStub('window'),NmsAuth,location:state.location,
     named:value => ({live:'真实采集',sample:'演示样例',up:'开启',down:'关闭',sample_gap:'采样间隔过长'})[value] || value || '未知',
     performance:{now:() => ms}, setInterval:fn => { timers.add(fn); return fn; }, clearInterval:fn => timers.delete(fn),
     requestAnimationFrame:setImmediate, cancelAnimationFrame:clearImmediate,
     ReadableStream:streaming ? ReadableStream : undefined, TextDecoder,
-    localTime:String, fetch, api, refresh:async () => {}, setTimeout,clearTimeout,AbortController,TextEncoder};
+    localTime:String, fetch, api, refresh:async () => {},
+    setTimeout(fn,delay) { scheduled.set(fn,delay); return fn; },
+    clearTimeout(fn) { scheduled.delete(fn); }, AbortController,TextEncoder};
   vm.runInNewContext(script,context);
   state.ask = text => { get('question').value = text; return get('form').emit('submit'); };
   state.pick = (field, value, event='change') => { get(field).value = value; return get(field).emit(event); };
@@ -299,6 +309,149 @@ async function verifySamples() {
   assert.equal(calls.at(-1).sample_ref,undefined);
 }
 
+async function verifyOperations() {
+  const state = setup(true);
+  state.model = '站内操作';
+  const {get,find,ask} = state;
+  const latest = name => find(name).at(-1);
+  const click = name => latest(name).emit('click');
+  const note = () => latest('operation-note').textContent;
+  const speed = {kind:'iperf3',client_device_id:'host-1',server_device_id:'host-2',duration_s:2,target_bps:10000000};
+  const collect = {kind:'collect',device_id:'dev'};
+  const id = 'ae2cab03-4585-49bd-a548-027eb5d4a1f8';
+  const requests = [], writes = [];
+  let allowed = ['host-1','host-2'], live = true, enabled = true, running = false, conflict = false;
+  let task, taskState = 'running', brokenId = false;
+  const measurement = {sent_bps:4810000,received_bps:1600,sent_bytes:12345,received_bytes:12000,retransmits:0};
+  state.handleApi = async (path,options) => {
+    requests.push(path);
+    if (path === '/health') return {live_enabled:live,iperf3_enabled:enabled,iperf3_allowed_devices:allowed};
+    if (path === '/collector-runs?limit=1') return {items:[{state:running ? 'running' : 'succeeded'}]};
+    if (path === '/tasks/' + id) {
+      assert.ok(!options.method);
+      return {...task,task_state:taskState,result:taskState === 'succeeded' ? measurement : null};
+    }
+    assert.equal(options.mode,'same-origin');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.method,'POST');
+    const body = JSON.parse(options.body);
+    writes.push({path,body});
+    if (conflict) throw Object.assign(new Error('busy'),{status:409});
+    if (path === '/collect') return {run_id:87,state:'partial',details:[{status:'ok'},{status:'error'}]};
+    if (path === '/tasks/' + id + '/cancel') return {...task,task_state:'cancelled'};
+    assert.equal(path,'/tasks/iperf3');
+    task = {type:'iperf3',task_id:brokenId ? '../other' : id,data_source:'live',task_state:'pending',
+      client_device_id:body.client_device_id,server_device_id:body.server_device_id,
+      params:{duration_s:body.duration_s,target_bps:body.target_bps}};
+    return task;
+  };
+  async function propose(action) {
+    state.actions = [action];
+    const count = writes.length;
+    await ask('建议操作');
+    assert.equal(writes.length,count);
+    await click('preview');
+    assert.equal(writes.length,count);
+  }
+  await get('open').emit('click');
+  assert.match(get('prompts').textContent,/发起一次测速.*执行一轮采集/);
+  state.actions = [{...speed,client_device_id:'host-7'},{...speed,server_device_id:'host-1'},
+    {...speed,target_bps:10500000},{...speed,duration_s:4},{...speed,target_bps:1500000},
+    {...collect,device_id:'../dev'},{...collect,url:'/tasks/iperf3'},{kind:'collect'}];
+  await ask('不合规参数');
+  assert.equal(find('operation').length,0);
+  assert.notEqual(get('connection').dataset.state,'connected');
+  assert.equal(requests.length,0);
+  await propose({...speed,label:'untrusted label',detail:'untrusted detail'});
+  assert.doesNotMatch(latest('operation').textContent,/untrusted/);
+  assert.doesNotMatch(latest('direction').textContent,/host-3/);
+  await click('decline');
+  assert.equal(writes.length,0);
+  await propose(speed);
+  enabled = false;
+  await click('execute');
+  assert.match(note(),/未提交/);
+  assert.equal(writes.length,0);
+  enabled = true;
+  await propose(speed);
+  allowed = ['host-1','host-3'];
+  await click('execute');
+  assert.match(note(),/未提交/);
+  assert.equal(writes.length,0);
+  allowed = ['host-1','host-2','host-3'];
+  await propose(speed);
+  latest('direction').value = 'host-3/host-1';
+  latest('duration').value = '1';
+  latest('bandwidth').value = '5';
+  const execute = latest('execute');
+  await Promise.all([execute.emit('click'),execute.emit('click')]);
+  assert.deepEqual(writes,[{path:'/tasks/iperf3',body:{
+    client_device_id:'host-3',server_device_id:'host-1',duration_s:1,target_bps:5000000
+  }}]);
+  await state.fire(1200);
+  assert.match(latest('operation-result').textContent,/running/);
+  taskState = 'succeeded';
+  await state.fire(1200);
+  assert.match(latest('operation-result').textContent,/4\.810 Mbit\/s.*1600 bit\/s.*12345 字节.*12000 字节.*重传0 次/);
+  assert.equal(writes.length,1);
+  click('interpret');
+  assert.equal(get('question').value,'解读测速任务 ' + id);
+  await propose(speed);
+  assert.deepEqual(state.calls.at(-1).action_ref,{kind:'iperf3',id});
+  await click('execute');
+  const cancel = latest('task-cancel');
+  await Promise.all([cancel.emit('click'),cancel.emit('click')]);
+  assert.equal(writes.filter(w => w.path.endsWith('/cancel')).length,1);
+  assert.match(note(),/已取消/);
+  await propose(speed);
+  brokenId = true;
+  await click('execute');
+  assert.match(note(),/无法确定提交结果/);
+  assert.ok(requests.every(path => !path.includes('..')));
+  const before = writes.length;
+  live = false;
+  await propose(collect);
+  assert.match(note(),/未提交/);
+  live = true;
+  running = true;
+  await propose(collect);
+  const waiting = click('execute');
+  await flush();
+  assert.match(note(),/正在采集/);
+  click('queue-cancel');
+  await waiting;
+  assert.match(note(),/已取消等待/);
+  assert.equal(writes.length,before);
+  await propose(collect);
+  const timeout = click('execute');
+  await flush();
+  state.fire(60000);
+  await timeout;
+  assert.match(note(),/等待已超时/);
+  assert.equal(writes.length,before);
+  await propose(collect);
+  const collection = click('execute');
+  await flush();
+  running = false;
+  state.fire(2000);
+  await collection;
+  assert.deepEqual(writes.at(-1),{path:'/collect',body:{device_id:'dev'}});
+  assert.match(note(),/采集轮次 #87/);
+  assert.match(latest('operation-result').textContent,/结果数2 条.*成功1 条.*需核实1 条/);
+  click('interpret');
+  assert.equal(get('question').value,'解读采集轮次 #87');
+  conflict = true;
+  await propose({kind:'collect',device_id:null});
+  assert.deepEqual(state.calls.at(-1).action_ref,{kind:'collect',id:87});
+  await click('execute');
+  assert.match(note(),/DEV 正在采集/);
+  assert.deepEqual(writes.at(-1),{path:'/collect',body:{}});
+  assert.equal(writes.length,before+2);
+  get('clear').emit('click');
+  await ask('刚才的结果');
+  assert.equal(state.calls.at(-1).action_ref,undefined);
+}
+
 async function main() {
   assert.doesNotMatch(script,/innerHTML|localStorage|sessionStorage|document\.cookie/);
   const manual = setup(false);
@@ -364,6 +517,7 @@ async function main() {
   assert.equal(local.find('answer').length,0);
   await verifyProgress();
   await verifySamples();
-  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、证据、受控确认、分片流、计时、停止等待、断连与 JSON 兼容。');
+  await verifyOperations();
+  console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、测速、采集等待、受控确认、分片流、计时、断连与 JSON 兼容。');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

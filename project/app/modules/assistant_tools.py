@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from urllib.parse import urlencode
+from uuid import UUID
 
 from app.core.network_inventory import NODES
 
@@ -29,6 +30,8 @@ _MACHINE = {n["node_id"]: n["device_id"] for n in NODES}
 _SOURCE = ("live", "sample", "mixed", "none", "document", "inventory")
 _STATES = ("healthy", "warning", "critical", "unknown")
 _FAULTS = ("ping_unreachable", "interface_oper_down")
+_TASK_STATES = ("pending", "running", "succeeded", "failed", "cancelled")
+_COLLECTION_STATES = ("ok", "partial", "error", "timeout", "unavailable")
 _GAP = 300  # display segments match app/web/app.js, not the rate calculation threshold
 _COUNT_KEYS = ("machines", "devices", "interfaces", "routes", "confirmed_alarms",
                "observation_events", "open_risks", "unresolved_risks", "default_snmp_risks",
@@ -120,8 +123,75 @@ def _run(row):
             ("running", "partial", "failed", "succeeded")),
             "started_at": _stamp(_date(row.get("started_at"))),
             "finished_at": _stamp(_date(row.get("finished_at"))),
-            "results": _counts(_choice(d.get("status"), ("ok", "partial", "error", "timeout", "unavailable"))
-                               for d in row.get("details", []))}
+            "results": _counts(_choice(d.get("status"), _COLLECTION_STATES) for d in row.get("details", []))}
+
+
+def read_run(read, run_id) -> dict:
+    """Return only the requested live collection, never a nearby run from an unfiltered list."""
+    if not _int(run_id):
+        raise ValueError("采集轮次编号须为正整数")
+    try:
+        page = read(f"/collector-runs?run_id={run_id}&limit=1")
+        row, = _items(page)
+        result = _run(row)
+        if (result["run_id"] != run_id or result["state"] == "unknown" or _int(page.get("total", 1)) != 1
+                or page.get("data_source", "live") != "live" or row.get("data_source", page.get("data_source")) != "live"):
+            raise ValueError
+        details = []
+        for entry in row["details"]:
+            device = _id(entry.get("device_id"))
+            if not device or device.startswith("sample-"):
+                continue
+            if entry.get("data_source", "live") != "live":
+                raise ValueError
+            detail = {"device_id": device, "status": _choice(entry.get("status"), _COLLECTION_STATES)}
+            # Routers store reachability under ping, hosts may also carry the ID at the top level.
+            ping = entry.get("ping") or {}
+            direct = entry.get("ping_sample_id")
+            nested = ping.get("ping_sample_id")
+            number = _int(nested if direct is None else direct)
+            if number and nested in (None, number) and ping.get("data_source", "live") == "live":
+                detail["ping_sample_id"] = number
+            details.append(detail)
+            if len(details) == 20:
+                break
+        return {**result, "details": details, "data_source": "live"}
+    except Exception:
+        return {"unavailable": ["collector-runs"]}
+
+
+def read_task(read, task_id) -> dict:
+    """Resolve one canonical UUID4 to a live iperf3 record without forwarding its raw result or error."""
+    if not isinstance(task_id, str) or len(task_id) != 36:
+        raise ValueError("无效的测速任务编号")
+    try:
+        identifier = UUID(task_id)
+    except ValueError:
+        raise ValueError("无效的测速任务编号") from None
+    if identifier.version != 4 or str(identifier) != task_id:
+        raise ValueError("无效的测速任务编号")
+    try:
+        row = read("/tasks/" + task_id)
+        state = _choice(row.get("task_state"), _TASK_STATES)
+        client, server = _id(row.get("client_device_id")), _id(row.get("server_device_id"))
+        if (row.get("task_id") != task_id or row.get("type") != "iperf3" or _source(row) != "live"
+                or state == "unknown" or not client or not server or client == server
+                or client.startswith("sample-") or server.startswith("sample-")):
+            raise ValueError
+        params = row.get("params") or {}
+        raw = (row.get("result") or {}) if state == "succeeded" else {}
+        if (raw.get("client_device_id", client) != client or raw.get("server_device_id", server) != server
+                or raw.get("data_source", "live") != "live"):
+            raise ValueError
+        return {"task_id": task_id, "type": "iperf3", "client_device_id": client, "server_device_id": server,
+                "task_state": state, "created_at": _stamp(_date(row.get("created_at"))),
+                "started_at": _stamp(_date(row.get("started_at"))), "finished_at": _stamp(_date(row.get("finished_at"))),
+                "params": {"duration_s": _int(params.get("duration_s")), "target_bps": _int(params.get("target_bps"))},
+                "result": {"sent_bytes": _bytes(raw.get("sent_bytes")), "received_bytes": _bytes(raw.get("received_bytes")),
+                           "sent_bps": _number(raw.get("sent_bps")), "received_bps": _number(raw.get("received_bps")),
+                           "retransmits": _int(raw.get("retransmits"))}, "data_source": "live"}
+    except Exception:
+        return {"unavailable": ["tasks"]}
 
 
 def _graph_time(graph):
@@ -495,7 +565,7 @@ def _speedtests(data, device):
         if device and device not in (client, server):
             continue
         params = row.get("params") or {}
-        state = _choice(row.get("task_state"), ("pending", "running", "succeeded", "failed", "cancelled"))
+        state = _choice(row.get("task_state"), _TASK_STATES)
         task = {"client": client, "server": server, "state": state, "data_source": _source(row),
                 "created_at": _stamp(_date(row.get("created_at"))),
                 "finished_at": _stamp(_date(row.get("finished_at"))),

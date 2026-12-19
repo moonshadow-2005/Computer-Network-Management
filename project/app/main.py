@@ -36,7 +36,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.7.2"
+APP_VERSION = "0.7.3"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -847,10 +847,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return reply(result, data_source="live")
 
     @app.get("/api/v1/collector-runs")
-    async def collector_runs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
-        data = _list(database, "collector_runs", {}, limit, offset, "run_id DESC")
+    async def collector_runs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+                             run_id: int | None = Query(None, ge=1, le=9223372036854775807)):
+        data = _list(database, "collector_runs", {"run_id": run_id}, limit, offset, "run_id DESC")
         for item in data["items"]:
             item["details"] = decode(item["details"], [])
+            item["data_source"] = "live"
         return reply(data, data_source="live")
 
     @app.post("/api/v1/collect", dependencies=[Depends(write_guard("collect"))])
