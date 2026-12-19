@@ -22,10 +22,10 @@ graph.nodes[0].health=h('warning');graph.nodes[0].health.risks=[{risk_id:1,rule_
 graph.nodes[0].health.ping={data_source:'live',query_status:'ok',sampled_at:'2026-11-17T07:59:30Z',loss_pct:0};
 graph.nodes[1].health=h('unknown');
 els.get('topology-search-clear').handlers.click();window.NmsTopology.render(graph);
-assert.equal(els.get('network-pulse').children[0].children[0].textContent,'1');
+assert.equal(els.get('online-count').textContent,'1');
 assert(els.get('network-next-step').textContent.includes('1 台机器可达性待确认'));
 els.get('topology-view-list').handlers.click();assert.equal(els.get('machine-topology').hidden,true);assert.equal(els.get('machine-list').hidden,false);
-assert.equal(els.get('machine-list').children[0].attributes['data-node-id'],'R2');
+assert.equal(els.get('machine-list').children[0].attributes['data-node-id'],'R1');
 els.get('topology-search').value='host-1';els.get('topology-search').handlers.input();
 assert.equal(els.get('machine-list').children.length,1);els.get('machine-list').children[0].handlers.click();
 assert.equal(window.NmsTopology.getSelection().id,'R1');assert(els.get('machine-detail').textContent.includes('有响应'));
@@ -34,17 +34,17 @@ assert(els.get('topology-search-note').textContent.includes('匹配 0 / 2'));ass
 els.get('topology-search-clear').handlers.click();assert.equal(els.get('machine-list').children.length,2);
 for(const update of [{data_source:'sample'},{sampled_at:'2026-11-17T07:00:00Z'},{sampled_at:'2026-11-17T09:00:00Z'},{query_status:'error'},{loss_pct:null}]){
  const original={...graph.nodes[0].health.ping};Object.assign(graph.nodes[0].health.ping,update);window.NmsTopology.render(graph);
- assert.equal(els.get('network-pulse').children[0].children[0].textContent,'0');graph.nodes[0].health.ping=original;
+ assert.equal(els.get('online-count').textContent,'0');graph.nodes[0].health.ping=original;
 }
 graph.nodes[0].health.ping.loss_pct=100;graph.nodes[0].health.discovery={data_source:'live',query_status:'ok',sampled_at:'2026-11-17T07:59:30Z'};
-window.NmsTopology.render(graph);assert.equal(els.get('network-pulse').children[0].children[0].textContent,'1');assert(els.get('machine-detail').textContent.includes('地址采集有响应'));
+window.NmsTopology.render(graph);assert.equal(els.get('online-count').textContent,'1');assert(els.get('machine-detail').textContent.includes('地址采集有响应'));
 els.get('topology-fit').handlers.click();assert.equal(els.get('machine-topology').hidden,false);assert.equal(els.get('machine-topology').children[0].style.minWidth,'0');
 // Sample names must remain legible against the white canvas outside the circle.
 const extra={...graph.nodes[1],node_id:'sample-host-1',label:'构造示例：测试主机 A'};
 window.NmsTopology.render({...graph,nodes:[...graph.nodes,extra],machine_count:3});
 const sample=find('data-node-id',extra.node_id);
 assert.equal(sample.children.find(c=>c.attributes.class==='topology-node-name').textContent,extra.label);
-assert.equal(sample.children.find(c=>c.attributes.fill==='#fff'&&c.tag==='text').textContent,'N3');
+assert.equal(sample.children.find(c=>c.attributes.class==='node-name').textContent,'N3');
 window.NmsTopology.clear();assert.equal(els.get('machine-topology').children.length,0);assert(els.get('machine-summary').textContent.includes('状态未知'));
-assert.equal(els.get('network-pulse').children.length,0);assert.equal(els.get('machine-list').children.length,0);
+assert.equal(els.get('online-count').textContent,'—');assert.equal(els.get('node-meter').children.length,0);assert.equal(els.get('machine-list').children.length,0);
 console.log('机器拓扑检查通过：可达性与风险分离、过期/样例/未来/失败观测、列表排序/筛选/空状态/选中、适应全图、一机一点、颜色状态、点击/键盘详情、刷新保留选择、搜索缩放、文本安全与失败清空。');

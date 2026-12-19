@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
+from app.modules.alarm_status import AlarmSnapshot
 from app.modules.fault_config import acknowledge_event, diff_snapshots
 from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
 from app.modules.perf_accounting import pair_traffic_report, traffic_report
@@ -33,7 +34,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -52,12 +53,13 @@ def _source(data: object) -> str:
     return next(iter(sources)) if len(sources) == 1 else "mixed" if sources else "none"
 
 
-def _event_view(item: dict, evidence_limit: int | None = None, database: Database | None = None) -> dict:
-    if database and item.get("interface_id"):
-        interface = database.row("SELECT description,sampled_at,data_source FROM interfaces WHERE interface_id=?",
-                                 (item["interface_id"],))
-        item["interface_context"] = interface
-        item["impact_note"] = "接口管理开启、运行关闭触发状态告警；业务用途和实际影响尚未确认，不能据此认定业务中断。"
+def _event_view(item: dict, evidence_limit: int | None, alarms: AlarmSnapshot) -> dict:
+    alarms.annotate(item)
+    if item.get("interface_id"):
+        interface = alarms.interfaces.get(item["interface_id"])
+        item["interface_context"] = ({k: interface[k] for k in ("description", "sampled_at", "data_source")}
+                                     if interface else None)
+        item["impact_note"] = "接口记录反映管理和运行状态，业务影响需结合接口用途与对端观测核实。"
     evidence = decode(item["evidence_sample_ids"], [])
     item["evidence_count"] = len(evidence)
     item["evidence_sample_ids"] = evidence if evidence_limit is None else evidence[:evidence_limit]
@@ -75,7 +77,7 @@ def reply(data: object, *, data_source: str | None = None, status_code: int = 20
 def _list(database: Database, table: str, filters: dict[str, object],
           limit: int, offset: int, order_by: str, *,
           time_column: str | None = None, start: str | None = None,
-          end: str | None = None) -> dict:
+          end: str | None = None, columns: str = "*") -> dict:
     # All table and column names come from fixed endpoint definitions, never user input.
     conditions = [f"{name}=?" for name, value in filters.items() if value is not None]
     params = [value for value in filters.values() if value is not None]
@@ -85,9 +87,33 @@ def _list(database: Database, table: str, filters: dict[str, object],
     condition = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     total = database.row(f"SELECT COUNT(*) AS count FROM {table}{condition}", tuple(params))["count"]
     items = database.rows(
-        f"SELECT * FROM {table}{condition} ORDER BY {order_by} LIMIT ? OFFSET ?",
+        f"SELECT {columns} FROM {table}{condition} ORDER BY {order_by} LIMIT ? OFFSET ?",
         tuple(params) + (limit, offset),
     )
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+def _latest_discovery_page(database: Database, device_id: str | None, limit: int,
+                           offset: int, *, addresses: bool = False) -> dict:
+    # SQLite preserves CROSS JOIN order: look up one indexed discovery per
+    # registered device, never one per historical discovery or address.
+    table = "interface_addresses" if addresses else "network_discoveries"
+    order = "dev.device_id, rec.if_index, rec.address" if addresses else "dev.device_id"
+    source = f"""FROM devices dev CROSS JOIN {table} rec
+                 WHERE rec.discovery_id=(
+                     SELECT n.discovery_id FROM network_discoveries n
+                     WHERE n.device_id=dev.device_id
+                     ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)
+                   AND rec.device_id=dev.device_id"""
+    params = ()
+    if device_id is not None:
+        source += " AND dev.device_id=?"
+        params = (device_id,)
+    with database.connect(read_only=True) as db:
+        db.execute("BEGIN")
+        total = db.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+        items = [dict(row) for row in db.execute(
+            f"SELECT rec.* {source} ORDER BY {order} LIMIT ? OFFSET ?", params + (limit, offset))]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -317,8 +343,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         counts = {}
         for table in ("devices", "interfaces", "routes", "ping_samples", "metric_samples", "events", "risks"):
             counts[table] = database.row(f"SELECT COUNT(*) AS n FROM {table}")["n"]
-        counts["machines"] = len(registered_nodes(database.rows("SELECT * FROM devices")))
-        counts["active_events"] = database.row("SELECT COUNT(*) AS n FROM events WHERE state='active'")["n"]
+        alarms = AlarmSnapshot(database)
+        counts["machines"] = len(alarms.nodes)
+        counts["active_events"] = len(alarms.events)
+        counts["confirmed_alarms"] = len(alarms.confirmed)
+        counts["observation_events"] = len(alarms.events) - len(alarms.confirmed)
         # Read global counts and the five most recent unresolved rows from one
         # snapshot, independent of filters and pagination in the security panel.
         with database.connect(read_only=True) as db:
@@ -326,13 +355,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             totals = db.execute("""SELECT COUNT(*) AS unresolved, COUNT(CASE WHEN state='open' THEN 1 END) AS pending
                                    FROM risks WHERE state IN ('open','acknowledged')""").fetchone()
             counts.update(open_risks=totals["pending"], unresolved_risks=totals["unresolved"])
+            # Group open items by what the evidence establishes. The states
+            # belong to security review and do not drive availability alarms.
+            groups = db.execute(
+                """SELECT count(CASE WHEN rule_id='snmp_common_default_read_access'
+                                   AND data_source='live' THEN 1 END) AS defaults,
+                          count(CASE WHEN rule_id GLOB 'tcp_port_scan_*'
+                                   AND data_source='live' THEN 1 END) AS scans
+                   FROM risks WHERE state IN ('open','acknowledged')""").fetchone()
+            counts.update(default_snmp_risks=groups["defaults"], scan_observations=groups["scans"])
             recent_risks = [dict(row) for row in db.execute(
                 """SELECT risk_id,device_id,rule_id,level,state,last_seen,data_source FROM risks
                    WHERE state IN ('open','acknowledged') ORDER BY last_seen DESC,risk_id DESC LIMIT 5""")]
         run = database.row("SELECT * FROM collector_runs ORDER BY run_id DESC LIMIT 1")
         if run:
             run["details"] = decode(run["details"], [])
-        return reply({"counts": counts, "latest_collector_run": run, "recent_unresolved_risks": recent_risks,
+        return reply({"counts": counts, "recent_alarms": alarms.confirmed[:5], "latest_collector_run": run, "recent_unresolved_risks": recent_risks,
                       "notice": "设备初始清单来自课程文档；实际采样需查看 data_source 与时间。"},
                      data_source="mixed")
 
@@ -366,14 +404,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def network_discoveries(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
                                   offset: int = Query(0, ge=0), latest: bool = False):
         if latest:
-            where = "d.discovery_id=(SELECT n.discovery_id FROM network_discoveries n WHERE n.device_id=d.device_id ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)"
-            params = ()
-            if device_id is not None:
-                where += " AND d.device_id=?"
-                params = (device_id,)
-            total = database.row(f"SELECT COUNT(*) AS n FROM network_discoveries d WHERE {where}", params)["n"]
-            items = database.rows(f"SELECT d.* FROM network_discoveries d WHERE {where} ORDER BY d.device_id LIMIT ? OFFSET ?", params + (limit, offset))
-            data = {"items": items, "total": total, "limit": limit, "offset": offset}
+            data = _latest_discovery_page(database, device_id, limit, offset)
         else:
             data = _list(database, "network_discoveries", {"device_id": device_id}, limit, offset, "discovery_id DESC")
         for item in data["items"]:
@@ -386,14 +417,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if latest:
             if discovery_id is not None:
                 raise HTTPException(422, "latest and discovery_id cannot be combined")
-            where = "a.discovery_id=(SELECT n.discovery_id FROM network_discoveries n WHERE n.device_id=a.device_id ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)"
-            params = ()
-            if device_id is not None:
-                where += " AND a.device_id=?"
-                params = (device_id,)
-            total = database.row(f"SELECT COUNT(*) AS n FROM interface_addresses a WHERE {where}", params)["n"]
-            items = database.rows(f"SELECT a.* FROM interface_addresses a WHERE {where} ORDER BY a.device_id,a.if_index,a.address LIMIT ? OFFSET ?", params + (limit, offset))
-            return reply({"items": items, "total": total, "limit": limit, "offset": offset})
+            return reply(_latest_discovery_page(database, device_id, limit, offset, addresses=True))
         return reply(_list(database, "interface_addresses", {"device_id": device_id, "discovery_id": discovery_id},
                            limit, offset, "address_id DESC"))
 
@@ -401,12 +425,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def config_snapshots(device_id: str | None = None,
                          from_time: str | None = Query(default=None, alias="from"),
                          to_time: str | None = Query(default=None, alias="to"),
-                         limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+                         limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+                         summary: bool = False):
         start, end = _window(from_time, to_time)
         data = _list(database, "config_snapshots", {"device_id": device_id}, limit, offset,
-                     "snapshot_id DESC", time_column="sampled_at", start=start, end=end)
-        for item in data["items"]:
-            item["content"] = decode(item["content"])
+                     "snapshot_id DESC", time_column="sampled_at", start=start, end=end,
+                     columns="snapshot_id,device_id,sampled_at,data_source" if summary else "*")
+        if not summary:
+            for item in data["items"]:
+                item["content"] = decode(item["content"])
         return reply(data)
 
     @app.get("/api/v1/config-diff")
@@ -430,8 +457,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         start, end = _window(from_time, to_time)
         data = _list(database, "events", {"device_id": device_id, "state": state}, limit, offset,
                      "event_id DESC", time_column="last_seen", start=start, end=end)
-        for item in data["items"]:
-            _event_view(item, evidence_limit, database)
+        if data["items"]:
+            alarms = AlarmSnapshot(database)
+            for item in data["items"]:
+                _event_view(item, evidence_limit, alarms)
         return reply(data)
 
     @app.get("/api/v1/events/{event_id}")
@@ -439,7 +468,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         item = database.row("SELECT * FROM events WHERE event_id=?", (event_id,))
         if item is None:
             raise HTTPException(404, "event not found")
-        return reply(_event_view(item, evidence_limit, database), data_source=item["data_source"])
+        return reply(_event_view(item, evidence_limit, AlarmSnapshot(database)), data_source=item["data_source"])
 
     @app.get("/api/v1/events/{event_id}/evidence")
     async def event_evidence(event_id: int, limit: int = Query(20, ge=1, le=100),
@@ -481,7 +510,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result = acknowledge_event(database, event_id)
         if result is None:
             raise HTTPException(404, "event not found")
-        result["evidence_sample_ids"] = decode(result["evidence_sample_ids"], [])
+        _event_view(result, None, AlarmSnapshot(database))
         return reply(result, data_source=result["data_source"])
 
     @app.get("/api/v1/ping-samples")

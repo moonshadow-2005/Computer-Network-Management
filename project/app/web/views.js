@@ -23,8 +23,10 @@
       if (link.hash === '#' + active) link.setAttribute('aria-current','page');
       else link.removeAttribute('aria-current');
     }
+    if ($('page-title')) $('page-title').textContent = active === 'overview' ? '网络概览' : titles[views.indexOf(active)];
     document.title = `${titles[views.indexOf(active)]} · 第 2 组网络管理`;
     if (active === 'config') showConfigTab(tab);
+    if (active === 'fault' && tab === 'observations') $('observation-panel').open = true;
     window.scrollTo(0,0);
   }
   window.addEventListener('hashchange', navigate);

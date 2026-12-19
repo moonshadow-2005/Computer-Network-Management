@@ -99,11 +99,16 @@ def store_inventory(database: Database, device_id: str, sampled_at: str, address
             "address_count": len(addresses), "issues": issues or []}
 
 
+# One indexed lookup per registered address, independent of how many
+# discovery rounds the server has retained.
+LATEST_DISCOVERIES_SQL = """SELECT d.* FROM devices v JOIN network_discoveries d
+    ON d.discovery_id=(SELECT n.discovery_id FROM network_discoveries n
+      WHERE n.device_id=v.device_id ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)
+    ORDER BY v.device_id"""
+
+
 def latest_discoveries(database: Database) -> list[dict]:
-    rows = database.rows("""SELECT d.* FROM network_discoveries d
-        WHERE discovery_id=(SELECT discovery_id FROM network_discoveries n
-          WHERE n.device_id=d.device_id ORDER BY sampled_at DESC,discovery_id DESC LIMIT 1)
-        ORDER BY device_id""")
+    rows = database.rows(LATEST_DISCOVERIES_SQL)
     for row in rows:
         row["issues"] = decode(row["issues"], [])
     return rows

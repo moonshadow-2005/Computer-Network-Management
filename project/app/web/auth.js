@@ -53,7 +53,7 @@
     if (help) help.textContent = state.local
       ? '已使用这台电脑保存的加密凭据自动授权，可以直接执行管理操作。'
       : state.available ? '本机授权暂不可用，请检查 DEV 连接；若令牌已变更，请更新本机加密凭据后重新连接。'
-      : '管理操作需要当前服务的令牌；令牌仅保留在本页，刷新或跳转后需重新填写。';
+      : '浏览监测数据无需令牌。管理操作需要服务管理员授权，SSH 登录不会自动发放令牌。令牌仅保留在本页。';
     return state.local;
   })();
   globalThis.NmsAuth = {

@@ -88,9 +88,9 @@ async function main() {
     scopes:['events_ack','risks_ack','baselines','probe','iperf','collect','settings'].map(scope => ({
       scope,label:scope,note:`${scope} note`,enabled:true,limit:30,window_s:60,
       default_limit:30,default_window_s:60}))};
-  const faultEvent = {event_id:42,device_id:'host-1',type:'ping_unreachable',state:'active',
+  const faultEvent = {event_id:42,device_id:'host-1',type:'ping_unreachable',state:'active',alarm_state:'confirmed',alarm_reason:'连续三次丢包',
     first_seen:'2026-10-13T10:00:00Z',last_seen:'2026-10-13T10:00:20Z',recovered_at:null,
-    evidence_sample_ids:Array.from({length:5000}, (_, index) => index + 1),data_source:'sample'};
+    evidence_sample_ids:Array.from({length:5000}, (_, index) => index + 1),data_source:'live'};
   const reply = data => ({ok:true, status:200, json:async () => ({status:'ok', data})});
   const empty = {items:[], total:0};
   const fetch = async (url, options = {}) => {
@@ -133,7 +133,8 @@ async function main() {
       return reply({deleted:true, note:'只删除期望配置；历史检查和风险记录保留。'});
     }
     if (path.endsWith('/overview')) return reply({
-      counts:{devices:2, machines:2, interfaces:1, active_events:0, open_risks:1, unresolved_risks:1},
+      counts:{devices:2, machines:2, interfaces:1, active_events:2, confirmed_alarms:1, observation_events:1, open_risks:1, unresolved_risks:1},
+      recent_alarms:[faultEvent],
       recent_unresolved_risks:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',level:'warning',
         state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample'}]});
     if (path.endsWith('/devices')) return reply({items:devices});
@@ -259,10 +260,11 @@ async function main() {
     if (path.endsWith('/events')) {
       const query = new URL(url, 'http://local').searchParams;
       state.faultFilters.push({kind:'events', device_id:query.get('device_id')});
-      return reply({items:[{...faultEvent,
+      if (query.get('state')==='recovered') return reply({items:[{...faultEvent,event_id:11,state:'recovered',alarm_state:'recovered'}], total:1});
+      return reply({items:[{...faultEvent,event_id:31,alarm_state:'observation',alarm_reason:'不属于课程网络'}, {...faultEvent,
         evidence_sample_ids:faultEvent.evidence_sample_ids.slice(0, Number(query.get('evidence_limit') || 5000)),
         evidence_count:5000,
-        acknowledged_at:state.faultAcked ? '2026-10-13T10:01:00Z' : null}], total:1});
+        acknowledged_at:state.faultAcked ? '2026-10-13T10:01:00Z' : null}], total:2});
     }
     if (path.endsWith('/risks')) {
       state.riskQueries.push(new URL(url, 'http://local').search);
@@ -312,6 +314,12 @@ async function main() {
   assert.match(elements.get('scan-summary').textContent,/尚未接入.*无法判断/);
   assert.match(elements.get('dash-status').textContent,/实时采集已启用/);
   assert.match(elements.get('dash-events').textContent,/主机连续不可达/);
+  assert.equal(elements.get('count-events').textContent,'1');
+  assert.equal(elements.get('confirmed-total').textContent,'1');
+  assert.equal(elements.get('observation-total').textContent,'1');
+  assert.equal(elements.get('history-total').textContent,'1');
+  assert.match(elements.get('event-observations').textContent,/不属于课程网络/);
+  assert.doesNotMatch(elements.get('events').textContent,/不属于课程网络/);
   assert.match(elements.get('dash-risks').textContent,/待处理/);
   assert.match(elements.get('scan-windows').textContent,/198\.51\.100\.20.*配置网段外.*演示样例/);
   assert.match(elements.get('write-limit-note').textContent,/7 类写操作.*尚未保存过修改/);
@@ -434,7 +442,7 @@ async function main() {
   assert.equal(findNodes(elements.get('risks'), 'a')[0].href, '/risks/5');
   assert.doesNotMatch(elements.get('risks').textContent, /不应在主页完整展开/);
   assert.ok(findNodes(elements.get('risks'), 'span').some(node => node.className === 'alert-summary' && node.textContent.length <= 90));
-  const initialAckButton = findNodes(elements.get('events'), 'button').find(node => node.textContent === '确认告警');
+  const initialAckButton = findNodes(elements.get('events'), 'button').find(node => node.textContent === '确认知悉');
   assert.ok(initialAckButton);
   await initialAckButton.handlers.click();
   assert.equal(state.faultAcks.length, 0);
@@ -443,7 +451,7 @@ async function main() {
   document.getElementById('admin-token').value = 'test-token';
   await initialAckButton.handlers.click();
   assert.deepEqual(state.faultAcks, [{path:'/api/v1/events/42/acknowledge',method:'POST',token:'test-token'}]);
-  const acknowledgedButton = findNodes(elements.get('events'), 'button').find(node => node.textContent === '已确认');
+  const acknowledgedButton = findNodes(elements.get('events'), 'button').find(node => node.textContent === '已知悉');
   assert.ok(acknowledgedButton && acknowledgedButton.disabled);
 
   const limitInputs = findNodes(elements.get('write-limit-rows'), 'input');
@@ -625,6 +633,7 @@ async function main() {
   state.deferNextRoutes = true;
   state.routeGate = new Promise(resolve => { resolveDelayedRoutes = resolve; });
   const delayedRefresh = elements.get('refresh').handlers.click();
+  await new Promise(resolve => setTimeout(resolve, 0)); // Wait for the priority overview batch.
   assert.equal(state.routeDeferredStarted, true);
   state.failRoutes = true;
   await elements.get('refresh').handlers.click();
@@ -666,6 +675,19 @@ async function main() {
   assert.equal(elements.get('collect').disabled, true);
   assert.equal(elements.get('probe-service').disabled, true);
   assert.match(elements.get('iperf-availability').textContent, /无法确认.*刷新数据/);
+  context.renderDashboard({health:null, scan:null, devices:[], events:[],
+    overview:{counts:{default_snmp_risks:10,scan_observations:1}},
+    risks:Array.from({length:5}, (_,i)=>({rule_id:'snmp_common_default_read_access',
+      data_source:'live',risk_id:i,device_id:'r'+i,state:'open',last_seen:'2026-10-13T10:01:00Z'}))});
+  assert.equal(findNodes(elements.get('dash-risks'),'a').length, 2);
+  assert.match(elements.get('dash-risks').textContent, /入站探测 · 1 条.*默认 SNMP 配置可读 · 10 条/);
+  context.NmsAuth = {ready:Promise.resolve(false),available:false};
+  elements.get('admin-token').value = '';
+  // New read-only session, independent of the unsaved edit exercised above.
+  vm.runInContext('writeLimitConfig = null', context);
+  await context.loadWriteLimits(() => true);
+  assert.match(elements.get('write-limit-note').textContent, /浏览监测数据无需令牌/);
+  assert.equal(elements.get('save-write-limits').disabled, true);
   console.log('前端 DOM 冒烟通过：管理交互、功能表单、分区错误处理与并发刷新保护均正确。');
 }
 

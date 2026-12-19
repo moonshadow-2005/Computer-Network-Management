@@ -127,6 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_ping_device_time ON ping_samples(device_id,sample
 CREATE INDEX IF NOT EXISTS idx_interface_status_time ON interface_status_samples(interface_id,sampled_at);
 CREATE INDEX IF NOT EXISTS idx_counter_interface_time ON counter_samples(interface_id,sampled_at);
 CREATE INDEX IF NOT EXISTS idx_metric_interface_time ON metric_samples(interface_id,sampled_at);
+CREATE INDEX IF NOT EXISTS idx_snapshot_device_id ON config_snapshots(device_id,snapshot_id);
 CREATE INDEX IF NOT EXISTS idx_event_device_time ON events(device_id,last_seen);
 CREATE INDEX IF NOT EXISTS idx_risk_device_time ON risks(device_id,last_seen);
 """

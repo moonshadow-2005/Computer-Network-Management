@@ -5,7 +5,6 @@ const route = window.location.pathname.match(/^\/(events|risks)\/([1-9]\d*)\/?$/
 const kind = route?.[1];
 const recordId = route?.[2];
 const isEvent = kind === 'events';
-const label = isEvent ? '故障告警' : '安全风险';
 const pageSize = 20;
 let record = null;
 let offset = 0;
@@ -16,11 +15,11 @@ let acknowledging = false;
 const names = {
   ok:'正常',up:'开启',down:'关闭',testing:'测试中',timeout:'超时',unavailable:'未知',
   active:'持续中', recovered:'已恢复', open:'待处理', acknowledged:'已确认', resolved:'已解除',
-  warning:'警告', live:'真实采集', sample:'演示样例', document:'课程文档', configured:'手动配置',
-  ping_unreachable:'主机连续不可达', interface_oper_down:'接口运行状态异常',
+  warning:'待核实线索', live:'真实采集', sample:'演示样例', document:'课程文档', configured:'手动配置',
+  ping_unreachable:'连续丢包', interface_oper_down:'接口运行关闭',
   snmp_common_default_read_access:'默认 SNMP 凭据可读管理信息',
   possible_telnet_service_tcp_23:'TCP/23 开放，需核实明文管理服务',
-  created:'规则首次命中', resolved:'规则不再命中/状态解除',
+  created:'规则首次命中',
   token:'管理令牌接口', 'local-gateway':'本机回环网关', system:'采集器或被动传感器',
 };
 const actionNames = {created:'创建', acknowledged:'确认', resolved:'解除'};
@@ -97,32 +96,53 @@ async function request(path, options = {}) {
   return body.data;
 }
 function updateAck() {
-  const confirmed = record && (isEvent ? Boolean(record.acknowledged_at) : record.state !== 'open');
-  $('detail-ack').disabled = !record || confirmed || acknowledging;
-  $('detail-ack').textContent = !record ? '确认告警' : confirmed
-    ? (record.state === 'resolved' ? '风险已解除' : '已确认') : `确认${label}`;
+  const acknowledged = record && (isEvent ? Boolean(record.acknowledged_at) : record.state !== 'open');
+  $('detail-ack').disabled = !record || acknowledged || acknowledging;
+  $('detail-ack').textContent = record?.state === 'resolved' ? '风险已解除'
+    : acknowledged ? '已知悉' : '确认知悉';
+}
+function eventLabel(item) {
+  if (item.state === 'recovered' || item.alarm_state === 'recovered') return '已恢复';
+  if (item.state === 'active' && item.alarm_state === 'confirmed' && item.data_source === 'live') return '故障告警';
+  return '观察记录';
+}
+function riskLabel(item) {
+  if (item.state === 'resolved') return '已解除';
+  if (item.rule_id === 'snmp_common_default_read_access' && item.data_source === 'live'
+      && item.evidence?.common_default_credential === true) return '配置风险';
+  if (item.rule_id?.startsWith('tcp_port_scan_')) return '探测记录';
+  return '待核实';
 }
 function renderRecord(item) {
+  const label = isEvent ? eventLabel(item) : riskLabel(item);
   document.title = `${label} #${recordId} · 第 2 组网络管理`;
   $('detail-title').textContent = `${label} #${recordId}`;
-  $('detail-subtitle').textContent = `${item.device_id} · ${named(item.type || item.rule_id)}`;
+  $('detail-subtitle').textContent = `${item.device_id} · ${named(isEvent ? item.type : item.rule_id)}`;
   const entries = [
     ['记录编号', `#${recordId}`], ['设备', item.device_id], ['数据来源', named(item.data_source)],
-    [isEvent ? '告警类型' : '风险规则', named(item.type || item.rule_id)],
-    ['当前状态', named(item.state)], ['首次发现', time(item.first_seen)], ['最近观测', time(item.last_seen)],
+    [isEvent ? '观测类型' : '风险规则', named(isEvent ? item.type : item.rule_id)],
+    ['当前判定', label], ['首次发现', time(item.first_seen)], ['最近观测', time(item.last_seen)],
     [isEvent ? '恢复时间' : '解除时间', time(item.recovered_at || item.resolved_at)],
   ];
-  if (isEvent) entries.push(['接口', item.interface_id], ['当前接口名称', item.interface_context?.description],
-    ['接口信息采样时间', time(item.interface_context?.sampled_at)], ['业务影响', item.impact_note || '需结合实际业务确认'], ['关联证据数', item.evidence_count],
-    ['确认情况', item.acknowledged_at ? '已确认' : '待确认'], ['确认时间', time(item.acknowledged_at)]);
-  else entries.push(['风险级别', named(item.level)],
-    ['确认情况', item.state === 'acknowledged' ? '已确认（见下方状态时间线）' : named(item.state)]);
+  if (isEvent) {
+    entries.push(['判定依据', item.alarm_reason || '详见关联样本']);
+    if (item.interface_id) entries.push(['接口', item.interface_id], ['当前接口名称', item.interface_context?.description],
+      ['接口信息采样时间', time(item.interface_context?.sampled_at)], ['业务影响', item.impact_note || '需结合实际业务确认']);
+    entries.push(['关联证据数', item.evidence_count],
+      ['知悉状态', item.acknowledged_at ? '已知悉' : '未标记'], ['知悉时间', time(item.acknowledged_at)]);
+  } else entries.push(['处理状态', item.state === 'acknowledged' ? '已知悉，尚未解除' : named(item.state)]);
   fields($('detail-fields'), entries);
   for (const id of ['detail-overview','detail-evidence-panel','detail-manage']) $(id).hidden = false;
   $('detail-events').hidden = isEvent;
+  const riskNotes = {
+    '配置风险':'DEV 曾用常见默认凭据成功读取管理信息。请核对 SNMP 访问策略，实际影响取决于访问范围。',
+    '探测记录':'监听点观测到了端口探测。仅凭这条记录无法确认攻击来源或入侵结果。',
+    '待核实':'请结合下方证据核实风险。确认知悉只表示已查看，系统会另行记录解除时间。',
+    '已解除':'该记录已解除。下方保留最近一次保存的证据和状态时间线。',
+  };
   $('detail-notice').textContent = isEvent
-    ? '证据是关联的历史观测，不会在打开详情时重新探测设备；确认不会将故障标记为恢复。'
-    : '此页显示这条风险最近一次保存的证据；风险提示不等于已经确认漏洞或攻击。确认和解除都会留下带写入方标识的事件。';
+    ? '下方展示已保存的采样证据。确认只标记为已知悉，不会改变系统判定。'
+    : riskNotes[label];
   if (!isEvent) {
     renderTimeline(item.events);
     $('risk-evidence').hidden = false;
@@ -192,7 +212,10 @@ async function loadDetail() {
   ++evidenceRequest;
   record = null; updateAck();
   $('detail-refresh').disabled = true;
-  $('detail-notice').textContent = '正在读取告警信息…';
+  document.title = '记录详情 · 第 2 组网络管理';
+  $('detail-title').textContent = '记录详情';
+  $('detail-subtitle').textContent = `#${recordId}`;
+  $('detail-notice').textContent = '正在读取记录…';
   for (const id of ['detail-overview','detail-events','detail-evidence-panel','detail-manage']) $(id).hidden = true;
   try {
     const item = await request(`${kind}/${recordId}`);
@@ -240,5 +263,5 @@ if (route) {
   loadDetail();
 } else {
   $('detail-refresh').disabled = true;
-  $('detail-notice').textContent = '告警地址无效，请返回主页选择一条记录。';
+  $('detail-notice').textContent = '记录地址无效，请返回主页选择一条记录。';
 }

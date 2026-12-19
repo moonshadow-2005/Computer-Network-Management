@@ -41,28 +41,32 @@ def test_risks_acknowledgement_port_failure_and_recovery(tmp_path):
  d=database(tmp_path);ping(d);inventory(d)
  assert node(d)['health']['state']=='healthy' and branch(d)['health']['state']=='healthy'
  with d.connect() as c:c.execute("INSERT INTO risks(device_id,rule_id,level,state,first_seen,last_seen,evidence,data_source) VALUES ('r-0-1','test','warning','acknowledged',?,?,'{}','live')",(ts(),ts()))
- assert node(d)['health']['state']=='warning' and branch(d)['health']['state']=='healthy'
+ assert node(d)['health']['state']=='healthy' and branch(d)['health']['state']=='healthy'
+ assert node(d)['health']['risks'][0]['state']=='acknowledged'
  inventory(d,oper='down')
  for off in [-40,-20,0]:event=record_interface_status(d,'r-0-1:3','r-0-1',ts(off),'up','down','ok',3)
  acknowledge_event(d,event['active_event_id'])
  assert node(d)['health']['state']=='warning' and branch(d)['health']['state']=='critical'
  inventory(d);record_interface_status(d,'r-0-1:3','r-0-1',ts(),'up','up','ok',3)
- assert branch(d)['health']['state']=='healthy' and node(d)['health']['state']=='warning'
+ assert branch(d)['health']['state']=='healthy' and node(d)['health']['state']=='healthy'
 
 def test_red_requires_three_recent_losses_without_snmp_contradiction(tmp_path):
  d=database(tmp_path);ping(d,loss=100,seconds=-40)
- assert node(d)['health']['state']=='warning'
+ assert node(d)['health']['state']=='unknown'
  for off in [-20,0]:ping(d,loss=100,seconds=off)
  assert node(d)['health']['state']=='critical'
- inventory(d);assert node(d)['health']['state']=='warning'
- store_inventory(d,'r-0-1',ts(),[],'unavailable');assert node(d)['health']['state']=='critical'
+ inventory(d);assert node(d)['health']['state']=='healthy'
+ store_inventory(d,'r-0-1',ts(),[],'unavailable');assert node(d)['health']['state']=='unknown'
+ # The absence of an address table does not contradict a fresh SNMP interface response.
+ with d.connect() as c:c.execute("UPDATE interfaces SET query_status='unavailable'")
+ assert node(d)['health']['state']=='critical'
  with d.connect() as c:c.execute("UPDATE ping_samples SET data_source='sample'")
  assert node(d)['health']['state']=='unknown'
 
 def test_failed_inventory_does_not_resurrect_green_links(tmp_path):
  d=database(tmp_path);ping(d);inventory(d);assert branch(d)['health']['state']=='healthy'
  store_inventory(d,'r-0-1',ts(),[],'unavailable')
- assert branch(d)['health']['state']=='unknown' and node(d)['health']['state']=='warning'
+ assert branch(d)['health']['state']=='unknown' and node(d)['health']['state']=='healthy'
 
 def test_ten_router_collection_is_bounded_and_test_roles_survive(tmp_path,monkeypatch):
  d=database(tmp_path);s=CollectorService(d,replace(Settings(),enable_live=True,snmp_community='test'))

@@ -3,96 +3,108 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#12304c">
+  <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.6.1">
-  <script defer src="/static/auth.js?v=0.6.1"></script>
-  <script defer src="/static/topology.js?v=0.6.1"></script>
-  <script defer src="/static/app.js?v=0.6.1"></script>
-  <script defer src="/static/views.js?v=0.6.1"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.6.2">
+  <script defer src="/static/auth.js?v=0.6.2"></script>
+  <script defer src="/static/topology.js?v=0.6.2"></script>
+  <script defer src="/static/app.js?v=0.6.2"></script>
+  <script defer src="/static/views.js?v=0.6.2"></script>
 </head>
-<body>
-  <header>
-    <div class="head-inner">
-      <div><p class="eyebrow">课程设计 · 第 2 组</p><h1>实验网络管理系统</h1>
-        <p class="subtitle">故障 · 配置 · 性能 · 计费 · 安全</p></div>
-      <div class="header-actions"><span id="auth-status" class="chip">检查管理授权…</span><a class="back-link" href="#operations">管理与连接</a><span id="health" class="chip">检查运行状态…</span><button id="refresh">刷新数据</button></div>
+<body class="console">
+  <header class="app-bar">
+    <div class="bar-inner">
+      <a class="brand" href="#overview"><svg viewBox="0 0 38 38" aria-hidden="true"><rect width="38" height="38" rx="11" fill="#5955dc"/><path d="M10 24 19 10l9 14z" fill="none" stroke="white" stroke-width="2.1"/><g fill="#fff" stroke="#5955dc" stroke-width="1.8"><circle cx="10" cy="24" r="5"/><circle cx="19" cy="10" r="5"/><circle cx="28" cy="24" r="5"/></g></svg><h1>实验网络管理</h1><span>第 2 组</span></a>
+      <nav aria-label="管理功能"><a href="#overview"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>概览</a><a href="#fault"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 15V9a7 7 0 0 1 14 0v6l2 3H3z M10 21h4"/></svg>故障</a><a href="#config"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3z M3 14h18v6H3z M6 7h1 M6 17h1"/></svg>配置</a><a href="#performance"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l4-9 3 18 3-9h5"/></svg>性能</a><a href="#accounting"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v18l-4-2-4 2-4-2-4 2z M8 8h8 M8 12h5"/></svg>计费</a><a href="#security"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 6v6q-1 6-9 10-8-4-9-10V6z M8 12l3 3 5-6"/></svg>安全</a><a href="#operations"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3z M7 9l3 3-3 3 M13 15h4"/></svg>运行</a></nav>
+      <div class="header-actions"><span id="health" class="chip">连接中…</span><a id="auth-status" class="chip" href="#operations" title="管理与连接">检查授权…</a></div>
     </div>
   </header>
   <main>
-    <div id="notice" class="notice">正在读取数据。初始设备清单来自课程文档；实际采样会单独标明来源和时间。</div>
-    <section class="summary" aria-label="概览">
-      <div class="card"><span>机器节点（归并后）</span><strong id="count-devices">—</strong></div>
-      <div class="card"><span>接口</span><strong id="count-interfaces">—</strong></div>
-      <div class="card"><span>活跃故障</span><strong id="count-events">—</strong></div>
-      <div class="card"><span>待处理风险（未确认）</span><strong id="count-risks">—</strong></div>
-    </section>
-    <nav aria-label="管理功能">
-      <a href="#overview">概览</a><a href="#fault">故障</a><a href="#config">配置</a><a href="#performance">性能</a>
-      <a href="#accounting">计费</a><a href="#security">安全</a><a href="#operations">运行</a>
-    </nav>
-    <div class="view-toolbar"><span id="view-updated" role="status">正在更新视图…</span><label><input id="auto-refresh" type="checkbox" checked>每 30 秒刷新显示</label></div>
-    <section id="view-overview" class="panel">
-      <div class="section-head"><h2>网络概览</h2><p>查看已有实验网络的运行情况。先判断能否访问，再看接口和安全提醒。</p></div>
-      <p id="latest-collection" class="notice">正在读取最近采集轮次…</p>
-      <details class="getting-started">
-        <summary>第一次使用？一分钟看懂这个页面</summary>
-        <div class="quick-guide">
-          <div><strong>① 看是否可达</strong><p>下方先汇总机器是否有响应。黄色通常是接口或安全提醒，不等于机器掉线。</p></div>
-          <div><strong>② 点机器或连线</strong><p>圆点是一台逻辑机器，横条是共享子网。点选后查看原因和采样时间；手机可切换“机器列表”。</p></div>
-          <div><strong>③ 顺着证据排查</strong><p>在详情中进入故障或风险记录。确认表示“已知晓”，系统观察到恢复才会解除。</p></div>
-        </div>
-        <p class="footer-note">我们管理和观测课程已有网络。连线来自接口地址与掩码，不表示两台机器之间正在传输流量；测速请进入“性能”。</p>
-      </details>
-      <section class="machine-map" aria-label="机器状态拓扑">
-        <div class="section-head"><h3>网络状态图</h3><p id="machine-summary" role="status">正在读取机器与接口状态…</p></div>
-        <div id="network-pulse" class="network-pulse" aria-label="可达性与提醒概览"></div>
-        <p id="network-next-step" class="next-step" role="status"></p>
-        <div class="topology-controls">
-          <label>查找机器 <input id="topology-search" type="search" placeholder="名称、IP 或测试角色" autocomplete="off"></label>
-          <button id="topology-search-clear" type="button" class="secondary">清除搜索</button>
-          <label><input id="topology-alerts-only" type="checkbox">突出异常与未知</label>
-          <div id="topology-map-tools" class="topology-buttons"><button id="topology-fit" type="button" class="secondary">适应全图</button><button id="topology-zoom-out" type="button" aria-label="缩小拓扑">−</button><button id="topology-zoom-in" type="button" aria-label="放大拓扑">＋</button><button id="topology-reset" type="button">重置视图</button></div>
-        </div>
-        <div class="topology-view-switch" role="group" aria-label="展示方式"><button id="topology-view-map" type="button" aria-pressed="true">网络图</button><button id="topology-view-list" type="button" aria-pressed="false">机器列表</button><span>列表按故障、未知、告警、正常排列</span></div>
-        <div class="topology-legend"><span class="healthy">✓ 正常</span><span class="warning">! 告警</span><span class="critical">× 故障</span><span class="unknown">? 未知 / 过期</span></div>
-        <p id="topology-search-note" class="footer-note" role="status"></p>
-        <div class="topology-layout"><div><div id="machine-topology" class="machine-diagram"></div><div id="machine-list" class="machine-list" hidden></div></div><aside id="machine-detail" class="machine-detail" aria-live="polite"></aside></div>
-        <p class="footer-note">线条表示接口子网关系，横条表示共享子网，均不是已验证的物理线缆。机器红色表示持续不可达；接口异常或安全风险使机器变黄。超过 180 秒的观测不显示为正常。</p>
-      </section>
-      <div class="dash-grid">
-        <article class="dash-card dash-status">
-          <h3>运行状态</h3>
-          <dl class="dash-facts" id="dash-status"><div><dt>采集模式</dt><dd>正在读取…</dd></div></dl>
-        </article>
-        <article class="dash-card">
-          <h3>最近告警 <a class="dash-more" href="#fault">全部</a></h3>
-          <div class="dash-list" id="dash-events"><p class="dash-empty">正在读取告警…</p></div>
-        </article>
-        <article class="dash-card">
-          <h3>未解除风险 <a class="dash-more" href="#security">全部</a></h3>
-          <div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div>
-        </article>
+    <div class="view-toolbar">
+      <h2 id="page-title">网络概览</h2>
+      <div class="toolbar-actions">
+        <span id="view-updated" role="status">正在读取…</span>
+        <label class="auto"><input id="auto-refresh" type="checkbox" checked><span class="toggle"></span>自动刷新 <span>30s</span></label>
+        <button id="refresh"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6 M4 20v-6h6 M20 10a8 8 0 0 0-15-2 M4 14a8 8 0 0 0 15 2"/></svg>刷新</button>
       </div>
-      <p id="risk-count-note" class="footer-note"></p>
-      <nav class="quick-links" aria-label="模块快捷入口">
-        <a href="#fault">故障管理</a>
-        <a href="#config">配置管理</a>
-        <a href="#performance">性能管理</a>
-        <a href="#accounting">计费管理</a>
-        <a href="#security">安全管理</a>
-        <a href="#operations">运行与采集</a>
-      </nav>
-      <p class="footer-note">活跃故障是尚未恢复的规则事件，不等于业务中断数量。接口状态异常须结合接口用途、主机连通性和时间判断；确认告警不会使它恢复。此处只列最近 5 条，完整记录在对应模块。</p>
+    </div>
+    <div id="notice" class="notice" role="status">正在读取设备与接口…</div>
+    <section id="view-overview" class="panel">
+      <section class="summary" aria-label="网络概览" id="network-pulse">
+        <a class="metric nodes" href="#config/devices">
+          <span class="metric-symbol"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3z M3 14h18v6H3z M6 7h1 M6 17h1"/></svg></span><span>在线节点</span>
+          <div><strong id="online-count">—</strong><span> / <b id="count-devices">—</b></span></div>
+          <small id="node-note">等待连通性数据</small><div id="node-meter" class="meter" aria-hidden="true"></div>
+        </a>
+        <a class="metric links" href="#config/topology">
+          <span class="metric-symbol"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></svg></span><span>正常连接</span>
+          <div><strong id="link-count">—</strong><span> / <b id="link-total">—</b></span></div>
+          <small>已登记 <b id="count-interfaces">—</b> 个接口</small><div id="link-meter" class="meter" aria-hidden="true"></div>
+        </a>
+        <a class="metric faults" href="#fault">
+          <span class="metric-symbol"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 15V9a7 7 0 0 1 14 0v6l2 3H3z M10 21h4"/></svg></span><span>故障告警</span>
+          <div><strong id="count-events">—</strong></div>
+          <small id="alarm-note">正在核对近期证据</small><span id="alarm-status" class="metric-status"></span>
+        </a>
+        <a class="metric risks" href="#security">
+          <span class="metric-symbol"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 6v6q-1 6-9 10-8-4-9-10V6z M8 12l3 3 5-6"/></svg></span><span>安全跟进</span>
+          <div><strong id="count-risks">—</strong></div>
+          <small id="risk-summary">配置风险与探测记录</small><span class="metric-link">查看明细 ↗</span>
+        </a>
+      </section>
+      <section class="machine-map" aria-label="网络状态图">
+        <div class="topology-controls">
+          <h3>网络状态图</h3>
+          <span id="machine-summary" class="sr-only" role="status">正在读取状态…</span>
+          <div class="search-box"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg><input id="topology-search" type="search" aria-label="查找机器" placeholder="搜索节点或 IP" autocomplete="off"><button id="topology-search-clear" type="button" aria-label="清除搜索" hidden>×</button></div>
+          <label class="highlight"><input id="topology-alerts-only" type="checkbox">突出异常与未知</label>
+          <div class="topology-view-switch" role="group" aria-label="展示方式"><button id="topology-view-map" type="button" aria-pressed="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2h6v6H9z M2 16h6v6H2z M16 16h6v6h-6z M12 8v4 M5 16v-4h14v4"/></svg>拓扑</button><button id="topology-view-list" type="button" aria-pressed="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h13 M8 12h13 M8 19h13 M3 5h.5 M3 12h.5 M3 19h.5"/></svg>列表</button></div>
+          <button id="topology-expand" class="icon-button" type="button" title="展开状态图" aria-label="展开状态图" aria-pressed="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6 M14 4h6v6 M20 14v6h-6 M10 20H4v-6 M8 16l8-8"/></svg></button>
+        </div>
+        <p id="topology-search-note" role="status" hidden></p>
+        <div class="topology-layout">
+          <div class="canvas">
+            <div class="canvas-bar">
+              <div class="topology-legend"><span class="healthy">正常</span><span class="warning">接口异常</span><span class="critical">故障</span><span class="unknown">未知</span></div>
+              <div id="topology-map-tools" class="topology-buttons">
+                <button id="topology-zoom-out" type="button" aria-label="缩小拓扑">−</button>
+                <button id="topology-fit" type="button" aria-label="适应全图" title="适应全图">100%</button>
+                <button id="topology-zoom-in" type="button" aria-label="放大拓扑">＋</button>
+                <button id="topology-reset" type="button" aria-label="重置视图" title="重置视图"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6 M3 11a9 9 0 1 1 2 7"/></svg></button>
+              </div>
+            </div>
+            <div id="machine-topology" class="machine-diagram"><p class="loading">正在加载网络状态图…</p></div>
+            <div id="machine-list" class="machine-list" hidden></div>
+            <div class="canvas-caption"><span>连线表示接口子网关系，点击查看依据</span><span id="latest-collection">正在读取采集记录…</span></div>
+          </div>
+          <aside id="machine-detail" class="machine-detail" aria-live="polite"></aside>
+        </div>
+      </section>
+      <p id="network-next-step" class="next-step" role="status" hidden></p>
+      <div class="dash-grid">
+        <article class="dash-card"><h3>当前故障 <a class="dash-more" href="#fault">全部记录 →</a></h3><div class="dash-list" id="dash-events"><p class="dash-empty">正在核对告警…</p></div></article>
+        <article class="dash-card"><h3>安全跟进 <a class="dash-more" href="#security">安全管理 →</a></h3><div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div><p id="risk-count-note" class="footer-note"></p></article>
+        <article class="dash-card dash-status"><h3>运行状态 <a class="dash-more" href="#operations">运行记录 →</a></h3><dl class="dash-facts" id="dash-status"></dl></article>
+      </div>
+      <details class="getting-started"><summary>如何理解网络状态？</summary>
+        <div class="quick-guide">
+          <div><strong>节点与连线</strong><p>一个节点代表一台逻辑机器。共享子网用横线连接，接口状态不能说明是否有流量。</p></div>
+          <div><strong>故障判定</strong><p>持续不可达或在用接口连续异常才告警。未核实的接口记录保留在故障页。超过 180 秒的样本不作为当前依据。</p></div>
+          <div><strong>安全与可用性</strong><p>配置风险或探测记录由安全页单独跟进。确认知悉仅记录已阅读，系统根据后续采样判断是否恢复。</p></div>
+        </div>
+      </details>
     </section>
     <section id="view-fault" class="panel" hidden>
-      <div class="section-head"><h2>故障管理</h2><p>连续 3 次完整丢包，或接口连续 3 次管理开启但运行关闭，会形成对应告警；查询失败保持未知。虚拟网桥等接口的业务用途与影响需另行确认。</p></div>
+      <div class="section-head"><h2>故障管理</h2><p>只对有近期连续证据的故障告警。点击记录可以核对原始样本，确认知悉不会清除故障。</p></div>
       <div class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
       <p id="fault-filter-summary" class="footer-note" role="status">正在读取故障与连通性历史…</p>
-      <h3>告警、确认与恢复</h3>
-      <p class="footer-note">此处只显示证据摘要；点击“查看详情”查看时间、完整证据与原始样本。已连接本机管理员时可直接确认；其他连接请在“运行与采集”填写令牌。确认与恢复分别记录。</p>
+      <h3>当前故障 <span id="confirmed-total" class="total"></span></h3>
       <div id="events" class="table-wrap"></div>
+      <details id="observation-panel"><summary>观察记录 <span id="observation-total" class="total"></span></summary>
+        <p class="footer-note">这里保留无课程网段关联的虚拟接口和证据不足的记录。未计入当前告警。</p>
+        <div id="event-observations" class="table-wrap"></div></details>
+      <details><summary>恢复历史 <span id="history-total" class="total"></span></summary><div id="event-history" class="table-wrap"></div></details>
       <details><summary>最近的连通性样本</summary><div id="ping" class="table-wrap"></div></details>
       <h3>诊断依据与排查建议</h3>
       <p class="footer-note">只列出本轮取得诊断样本的设备；历史数据与未确认根因会单独说明。没有样本的设备收在下方折叠项里，不代表设备正常。</p>
@@ -204,6 +216,7 @@
       <div class="section-head"><h2>安全管理</h2><p>先看风险线索与状态变化，再看扫描记录和端口检查。风险记录只是观测线索，不代表已验证漏洞或入侵。</p></div>
       <div class="reading-tip"><strong>先看范围，再看结论。</strong> 被动监听是在观察有没有来源持续探测 DEV；主动端口检查是我们检查指定服务。风险记录是排查线索，不能直接认定已经被入侵。</div>
       <h3>风险记录</h3>
+      <div id="risk-groups" class="risk-groups"></div>
       <div class="form-row">
         <label>状态 <select id="risk-filter-state"><option value="">全部（含已解除）</option><option value="open">待处理</option><option value="acknowledged">已确认</option><option value="resolved">已解除</option></select></label>
         <label>设备 <select id="risk-filter-device"><option value="">全部设备</option></select></label>

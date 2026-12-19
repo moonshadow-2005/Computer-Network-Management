@@ -5,6 +5,7 @@ import ipaddress
 from datetime import datetime
 
 from app.core.db import Database, utc_now
+from app.modules.alarm_status import AlarmSnapshot
 
 
 def _distance(a: str, b: str) -> float:
@@ -13,14 +14,16 @@ def _distance(a: str, b: str) -> float:
 
 
 def diagnose(database: Database, device_id: str | None = None) -> dict:
-    devices = database.rows("SELECT * FROM devices WHERE (? IS NULL OR device_id=?) ORDER BY device_id",
-                            (device_id, device_id))
+    alarms = AlarmSnapshot(database)
+    by_target = {(event["device_id"], event["type"], event["interface_id"]): event
+                 for event in alarms.events}
     items = []
-    for device in devices:
+    for key, device in alarms.devices.items():
+        if device_id is not None and key != device_id:
+            continue
         findings = []
-        ping = database.row("SELECT * FROM ping_samples WHERE device_id=? ORDER BY sampled_at DESC,sample_id DESC LIMIT 1",
-                            (device["device_id"],))
-        interfaces = database.rows("SELECT * FROM interfaces WHERE device_id=?", (device["device_id"],))
+        ping = next(iter(alarms.pings[key]), None)
+        interfaces = (i for i in alarms.interfaces.values() if i["device_id"] == key)
         if ping:
             evidence = {"ping_sample_id": ping["sample_id"], "sampled_at": ping["sampled_at"],
                         "data_source": ping["data_source"]}
@@ -29,21 +32,15 @@ def diagnose(database: Database, device_id: str | None = None) -> dict:
                     "summary":"ping 测量未能确认连通性", "next_steps":["检查测量工具、命令错误与 DEV 路由；保留未知状态"]})
             elif ping["loss_pct"] == 100:
                 related = []
-                rows = database.rows("""SELECT a.*,i.admin_status,i.oper_status,i.query_status,
-                    i.sampled_at AS status_at,i.data_source AS status_source FROM interface_addresses a
-                    JOIN interfaces i ON i.interface_id=a.interface_id
-                    JOIN network_discoveries d ON d.discovery_id=a.discovery_id
-                    WHERE d.query_status='ok' AND d.discovery_id=(SELECT n.discovery_id
-                      FROM network_discoveries n WHERE n.device_id=d.device_id
-                      ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)""")
-                for row in rows:
-                    if (row["data_source"] == row["status_source"] == ping["data_source"] and
-                        row["query_status"] == "ok" and row["admin_status"] == "up" and row["oper_status"] == "down"
+                for row in (a for rows in alarms.addresses.values() for a in rows):
+                    iface = alarms.interfaces.get(row["interface_id"])
+                    if (iface and row["data_source"] == iface["data_source"] == ping["data_source"] and
+                        iface["query_status"] == "ok" and iface["admin_status"] == "up" and iface["oper_status"] == "down"
                         and _distance(row["sampled_at"], ping["sampled_at"]) <= 60
-                        and _distance(row["status_at"], ping["sampled_at"]) <= 60
+                        and _distance(iface["sampled_at"], ping["sampled_at"]) <= 60
                         and ipaddress.IPv4Address(ping["target"]) in ipaddress.IPv4Network(row["network"])):
                         related.append({"interface_id":row["interface_id"], "address_id":row["address_id"]})
-                findings.append({"code":"ping_unreachable", "level":"warning", **evidence,
+                findings.append({"code":"ping_unreachable", "level":"info", **evidence,
                     "summary":"本次 ping 全部丢包；可能涉及目标状态、路径或 ICMP 策略",
                     "related_down_interfaces":related, "root_cause_confirmed":False,
                     "next_steps":["核对同网段接口及目标状态", "逐段检查路由/可达性；与相近时刻样本交叉验证"]})
@@ -53,10 +50,17 @@ def diagnose(database: Database, device_id: str | None = None) -> dict:
                     "next_steps":["结合连续采样判断持续性，ICMP 结果不覆盖所有应用服务"]})
         for interface in interfaces:
             if interface["query_status"] == "ok" and interface["admin_status"] == "up" and interface["oper_status"] == "down":
-                findings.append({"code":"interface_oper_down", "level":"warning",
+                findings.append({"code":"interface_oper_down", "level":"info",
                     "interface_id":interface["interface_id"], "sampled_at":interface["sampled_at"],
                     "data_source":interface["data_source"], "summary":"接口期望启用，但运行状态为 down",
                     "root_cause_confirmed":False, "next_steps":["检查接口、对端及连接状态，并核对连续异常次数"]})
+        for finding in findings:
+            event = by_target.get((key, finding["code"], finding.get("interface_id")))
+            if event:
+                finding["level"] = "warning" if event["alarm_state"] == "confirmed" else "info"
+                finding["alarm_state"] = event["alarm_state"]
+                finding["alarm_reason"] = event["alarm_reason"]
+                finding["summary"] = event["alarm_reason"]
         times = [x["sampled_at"] for x in findings if x.get("sampled_at")]
         latest = max(times) if times else None
         items.append({"device_id":device["device_id"], "address":device["address"],
