@@ -5,6 +5,7 @@ import asyncio
 import json
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 from app.modules import assistant
 from app.modules.assistant_provider import ProviderError
@@ -46,6 +47,24 @@ async def _read(app, path):
     return json.loads(parts)["data"]
 
 
+async def _frames(stream, ready):
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(ready.wait(), assistant.HEARTBEAT_SECONDS)
+            except asyncio.TimeoutError:
+                yield assistant.HEARTBEAT
+                continue
+            ready.clear()
+            payload, finished = stream.take()
+            if payload:
+                yield payload
+            if finished:
+                return
+    finally:
+        stream.close()
+
+
 def register_assistant(app, require_admin, reply):
     @app.post("/api/v1/assistant/status", dependencies=[Depends(require_admin)])
     @app.post("/api/v1/assistant/test", dependencies=[Depends(require_admin)])
@@ -66,8 +85,18 @@ def register_assistant(app, require_admin, reply):
             return future.result(timeout=20)
 
         try:
+            stream = None
+            if assistant.wants_stream(operation, request.headers.get("accept", "")):
+                ready = asyncio.Event()
+                stream = assistant.AssistantStream(lambda: loop.call_soon_threadsafe(ready.set))
             task = assistant.submit(operation, bytes(raw), read,
-                                    admin_token=request.headers.get("x-admin-token", ""))
+                                    admin_token=request.headers.get("x-admin-token", ""), stream=stream)
+            if stream is not None:
+                # Keep each event visible immediately even when the browser accepts gzip.
+                return StreamingResponse(_frames(stream, ready), media_type=assistant.STREAM_TYPE,
+                                         headers={"Cache-Control": "no-store, no-transform",
+                                                  "Content-Encoding": "identity",
+                                                  "X-Accel-Buffering": "no", "Vary": "Accept"})
             return reply(await asyncio.wrap_future(task), data_source="none")
         except ProviderError as error:
             raise HTTPException(error.status,str(error)) from None

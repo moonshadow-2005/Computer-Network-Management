@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import re
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from app.modules import assistant_provider as provider
-from app.modules.assistant_provider import ProviderError
+from app.modules.assistant_provider import ProviderError, SECRET_PATTERN
 from app.modules.assistant_tools import evidence_summary, run_tool, tool_names, validate_target
 
 VERSIONS = ("1017", "1214")
@@ -44,10 +44,6 @@ READS = frozenset((
     "/ping-samples", "/metrics", "/tasks", "/traffic", "/traffic/pairs",
     "/security/scan-status", "/security/scan-windows", "/risks", "/collector-runs",
 ))
-_SECRET = re.compile(
-    r"(?i)(?:sk-|nms2_|ghp_|github_pat_)[A-Za-z0-9_./+=-]{6,}|Bearer\s+\S+|"
-    r"-----BEGIN [^-\n]*PRIVATE KEY|(?:api[_ -]?key|密码|口令|令牌|密钥|password|community)\s*[:=：]\s*\S+"
-)
 _PRIVATE = re.compile(
     r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?<!\d)(?:\+?86[ -]?)?1[3-9](?:[ -]?\d){9}(?!\d)|"
     r"(?<!\d)(?:\d[ -]?){14,18}[\dXx](?!\d)|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|"
@@ -84,7 +80,7 @@ def _text(value, limit=3000):
 
 def _clean(value, key):
     text = _text(value)
-    if _SECRET.search(text) or key in text:
+    if SECRET_PATTERN.search(text) or key in text:
         _bad("检测到疑似凭证，请移除后再提问。")
     return _PRIVATE.sub("[已隐藏]", text)
 
@@ -200,13 +196,100 @@ def permitted_read(route):
     return route in READS or bool(re.fullmatch(r"/(?:events|risks)/[1-9][0-9]{0,11}", route))
 
 
-def _execute(operation, body, read, profile):
-    endpoint, key, model = _connection(body,profile)
-    def call(messages):
-        return provider.complete(endpoint,key,model,messages)
+STREAM_TYPE = "application/x-ndjson"
+HEARTBEAT_SECONDS = 8
+HEARTBEAT = b'{"type":"heartbeat"}\n'
+
+
+def wants_stream(operation, accept):
+    return operation in ("ask", "test") and any(
+        item.strip().lower() == STREAM_TYPE for item in accept.split(",")
+    )
+
+
+class AssistantStream:
+    """One worker, one HTTP consumer. Wake the consumer without an extra pool."""
+
+    def __init__(self, notify):
+        self._notify = notify
+        self._lock = threading.Lock()
+        self._pending = bytearray()
+        self._finished = False
+        self._closed = False
+        self._slow = False
+
+    def send(self, event):
+        with self._lock:
+            if self._closed:
+                if event["type"] in ("done", "error"):
+                    return
+                raise CancelledError()
+            # A stalled browser must not hold an unbounded queue of token frames.
+            # The complete, validated answer always arrives in the final event.
+            if event["type"] == "delta":
+                if self._slow or len(self._pending) > 256 * 1024:
+                    self._slow = True
+                    return
+            wake = not self._pending
+            self._pending.extend(json.dumps(event, ensure_ascii=False, allow_nan=False,
+                                            separators=(",", ":")).encode("utf-8"))
+            self._pending.extend(b"\n")
+            self._finished = event["type"] in ("done", "error")
+        if wake:
+            try:
+                self._notify()
+            except RuntimeError:
+                self.close()  # The ASGI event loop shut down during a request.
+
+    def finish(self, future):
+        try:
+            self.send({"type": "done", "data": future.result()})
+        except ProviderError as error:
+            self.send({"type": "error", "message": str(error)})
+        except Exception:
+            self.send({"type": "error", "message": "助手暂时无法完成请求，请检查模型连接和监测数据。"})
+
+    def take(self):
+        with self._lock:
+            payload = bytes(self._pending)
+            self._pending.clear()
+            return payload, self._finished
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._pending.clear()
+
+
+def _execute(operation, body, read, profile, stream=None):
+    endpoint, key, model = _connection(body, profile)
+
+    def progress(stage, message, **details):
+        if stream is not None:
+            stream.send({"type": "progress", "stage": stage, "message": message, **details})
+
+    def waiting(reason):
+        if reason == "retry":
+            progress("retry", "模型服务正忙，正在重试")
+        elif reason == "fallback":
+            progress("fallback", "正在切换到兼容的响应方式")
+
+    def call(messages, *, answer=False):
+        if stream is None:
+            return provider.complete(endpoint, key, model, messages)
+        # The planner's response, the test message and model reasoning are private.
+        def on_text(text):
+            stream.send({"type": "delta", "text": text})
+
+        return provider.complete(endpoint, key, model, messages,
+                                 on_text=on_text if answer else None, on_wait=waiting)
+
+    progress("accepted", "已收到请求")
     if operation == "test":
-        call([{"role":"user","content":"只回复：就绪"}])
-        return {"connected":True, "model":model}
+        progress("testing", "正在验证模型连接")
+        call([{"role": "user", "content": "只回复：就绪"}])
+        return {"connected": True, "model": model}
+    progress("planning", "正在选择要查询的监测数据")
     question, turns, page = _context(body,key)
     scope = body.get("scope", "auto")
     review = _REVIEW.fullmatch(question)
@@ -233,8 +316,9 @@ def _execute(operation, body, read, profile):
             cache[path] = read(path)
         return cache[path]
     facts, evidence = {}, []
-    for name in plan:
+    for index, name in enumerate(plan, 1):
         title, href = PAGES[name]
+        progress("reading", f"正在读取{title}（{index}/{len(plan)}）", tool=name, title=title)
         try:
             result = run_tool(name, from_api, target, record_id=record_id)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -249,12 +333,16 @@ def _execute(operation, body, read, profile):
         evidence.append({"tool":name,"title":title,"href":href,
                          "time":datetime.now(timezone.utc).isoformat(timespec="seconds"),
                          "summary":evidence_summary(name,result)})
+        message = f"{title}有数据缺失" if result.get("unavailable") else f"已读取{title}"
+        progress("evidence", message, tool=name, title=title, summary=evidence[-1]["summary"],
+                 partial=bool(result.get("unavailable")))
     queried = datetime.fromisoformat(evidence[-1]["time"]).astimezone(timezone(timedelta(hours=8)))
     bundle = {"当前页面": page, "目标": target, "本轮只读证据": facts, "问题": question,
               "查询时间（北京时间）": queried.isoformat(timespec="seconds")}
+    progress("generating", "正在等待模型回答")
     answer = call([{"role":"system","content":_SYSTEM}, *turns,
-                   {"role":"user","content":json.dumps(bundle,ensure_ascii=False,allow_nan=False)}])
-    if _SECRET.search(answer) or key in answer:
+                   {"role":"user","content":json.dumps(bundle,ensure_ascii=False,allow_nan=False)}], answer=True)
+    if SECRET_PATTERN.search(answer) or key in answer:
         raise ProviderError(502,"模型输出含疑似敏感内容，已阻止显示。")
     return {"answer":answer, "model":model, "evidence":evidence, "actions":_actions(question,facts)}
 
@@ -265,7 +353,7 @@ def _release(_future):
         _active -= 1
 
 
-def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="") -> Future:
+def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="", stream=None) -> Future:
     global _active
     if operation not in OPERATIONS or len(raw)>MAX_BODY:
         _bad("请求路径或请求大小无效。")
@@ -298,9 +386,11 @@ def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="") ->
             raise ProviderError(429,"两路模型请求都在处理中，请等待其中一路完成后再试。")
         _active += 1
     try:
-        task = _pool.submit(_execute,operation,obj,read,profile)
+        task = _pool.submit(_execute, operation, obj, read, profile, stream)
     except Exception:
         _release(None)
         raise
     task.add_done_callback(_release)
+    if stream is not None:
+        task.add_done_callback(stream.finish)
     return task

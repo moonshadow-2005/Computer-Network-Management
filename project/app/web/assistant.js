@@ -45,7 +45,151 @@
     settings.open = false;
     body.scrollTop = 0;
   }
-  async function request(action, payload) {
+  // Only display events explicitly intended for the page. Partial text is
+  // transient, and never becomes a reply or a history entry without "done".
+  function startProgress(testing = false) {
+    const controller = new AbortController();
+    const start = performance.now();
+    const elapsed = () => (performance.now() - start) / 1000;
+    const card = node('div');
+    card.id = 'assistant-progress';
+    const head = node('div', '', 'assistant-progress-head');
+    const stage = node('strong', '正在发送');
+    stage.id = 'assistant-stage';
+    stage.setAttribute('role','status');
+    const clock = node('span', '已用 0 秒');
+    clock.id = 'assistant-elapsed';
+    clock.setAttribute('aria-hidden','true');
+    head.append(stage, clock);
+    const tools = node('div', '', 'assistant-tools');
+    const rows = new Map();
+    const draft = node('div');
+    draft.id = 'assistant-draft';
+    draft.setAttribute('aria-hidden','true');
+    card.append(head, tools, draft);
+    let stopped = false, firstText = true, streamText = null, scrollFrame = 0;
+    const stop = button('停止等待', 'assistant-stop');
+    stop.id = 'assistant-stop';
+    stop.title = '仅停止网页等待，后台请求仍可能占用并发名额';
+    stop.addEventListener('click', () => {
+      stopped = true;
+      stop.disabled = true;
+      controller.abort();
+    });
+    status();
+    el('send').hidden = true;
+    el('send').after(stop);
+    if (testing) form.prepend(card);
+    else {
+      messages.append(card);
+      body.scrollTop = body.scrollHeight;
+    }
+    const timer = setInterval(() => { clock.textContent = '已用 ' + Math.floor(elapsed()) + ' 秒'; }, 1000);
+    const log = node('ol');
+    function record(text) {
+      const item = node('li');
+      item.append(node('span',elapsed().toFixed(1) + ' 秒'),node('div',text));
+      log.append(item);
+    }
+    record('正在发送');
+
+    function tool(event) {
+      if (!event.tool || !event.title) return;
+      let row = rows.get(event.tool);
+      if (!row) {
+        row = node('div', '', 'assistant-tool');
+        row.append(node('strong',event.title),node('span'),node('small'));
+        rows.set(event.tool,row);
+        tools.append(row);
+      }
+      row.dataset.state = event.stage;
+      row.dataset.partial = String(event.partial === true);
+      row.children[1].textContent = event.stage === 'reading' ? '查询中' : event.partial ? '数据缺失' : '已查询';
+      row.children[2].textContent = event.summary || '';
+    }
+    function update(event) {
+      // Follow only if the reader was already at the bottom. Coalesce multiple
+      // deltas in one network chunk into a single layout update per frame.
+      if (!testing && !scrollFrame && body.scrollHeight - body.clientHeight - body.scrollTop < 36) {
+        const before = body.scrollTop;
+        scrollFrame = requestAnimationFrame(() => {
+          if (body.scrollTop >= before) body.scrollTop = body.scrollHeight;
+          scrollFrame = 0;
+        });
+      }
+      if (event.type === 'delta' && typeof event.text === 'string' && !testing) {
+        if (!event.text) return;
+        if (!streamText) {
+          streamText = document.createTextNode('');
+          draft.append(streamText);
+          stage.textContent = '正在生成回答';
+          if (firstText) record('收到首字，正在生成回答');
+          firstText = false;
+        }
+        streamText.appendData(event.text);
+      } else if (event.type === 'progress' && typeof event.message === 'string') {
+        card.dataset.stage = event.stage;
+        stage.textContent = event.message;
+        if (event.stage === 'retry' || event.stage === 'fallback') {
+          streamText = null;
+          draft.replaceChildren();
+        }
+        if (event.stage === 'reading' || event.stage === 'evidence') tool(event);
+        const title = event.title && !event.message.includes(event.title) ? ' · ' + event.title : '';
+        record(event.message + title + (event.summary ? ' · ' + event.summary : ''));
+      }
+    }
+    return {
+      controller, update,
+      get stopped() { return stopped; },
+      duration: () => elapsed().toFixed(1) + ' 秒',
+      trace() {
+        const detail = node('details', '', 'assistant-trace');
+        record('已收到完整回答');
+        detail.append(node('summary', '处理记录 · 用时 ' + this.duration()),log);
+        return detail;
+      },
+      dispose() {
+        clearInterval(timer);
+        if (scrollFrame) cancelAnimationFrame(scrollFrame);
+        card.remove();
+        stop.remove();
+        el('send').hidden = false;
+      }
+    };
+  }
+
+  async function readEvents(response, work) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8', {fatal:true});
+    const signal = work.controller.signal;
+    const cancel = () => reader.cancel().catch(() => {});
+    signal.addEventListener('abort', cancel, {once:true});
+    let pending = '';
+    try {
+      while (!signal.aborted) {
+        const {done, value} = await reader.read();
+        if (signal.aborted) break;
+        const lines = (pending + decoder.decode(value,{stream:!done})).split('\n');
+        pending = done ? '' : lines.pop();
+        if (pending.length > 1024 * 1024) throw new Error('助手响应过长，请缩短问题后重试。');
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const event = JSON.parse(line);
+          if (event.type === 'error') throw new Error(event.message || '请求失败，请稍后重试。');
+          if (event.type === 'done' && response.ok) return event.data;
+          if (response.ok && (event.type === 'progress' || event.type === 'delta')) work.update(event);
+        }
+        if (done) break;
+      }
+      throw new Error('助手连接已中断，未收到完整结果，请稍后重试。');
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      cancel();
+      reader.releaseLock();
+    }
+  }
+  async function request(action, payload, work) {
     await NmsAuth.ready;
     if (!NmsAuth.local && !token()) {
       const message = NmsAuth.available ? '本机授权失效，请重新连接。' : '请先在运行页填入网页管理令牌，再重新打开助手。';
@@ -56,21 +200,30 @@
     const options = await NmsAuth.prepare({
       method:'POST', headers:{'Content-Type':'application/json', 'X-Admin-Token':token()}
     }, path);
-    const controller = new AbortController();
+    const controller = work?.controller || new AbortController();
+    const streaming = work && typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
+    if (streaming) options.headers.Accept = 'application/x-ndjson';
     const timer = setTimeout(() => controller.abort(), action === 'status' ? 30000 : 360000);
     try {
+      if (controller.signal.aborted) throw new Error();
       const response = await fetch('/api/v1' + path, {
         ...options, mode:'same-origin', redirect:'error', cache:'no-store',
         signal:controller.signal, body:JSON.stringify(payload)
       });
-      const result = await response.json();
       if (response.status === 401) requireAdmin('网页管理授权未通过，请核对管理令牌。');
+      const type = response.headers?.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+      if (streaming && type === 'application/x-ndjson' && response.body?.getReader) {
+        return await readEvents(response, work);
+      }
+      const result = await response.json();
+      if (controller.signal.aborted) throw new Error();
       if (!response.ok || result.status !== 'ok') {
         const message = result.error?.message || '助手暂时不可用，请稍后重试。';
         throw new Error(message);
       }
       return result.data;
     } catch (error) {
+      if (work?.stopped) throw new Error('已停止等待，尚未完成的模型请求仍可能占用并发名额。');
       if (controller.signal.aborted) throw new Error('等待响应超时，请稍后重试。');
       if (error instanceof TypeError || error instanceof SyntaxError) throw new Error('无法连接助手，请检查网页服务和网络。');
       throw error;
@@ -178,18 +331,18 @@
     const config = readyConfig();
     if (!config) return;
     lock(true);
-    status('正在测试模型连接…');
+    const work = startProgress(true);
     try {
-      const result = await request('test', config);
+      const result = await request('test', config, work);
       if (!result?.connected) throw new Error('未能验证模型连接。');
       connection('已连接 · ' + version.value, 'connected');
-      status('连接成功，可使用 ' + result.model + ' 提问。');
+      status('连接成功，用时 ' + work.duration() + '。可使用 ' + result.model + ' 提问。');
       settings.open = false;
       question.focus();
     } catch (error) {
-      connection('测试失败', 'error');
-      status(error.message, true);
-    } finally { lock(false); }
+      connection(work.stopped ? '已停止等待' : '测试失败', work.stopped ? '' : 'error');
+      status(error.message, !work.stopped);
+    } finally { work.dispose(); lock(false); }
   });
 
   function selected(id) {
@@ -357,18 +510,17 @@
     });
     return value;
   }
-  function answer(data) {
+  function answer(data, trace) {
     const reply = node('article');
     const meta = node('div', '', 'assistant-meta');
     meta.append(node('strong','网管助手'),node('span',data.model));
-    reply.append(meta,answerText(data.answer));
+    reply.append(meta,trace,answerText(data.answer));
     if (data.evidence?.length) {
       reply.append(node('div','数据依据','assistant-sources'));
       for (const item of data.evidence) reply.append(evidenceCard(item));
     }
     for (const action of data.actions || []) appendAction(reply, action);
     messages.append(reply);
-    reply.scrollIntoView({block:'start'});
   }
   function chatPayload(config, text) {
     const payload = {...config, question:text, scope:el('scope').value, page:currentPage(), history:history.slice(-8)};
@@ -400,22 +552,24 @@
     el('welcome').hidden = true;
     const user = node('div',text,'assistant-user');
     messages.append(user);
-    body.scrollTop = body.scrollHeight;
     question.value = '';
-    status('正在核对监测数据并分析…');
+    const work = startProgress();
     try {
-      const data = await request('ask', chatPayload(config,text));
+      const data = await request('ask', chatPayload(config,text), work);
       if (!data?.answer) throw new Error('助手没有返回结论，请稍后重试。');
-      answer(data);
+      answer(data, work.trace());
       history.push({role:'user',content:text},{role:'assistant',content:data.answer.slice(0,3000)});
       if (history.length > 8) history.splice(0,2);
       connection('已连接 · ' + version.value, 'connected');
       status();
     } catch (error) {
       user.remove();
-      el('welcome').hidden = !messages.children.length;
       question.value = text;
-      status(error.message,true);
-    } finally { lock(false); }
+      status(error.message,!work.stopped);
+    } finally {
+      work.dispose();
+      el('welcome').hidden = !!messages.children.length;
+      lock(false);
+    }
   });
 })();

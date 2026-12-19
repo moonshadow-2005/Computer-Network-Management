@@ -213,3 +213,144 @@ def test_reject_incomplete_or_sensitive_content(monkeypatch, bad_data):
         invoke()
     assert exc.value.status == 502
     assert all(text not in str(exc.value) for text in (KEY, HOST, "sensitive", "private", "incomplete"))
+
+
+def stream_event(content=None, **fields):
+    data = {"choices": [{"delta": {"content": content, **fields}}]}
+    return ("data: " + json.dumps(data, ensure_ascii=False) + "\r\n\r\n").encode()
+
+
+def stream_call(pieces, waits=None):
+    return provider.complete(URL, KEY, "deepseek-flash", MESSAGES, on_text=pieces.append,
+                             on_wait=waits.append if waits is not None else None)
+
+
+def stream_server(monkeypatch, chunks):
+    conn = MagicMock()
+    reply = conn.getresponse.return_value
+    reply.status = 200
+    reply.length = 0
+    reply.read1.side_effect = chunks
+    monkeypatch.setattr(provider, "_PinnedHTTPS", lambda *a, **kw: conn)
+    return conn
+
+
+def test_stream_delivers_each_short_delta_before_next_read_and_done(monkeypatch):
+    pieces = []
+
+    def chunks():
+        yield b": keepalive\r\n\r\n" + stream_event(role="assistant", reasoning_content="hidden")
+        assert not pieces
+        yield stream_event(" 网络")
+        assert pieces == ["网络"]
+        yield stream_event("正常")
+        assert pieces == ["网络", "正常"]
+        yield stream_event("，时延 < 5 毫秒")
+        assert pieces == ["网络", "正常", "，时延 < 5 毫秒"]
+        yield b'data: {"choices":[]}\n\ndata: [DONE]\n\n' + stream_event("after termination")
+        yield b""
+
+    conn = stream_server(monkeypatch, chunks())
+    assert stream_call(pieces) == "".join(pieces) == "网络正常，时延 < 5 毫秒"
+    assert json.loads(conn.request.call_args.args[2]) == {
+        "messages": MESSAGES, "model": "deepseek-flash", "stream": True,
+    }
+    conn.close.assert_called_once()
+
+
+def test_stream_official_endpoint_can_disable_thinking(monkeypatch):
+    pieces = []
+    conn = stream_server(monkeypatch, [stream_event("网络正常"), b"data: [DONE]\n", b""])
+    assert provider.complete("https://api.deepseek.com", KEY, "deepseek-flash", MESSAGES,
+                             on_text=pieces.append) == "网络正常"
+    assert json.loads(conn.request.call_args.args[2]) == {
+        "messages": MESSAGES, "model": "deepseek-flash", "stream": True,
+        "thinking": {"type": "disabled"},
+    }
+    assert pieces == ["网络正常"]
+
+
+def test_stream_byte_fragments_and_nested_hidden_tags(monkeypatch):
+    pieces = []
+    text = "  <THINK flag='1'>secret<analysis>private</analysis></THINK>网络\n正常  "
+    data = b"".join(stream_event(ch, reasoning_content="sensitive") for ch in text)
+    data += stream_event([{"type": "reasoning", "text": "private"}, {"type": "text", "text": "！"}])
+    data += b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'
+    stream_server(monkeypatch, (data[i:i+1] for i in range(len(data)+1)))
+    assert stream_call(pieces) == "".join(pieces) == "网络\n正常  ！"
+
+
+@pytest.mark.parametrize("secret", [
+    KEY, HOST.upper(), URL, "sk-abcdef", "nms2_abcdef", "ghp_abcdef", "github_pat_abcdef",
+    "bEaReR abcdef", "-----BEGIN RSA PRIVATE KEY-----", "API_key = abcdef", "密码：abcdef",
+    "口令=abcdef", "令牌: abcdef", "密钥=abcdef", "password : abcdef", "community=abcdef",
+])
+def test_stream_split_credentials_are_never_released(monkeypatch, secret):
+    pieces = []
+    data = stream_event("检查") + b"".join(stream_event(ch) for ch in secret) + b"data: [DONE]\n"
+    stream_server(monkeypatch, [data, b""])
+    with pytest.raises(provider.ProviderError) as exc:
+        stream_call(pieces)
+    assert exc.value.status == 502
+    assert secret not in str(exc.value)
+    assert pieces == ["检查"]
+
+
+@pytest.mark.parametrize("unsafe", [
+    stream_event("<analysis>secret") + b"data: [DONE]\n",
+    stream_event("<analysis <bad>secret") + b"data: [DONE]\n",
+    stream_event("<think>secret</analysis>") + b"data: [DONE]\n",
+    stream_event("<reasoning_content>secret</reasoning_content>") + b"data: [DONE]\n",
+    stream_event(reasoning_content="secret") + b"data: [DONE]\n",
+    b'data: {"error":"secret"}\n',
+    b'data: {"choices":[{"delta":{"content":"secret"},"finish_reason":"length"}]}\n',
+    response([{"type": "text", "text": "正常"}, {"type": "text", "text": KEY}]),
+    response("正常<think>secret"),
+])
+def test_stream_bad_or_private_response_has_no_visible_text(monkeypatch, unsafe):
+    pieces = []
+    stream_server(monkeypatch, [unsafe, b""])
+    with pytest.raises(provider.ProviderError) as exc:
+        stream_call(pieces)
+    assert exc.value.status == 502 and "secret" not in str(exc.value)
+    assert not pieces
+
+
+@pytest.mark.parametrize("first", [200, 400, 406, 415, 422, 429])
+def test_stream_json_compatibility_and_wait_events(monkeypatch, first):
+    pieces, waits = [], []
+    replies = [(first, b"")] if first != 200 else []
+    body = response("<think>secret</think> API 文档可用 ")
+    post = MagicMock(side_effect=[*replies, (200, body)])
+    sleep = MagicMock()
+    monkeypatch.setattr(provider, "_post", post)
+    monkeypatch.setattr(provider.time, "sleep", sleep)
+    assert stream_call(pieces, waits) == "API 文档可用"
+    assert pieces == ["API 文档可用"]
+    assert post.call_count == (1 if first == 200 else 2)
+    assert post.call_args_list[0].args[2]["stream"] is True
+    if first == 429:
+        assert waits == ["retry"]
+        sleep.assert_called_once_with(1)
+        assert post.call_args.args[2]["stream"] is True
+    else:
+        sleep.assert_not_called()
+        assert waits == ([] if first == 200 else ["fallback"])
+        if first != 200:
+            assert post.call_args.args[2] == {
+                "model": "deepseek-flash", "messages": MESSAGES, "stream": False,
+            }
+
+
+@pytest.mark.parametrize("failure", [b"", TimeoutError("private"), stream_event("正常")])
+def test_stream_interruption_and_aggregate_size_bound_do_not_replay(monkeypatch, failure):
+    pieces, waits = [], []
+    first = stream_event("网络")
+    monkeypatch.setattr(provider, "_MAX_RESPONSE", len(first) + 1)
+    conn = stream_server(monkeypatch, [first, failure, b""])
+    with pytest.raises(provider.ProviderError) as exc:
+        stream_call(pieces, waits)
+    assert exc.value.status == (504 if isinstance(failure, TimeoutError) else 502)
+    assert pieces == ["网络"] and not waits
+    conn.request.assert_called_once()
+    conn.close.assert_called_once()

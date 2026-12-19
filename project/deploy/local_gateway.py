@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import wait
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -238,6 +239,36 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             connection.close()
 
+    def stream_assistant(self, stream, ready, task):
+        # The connection is closed after the terminal frame. No length or compression
+        # buffering, and a disconnected tab cannot release a model slot prematurely.
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", assistant.STREAM_TYPE)
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Vary", "Accept")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                if ready.wait(assistant.HEARTBEAT_SECONDS):
+                    ready.clear()
+                    payload, finished = stream.take()
+                else:
+                    payload, finished = assistant.HEARTBEAT, False
+                if payload:
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                if finished:
+                    return
+        except OSError:
+            pass  # Do not attempt a second HTTP response after the client has left.
+        finally:
+            stream.close()
+            wait([task])
+
     def serve_assistant(self, path, body):
         # Do not pass any assistant message or API key through the SSH tunnel.
         try:
@@ -248,9 +279,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             operation = path.rsplit("/", 1)[-1]
             with model_slot(operation):
+                stream = None
+                if assistant.wants_stream(operation, self.headers.get("Accept", "")):
+                    ready = threading.Event()
+                    stream = assistant.AssistantStream(ready.set)
                 task = assistant.submit(operation, body or b"",
                                         lambda p: self.assistant_read("/api/v1"+p), load_model_profile(),
-                                        admin_token=self.server.token)
+                                        admin_token=self.server.token, stream=stream)
+                if stream is not None:
+                    return self.stream_assistant(stream, ready, task)
                 data = json.dumps({"status":"ok", "data":task.result(), "error":None}).encode()
         except ProviderError as error:
             return self.reject(error.status, str(error))

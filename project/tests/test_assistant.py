@@ -265,3 +265,122 @@ def test_explicit_id_uses_detail_without_previous_device_filter(model):
     read.return_value["state"] = "recovered"
     assert not submit("ask", payload, read)["actions"]
     assert not assistant.permitted_read("/events/905/acknowledge")
+
+
+def test_asgi_stream_delivers_evidence_and_text_before_completion(app, model):
+    """Block the fake provider until the real HTTP stack has flushed its first delta."""
+    displayed = threading.Event()
+    calls = []
+
+    def provider(endpoint, key, name, messages, *, on_text, on_wait):
+        calls.append(on_text is not None)
+        if not on_text:
+            return '{"tools":["overview"],"private_planning":"hidden"}'
+        on_text("当前")
+        assert displayed.wait(4), "response buffered until completion"
+        on_text("状态正常。")
+        return "当前状态正常。"
+
+    model.side_effect = provider
+
+    async def verify():
+        payload = json.dumps({**OFFICIAL, "question": "怎么回事？"}).encode()
+        sent = False
+        events = []
+        headers = {}
+        closed = asyncio.Event()
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await closed.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                assert message["status"] == 200
+                headers.update(message["headers"])
+                return
+            for line in message.get("body", b"").splitlines():
+                event = json.loads(line)
+                events.append(event)
+                if event["type"] == "delta" and event["text"] == "当前":
+                    assert events[-2]["stage"] == "generating"
+                    displayed.set()
+            if not message.get("more_body", False):
+                closed.set()
+
+        async with app.router.lifespan_context(app):
+            await asyncio.wait_for(app({
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "POST", "path": BASE + "ask", "scheme": "http",
+                "root_path": "", "query_string": b"", "http_version": "1.1",
+                "headers": [(b"content-type", b"application/json"), (b"accept-encoding", b"gzip"),
+                            (b"accept", b"application/x-ndjson"), (b"x-admin-token", ADMIN.encode())],
+            }, receive, send), timeout=8)
+        assert displayed.is_set() and calls == [False, True]
+        assert headers[b"content-type"].startswith(b"application/x-ndjson")
+        assert headers[b"content-encoding"] == b"identity"
+        assert b"no-store" in headers[b"cache-control"] and headers[b"x-content-type-options"] == b"nosniff"
+        assert [e["stage"] for e in events if e["type"] == "progress"] == [
+            "accepted", "planning", "reading", "evidence", "generating"]
+        assert events[-1]["type"] == "done"
+        data = events[-1]["data"]
+        assert data["answer"] == "".join(e["text"] for e in events if e["type"] == "delta")
+        assert data["evidence"][0]["summary"] == events[3]["summary"]
+        assert all(value not in str(events) for value in (KEY, ADMIN, "private_planning", "hidden"))
+    asyncio.run(verify())
+
+
+def test_stream_failure_never_finishes_or_echoes_provider_input(app, model):
+    model.side_effect = RuntimeError(KEY + " private diagnostic")
+
+    async def check():
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                for auth, code in (({}, 401), (AUTH, 200)):
+                    headers = {**auth, "Accept": "application/x-ndjson"}
+                    response = await client.post(BASE + "test", headers=headers, json=OFFICIAL)
+                    assert response.status_code == code
+                    assert KEY not in response.text and "private diagnostic" not in response.text
+                    if code == 401:
+                        assert response.json()["status"] == "error"
+                        continue
+                    events = [json.loads(line) for line in response.text.splitlines()]
+                    assert events[-1]["type"] == "error" and events[-1]["message"]
+                    assert events[1]["stage"] == "testing"
+                    assert not any(e["type"] in ("done", "delta") for e in events)
+                status = await client.post(BASE + "status", headers=headers, json={})
+                assert status.json()["data"]["busy"] == 0
+    asyncio.run(check())
+
+
+def test_stream_close_does_not_free_inflight_slots(model):
+    entered = threading.Barrier(3, timeout=5)
+    resume = threading.Event()
+
+    def waiting(*args, on_text, **kwargs):
+        entered.wait()
+        assert resume.wait(timeout=5)
+        on_text("未展示")
+        return "已完成"
+
+    model.side_effect = waiting
+    raw = json.dumps({**OFFICIAL, "scope": "topology", "question": "拓扑"}).encode()
+    streams = [assistant.AssistantStream(lambda: None) for _ in range(2)]
+    tasks = [assistant.submit("ask", raw, lambda path: {}, stream=stream) for stream in streams]
+    try:
+        entered.wait()
+        for stream in streams:
+            stream.close()
+        with pytest.raises(assistant.ProviderError) as error:
+            assistant.submit("test", raw, None)
+        assert error.value.status == 429
+    finally:
+        resume.set()
+    for task in tasks:
+        with pytest.raises(assistant.CancelledError):
+            task.result(timeout=5)
+    assert all(stream.take()[0] == b"" for stream in streams)

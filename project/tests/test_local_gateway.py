@@ -244,3 +244,45 @@ def test_assistant_rejects_untrusted_browser_or_invalid_dev_authorization(gatewa
     monkeypatch.setattr(local_gateway, "load_model_profile", lambda: pytest.fail("private profile read"))
     assert request(path, "POST", headers, b"{}")[0] == 401
     assert not calls
+
+
+def test_gateway_flushes_ndjson_while_model_is_waiting(gateway, monkeypatch):
+    server, _, calls = gateway
+    end = threading.Event()
+    profile = {"endpoint": "https://model.example.com/v1", "api_key": "personal-example-only"}
+    monkeypatch.setattr(local_gateway, "load_model_profile", lambda: profile)
+    monkeypatch.setattr(local_gateway.assistant, "HEARTBEAT_SECONDS", 0.04)
+
+    def complete(endpoint, key, model, messages, *, on_text, on_wait):
+        on_wait("fallback")
+        on_text("先返回")
+        assert end.wait(4), "browser must receive a partial answer before the worker returns"
+        on_text("剩余答案")
+        return "先返回剩余答案"
+
+    monkeypatch.setattr(local_gateway.assistant.provider, "complete", complete)
+    headers = {"Origin": server.origin, "X-NMS-Local-Auth": "1", "Content-Type": "application/json",
+               "Accept": "application/x-ndjson"}
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=6)
+    try:
+        payload = {"provider": "local", "scope": "topology", "question": "查看拓扑"}
+        connection.request("POST", "/api/v1/assistant/ask", json.dumps(payload).encode(), headers)
+        response = connection.getresponse()
+        assert response.status == 200 and response.headers["Content-Type"] == "application/x-ndjson"
+        assert "no-store" in response.headers["Cache-Control"] and "Content-Length" not in response.headers
+        events = []
+        while line := response.readline():
+            event = json.loads(line)
+            events.append(event)
+            if event["type"] == "heartbeat" and any(e.get("text") == "先返回" for e in events):
+                end.set()
+        assert end.is_set()
+        assert any(e.get("stage") == "fallback" for e in events)
+        assert events[-1]["type"] == "done"
+        assert events[-1]["data"]["answer"] == "先返回剩余答案"
+        assert all(value not in str(events) for value in [TOKEN, *profile.values()])
+        assert [r["path"] for r in calls] == [local_gateway.AUTH_PATH, "/api/v1/topology"]
+        assert all(r["method"] == "GET" and not r["body"] for r in calls)
+    finally:
+        end.set()
+        connection.close()

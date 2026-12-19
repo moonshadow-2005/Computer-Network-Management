@@ -6,13 +6,13 @@ by the caller, including the time spent on the single permitted retry.
 from __future__ import annotations
 
 import http.client
-import io
 import ipaddress
 import json
 import re
 import socket
 import ssl
 import time
+from typing import Callable
 from urllib.parse import urlsplit
 
 
@@ -27,6 +27,10 @@ _MAX_RESPONSE = 8 * 1024 * 1024  # transport safety bound, independent of token 
 _BAD_URL = "请填写有效的公网 HTTPS 接口地址，地址中不能包含密钥、查询参数或片段。"
 _BAD_REPLY = "模型响应格式不完整或没有最终正文，请检查模型与接口是否兼容。"
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+SECRET_PATTERN = re.compile(
+    r"(?i)(?:sk-|nms2_|ghp_|github_pat_)[A-Za-z0-9_./+=-]{6,}|Bearer\s+\S+|"
+    r"-----BEGIN [^-\n]*PRIVATE KEY|(?:api[_ -]?key|密码|口令|令牌|密钥|password|community)\s*[:=：]\s*\S+"
+)
 
 
 def _public_address(address: str) -> None:
@@ -94,7 +98,8 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         raise OSError("connection failed")
 
 
-def _post(endpoint: str, key: str, payload: dict) -> tuple[int, bytes]:
+def _post(endpoint: str, key: str, payload: dict,
+          on_chunk: Callable[[bytes], None] | None = None) -> tuple[int, bytes]:
     url = urlsplit(endpoint)
     conn = _PinnedHTTPS(url.hostname, url.port or 443, timeout=_TIMEOUT, context=ssl.create_default_context())
     conn.set_debuglevel(0)
@@ -110,6 +115,7 @@ def _post(endpoint: str, key: str, payload: dict) -> tuple[int, bytes]:
                 # No redirects, no upstream error pages, no header reflection.
                 return response.status, b""
             result = bytearray()
+            size = 0
             deadline = time.monotonic() + _TIMEOUT
             while True:
                 if time.monotonic() >= deadline:
@@ -117,9 +123,13 @@ def _post(endpoint: str, key: str, payload: dict) -> tuple[int, bytes]:
                 part = response.read1(65536)
                 if not part:
                     break
-                result.extend(part)
-                if len(result) > _MAX_RESPONSE:
+                size += len(part)
+                if size > _MAX_RESPONSE:
                     raise ProviderError(502, "模型返回的数据过大，请缩小查询范围。")
+                if on_chunk is None:
+                    result.extend(part)
+                else:
+                    on_chunk(part)
             if response.length:
                 raise ProviderError(502, _BAD_REPLY)
             return response.status, bytes(result)
@@ -127,70 +137,216 @@ def _post(endpoint: str, key: str, payload: dict) -> tuple[int, bytes]:
         conn.close()
 
 
-def _content(data: bytes) -> str:
-    text = data.decode("utf-8-sig").strip()
-    stream = not text.startswith("{")
-    events = (line[5:].strip() for line in io.StringIO(text) if line.startswith("data:")) if stream else (text,)
-    parts = []
-    finished = not stream
-    for raw in events:
+_HIDDEN_NAMES = ("think", "thinking", "analysis", "reasoning", "reasoning_content")
+_TAG_START = re.compile(r"<\s*(?:(/)\s*)?(" + "|".join(_HIDDEN_NAMES) + r")\b", re.I)
+_HIDDEN_TAG = re.compile(_TAG_START.pattern + r"[^<>]*>", re.I)
+_PARTIAL_TAG = re.compile(r"<\s*(?:/\s*)?([a-z_]*)\Z", re.I)
+# Include the beginning of every SECRET_PATTERN alternative. As soon as a
+# possible credential starts, hold that suffix until the final safety check.
+_MARKERS = ("sk-", "nms2_", "ghp_", "github_pat_", "bearer", "-----begin",
+            "api", "密码", "口令", "令牌", "密钥", "password", "community", "http://", "https://")
+_POTENTIAL = re.compile("|".join(map(re.escape, _MARKERS)), re.I)
+_PREFIX = re.compile("(?:" + "|".join(re.escape(word[:i]) for word in _MARKERS
+                                      for i in range(1, len(word))) + r")\Z", re.I)
+
+
+class _VisibleAnswer:
+    """Only send irreversible deltas after checking tag and secret boundaries."""
+
+    def __init__(self, key, host, callback):
+        self.key, self.host, self.callback = key, host, callback
+        self.hidden = []
+        self.tag = ""
+        self.parts = []
+        self.pending = ""
+        self.sent = 0
+        self.hold = False
+
+    def feed(self, text):
+        # SSE deltas can cut an opening or closing tag at any character.
+        text = self.tag + text
+        self.tag = ""
+        start = 0
+        for tag in _HIDDEN_TAG.finditer(text):
+            if tag[1] and not self.hidden:
+                raise ProviderError(502, _BAD_REPLY)
+            if not self.hidden:
+                self._visible(text[start:tag.start()])
+            name = tag[2].lower()
+            if tag[1]:
+                if self.hidden.pop() != name:
+                    raise ProviderError(502, _BAD_REPLY)
+            else:
+                if len(self.hidden) >= 32:
+                    raise ProviderError(502, _BAD_REPLY)
+                self.hidden.append(name)
+            start = tag.end()
+        tail = text[start:]
+        pos = tail.rfind("<")
+        if pos != -1 and ">" not in tail[pos:]:
+            # Distinguish unfinished tags from ordinary metrics like RTT < 5 ms.
+            part = tail[pos:]
+            match = _PARTIAL_TAG.match(part)
+            if _TAG_START.match(part) or (match and any(name.startswith(match[1].lower()) for name in _HIDDEN_NAMES)):
+                self.tag, tail = part, tail[:pos]
+                if len(self.tag) > 1024:
+                    raise ProviderError(502, _BAD_REPLY)
+        if not self.hidden:
+            self._visible(tail)
+
+    def _visible(self, text):
+        if not text:
+            return
+        if _TAG_START.search(text):  # malformed nested delimiter
+            raise ProviderError(502, _BAD_REPLY)
+        self.parts.append(text)
+        if not self.callback or self.hold:
+            return
+        chunk = self.pending + text
+        if not self.sent:
+            chunk = chunk.lstrip()
+        if (_POTENTIAL.search(chunk) or self.key in chunk or self.host in chunk.lower()
+                or re.search(r"[\ud800-\udfff]", chunk)):
+            self.hold = True
+            return
+        partial = _PREFIX.search(chunk)
+        cut = partial.start() if partial else len(chunk)
+        # A bare key or hostname can straddle deltas without a known prefix.
+        for word, value in ((self.key, chunk), (self.host, chunk.lower())):
+            for i in range(min(len(value), len(word) - 1), 0, -1):
+                if word.startswith(value[-i:]):
+                    cut = min(cut, len(chunk) - i)
+                    break
+        ready = chunk[:cut].rstrip()
+        self.pending = chunk[len(ready):]
+        if len(self.pending) > 4096:
+            self.hold = True
+        if ready:
+            self.callback(ready)
+            self.sent += len(ready)
+
+    def finish(self):
+        if self.hidden or _TAG_START.match(self.tag):
+            raise ProviderError(502, _BAD_REPLY)
+        answer = ("".join(self.parts) + self.tag).strip()
+        if not answer or re.search(r"[\ud800-\udfff]", answer):
+            raise ProviderError(502, _BAD_REPLY)
+        if SECRET_PATTERN.search(answer) or self.key in answer or self.host in answer.lower():
+            raise ProviderError(502, "响应包含敏感连接信息，已阻止展示。")
+        if self.callback and len(answer) > self.sent:
+            self.callback(answer[self.sent:])
+        return answer
+
+
+class _ChatReply:
+    """Read UTF-8 SSE events as they arrive. Also accept a single JSON body."""
+
+    def __init__(self, key, host, callback):
+        self.answer = _VisibleAnswer(key, host, callback)
+        self.buffer = bytearray()
+        self.mode = None
+        self.finished = False
+
+    def feed(self, data):
+        start = len(self.buffer)
+        self.buffer.extend(data)
+        if self.mode == "json":
+            return
+        pos = 0
+        while (end := self.buffer.find(b"\n", start)) != -1:
+            line = self.buffer[pos:end].decode("utf-8-sig").strip()
+            if self.mode is None and line.startswith("{"):
+                self.mode = "json"
+                break
+            self._line(line)
+            start = pos = end + 1
+        del self.buffer[:pos]
+
+    def _line(self, line):
+        if self.finished or not line.startswith("data:"):
+            return
+        self.mode = "sse"
+        raw = line[5:].strip()
         if raw == "[DONE]":
-            finished = True
-            break
-        if not raw:
-            continue
-        event = json.loads(raw)
+            self.finished = True
+        elif raw:
+            self._event(json.loads(raw), stream=True)
+
+    def _event(self, event, *, stream):
         if not isinstance(event, dict) or "error" in event:
             raise ProviderError(502, _BAD_REPLY)
         choices = event.get("choices")
         if stream and choices == []:
-            continue  # usage-only event
+            return  # usage-only event
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError(502, _BAD_REPLY)
         first = choices[0]
         reason = first.get("finish_reason")
         if reason not in (None, "stop"):
             raise ProviderError(502, "模型未能完成回答，请缩小问题范围或检查服务配置。")
-        if reason == "stop":
-            finished = True
+        if reason == "stop" or not stream:
+            self.finished = True
         message = first.get("delta" if stream else "message") or {}
         if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
             raise ProviderError(502, _BAD_REPLY)
         value = message.get("content")
         if isinstance(value, str):
-            parts.append(value)
+            self.answer.feed(value)
         elif isinstance(value, list):
-            parts.extend(item["text"] for item in value if isinstance(item, dict)
-                         and item.get("type") == "text" and isinstance(item.get("text"), str))
-    # Some compatible gateways inline reasoning, including across SSE chunks.
-    answer = re.split(r"</(?:think|analysis|reasoning)\s*>", "".join(parts), flags=re.I)[-1].strip()
-    if (not finished or not answer or re.search(r"[\ud800-\udfff]", answer)
-            or re.search(r"<(?:think|analysis|reasoning)\b", answer, re.I)):
-        raise ProviderError(502, _BAD_REPLY)
-    return answer
+            for item in value:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    self.answer.feed(item["text"])
+
+    def finish(self):
+        tail = self.buffer.decode("utf-8-sig").strip()
+        if self.mode == "json" or self.mode is None and tail.startswith("{"):
+            # The server ignored stream=true. Validate all parts atomically.
+            self.answer.hold = True
+            self._event(json.loads(tail), stream=False)
+        else:
+            self._line(tail)
+        if not self.finished:
+            raise ProviderError(502, _BAD_REPLY)
+        return self.answer.finish()
 
 
-def complete(endpoint: str, api_key: str, model: str, messages: list[dict]) -> str:
-    """Return final content only. Do not include any provider diagnostics in errors."""
+def complete(endpoint: str, api_key: str, model: str, messages: list[dict], *,
+             on_text: Callable[[str], None] | None = None,
+             on_wait: Callable[[str], None] | None = None) -> str:
+    """Return the visible answer. Optional on_text receives deltas, never the plan."""
     endpoint = normalize_endpoint(endpoint)
     if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]{1,4096}", api_key):
         raise ProviderError(422, "请检查 API Key，不能包含空格或换行。")
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/+-]{1,200}", model):
         raise ProviderError(422, "请检查模型名称。")
-    payload = {"model": model, "messages": messages, "stream": False, "thinking": {"type": "disabled"}}
+    host = urlsplit(endpoint).hostname
+    payload = {"model": model, "messages": messages, "stream": on_text is not None}
+    # Some OpenAI-compatible gateways reject the DeepSeek extension before
+    # streaming starts. Request standard SSE from those servers first.
+    if not payload["stream"] or host == "api.deepseek.com":
+        payload["thinking"] = {"type": "disabled"}
+    reply = _ChatReply(api_key, host, on_text)
+
+    def send(body):
+        if body["stream"]:
+            return _post(endpoint, api_key, body, reply.feed)
+        return _post(endpoint, api_key, body)
+
     try:
-        status, data = _post(endpoint, api_key, payload)
-        if status in (400, 422):
-            # Strict OpenAI-compatible servers can reject the thinking extension.
-            status, data = _post(endpoint, api_key, {k: v for k, v in payload.items() if k != "thinking"})
+        status, data = send(payload)
+        if status in (400, 422) or (payload["stream"] and status in (406, 415)):
+            if on_wait:
+                on_wait("fallback")
+            # One compatibility retry without either optional feature.
+            status, data = send({"model": model, "messages": messages, "stream": False})
         elif status == 429:
+            if on_wait:
+                on_wait("retry")
             time.sleep(1)
-            status, data = _post(endpoint, api_key, payload)
+            status, data = send(payload)
         if status == 200:
-            answer = _content(data)
-            if api_key in answer or urlsplit(endpoint).hostname.lower() in answer.lower():
-                raise ProviderError(502, "响应包含敏感连接信息，已阻止展示。")
-            return answer
+            reply.feed(data)
+            return reply.finish()
         if status in (401, 403):
             raise ProviderError(502, "模型服务鉴权失败，请核对 API Key 和模型使用权限。")
         if status in (400, 404, 422):
