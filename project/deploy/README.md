@@ -57,7 +57,7 @@ bash /tmp/nms-update/upgrade_dev_release.sh /tmp/nms-update/nms-team2-release.ta
 
 更新器校验包，备份代码、unit 和 SQLite，再停止服务并替换代码。新版本需通过 health 和数据库检查；失败时保留失败数据库副本，并在确认服务停止后恢复原代码、unit 和升级前数据库。不能确认停止时保留现状与备份，不替换数据库。配置文件不被覆盖。
 
-备份位于 `/var/lib/nms-team2/deploy-backups/`，由维护者核对后管理。本地测试包含 mock systemd 的回退逻辑，不等于所有现场失败分支都已演练。
+备份位于 `/var/lib/nms-team2/deploy-backups/`，由维护者核对后管理。升级前记录 `nms-scan-sensor` 是否运行，并确认没有正在执行的测速或采集。被动传感器会随主服务停止。若此前正在运行，升级或回退后应在主服务和数据库检查通过后执行 `systemctl start nms-scan-sensor`，再从 `/api/v1/security/scan-status` 核对心跳。大库迁移会额外复制一份数据库，需预留磁盘空间，并按实测复制耗时评估更新器的 30 秒健康检查窗口。本地测试包含 mock systemd 的回退逻辑，不等于所有现场失败分支都已演练。
 
 ## 4. 日常操作与访问
 
@@ -83,7 +83,7 @@ journalctl -u nms-team2 -n 50 --no-pager
 
 网页调用只读 `/api/v1/auth/status` 检查授权；本机代理向固定上游附加 `X-Admin-Token`，页面仅获得 `authenticated=true` 和本机入口标志。浏览器请求只携带非秘密的 `X-NMS-Local-Auth: 1`，不会取得真实令牌。主页和详情页均显示授权状态，刷新、跳转后自动重新检查。
 
-代理严格检查 Host、Origin、Fetch Metadata 和自定义请求头，拒绝跨站、嵌入页面和 CORS 预检；只允许列出的管理 POST 路径，限制请求体大小，不记录请求内容。代理和 SSH 均仅监听 `127.0.0.1`。此方式用于可信的个人维护电脑，本机进程仍属于信任范围。
+代理严格检查 Host、Origin、Fetch Metadata 和自定义请求头，拒绝跨站、嵌入页面和 CORS 预检；按方法和路径放行受保护的授权及限流读取、指定 POST 操作、PUT 限流设置和 DELETE 基线，限制请求体大小，不记录请求内容。代理和 SSH 均仅监听 `127.0.0.1`。此方式用于可信的个人维护电脑，本机进程仍属于信任范围。
 
 本机既有 `start_windows_loopback_tunnel.ps1 -UseCoursePassword -Detached` 现在会读取密文并启动代理和 SSH；`stop_windows_loopback_tunnel.ps1` 会识别本项目进程后关闭二者。两个脚本及课程认证材料仍属于本地配置，不包含在公开仓库。重启 Windows 后再次运行启动脚本即可；DEV 改变令牌时，需重新取得令牌并写入本机密文，再重启连接。直接 SSH 访问和未配置本机凭据的电脑继续使用手动令牌。
 
