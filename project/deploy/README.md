@@ -96,3 +96,11 @@ journalctl -u nms-team2 -n 50 --no-pager
 诊断时可运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy/open_windows_dashboard.ps1 -NoBrowser`，只启动和检查，不打开浏览器。仍需本机已有的 start/stop 脚本、固定主机密钥和课程资料；这些私有资料不随仓库提供。
 
 2026-11-10 本机迁移修复：未安装 WARP 时，启动器检查 DEV 的 IPv6 SSH 直连，并向本机 start 脚本传入 `-Direct`；有 WARP 时继续沿用原代理模式。当前账户缺少或无法解密 DPAPI 凭据时，传入 `-InitializeAuthorization`，通过严格主机密钥校验的 SSH 读取 DEV 现有令牌，先验证只读授权接口，再加密保存到当前账户。过程不修改 DEV 配置，不显示令牌，也不生成明文凭据文件。公开启动器与私有 start 脚本须配套更新；旧版 start 脚本不支持这两个参数。
+
+## 组员网页管理权限
+
+0.6.2 保留原 `NMS_API_TOKEN` 和一键入口。额外的组员令牌仅用于已配置主令牌、启用实时模式的 Linux 服务。每枚令牌都可操作全部网页管理接口，按令牌分别限流。SSH 登录和 GitHub 权限另行管理。管理网页部署在回环端口，组员通过 [SSH 转发](../docs/组员访问.md)访问。
+
+授权清单为 `/etc/nms-team2/admin-tokens.sha256`，由系统管理员维护，建议 `root:nms-team2`、权限 `0640`，禁止其他用户读取或组写入。文件按 ASCII 逐行保存，每行由唯一英文标识、一个空格、该令牌的完整 SHA-256 小写十六进制摘要组成。标识须以小写字母开头，只含小写字母、数字、短横线或下划线，最长 32 个字符。用 `"nms2_" + secrets.token_urlsafe(32)` 为每人生成独立随机值，摘要覆盖包括前缀在内的整枚令牌。只通过私密方式把原值交给本人。禁止将原值写进授权清单、日志、命令行参数或仓库。
+
+如需[单独撤销或轮换凭据](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)，在同目录准备相同权限的新文件，删除对应行或更换该行摘要后原子替换。下一次请求即使用新清单，无需重启。配置文件缺失、包含空行、出现重复标识或摘要、超出 8192 字节、权限不合规或为符号链接时，额外授权均无效，主令牌仍可管理。升级或备份时独立保护该清单，不放进代码发布包。风险历史中的技术来源不等于实名审计。
