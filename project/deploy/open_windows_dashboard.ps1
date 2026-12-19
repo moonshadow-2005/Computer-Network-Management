@@ -7,6 +7,7 @@ $baseUrl = 'http://127.0.0.1:8000/'
 $starter = Join-Path $PSScriptRoot 'start_windows_loopback_tunnel.ps1'
 $stopper = Join-Path $PSScriptRoot 'stop_windows_loopback_tunnel.ps1'
 $gateway = Join-Path $PSScriptRoot 'local_gateway.py'
+$directGateway = Join-Path $PSScriptRoot 'direct_dashboard.py'
 $shell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $mutex = $null
 $locked = $false
@@ -63,8 +64,9 @@ function Get-ProjectGateway {
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listeners[0].OwningProcess)"
     $command = if ($owner -and $owner.CommandLine) { $owner.CommandLine.Replace('\', '/') } else { '' }
     $expected = $gateway.Replace('\', '/')
-    if ($owner.Name -notin @('python.exe','pythonw.exe') -or -not $command.Contains($expected) -or
-        $command -notlike '*root@240a:a019::100*') {
+    $nativeOwner = $command.Contains($expected) -and $command -like '*root@240a:a019::100*'
+    $directOwner = $command.Contains($directGateway.Replace('\','/')) -and $command -match '\sserve(?:\s|$)'
+    if ($owner.Name -notin @('python.exe','pythonw.exe') -or -not ($nativeOwner -or $directOwner)) {
         throw '端口 8000 被其他程序或旧式转发占用。请先关闭该连接，再双击启动器；未停止占用程序。'
     }
     return $owner
@@ -95,21 +97,16 @@ function Ensure-WarpProxy {
 }
 
 function Get-ConnectionOptions {
-    $warp = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
-    if (Test-Path -LiteralPath $warp -PathType Leaf) {
-        Ensure-WarpProxy
-        return
-    }
-    Write-Host '[2/4] 未安装 WARP，检查 DEV 的 IPv6 直连…'
+    Write-Host '[2/4] 检查 DEV 的 IPv6 直连…'
     $client = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
     try {
         $pending = $client.ConnectAsync('240a:a019::100', 22)
-        if (-not $pending.Wait(5000) -or -not $client.Connected) { throw 'DEV SSH 不可达。' }
-    } catch {
-        throw '未安装 WARP，且无法直连 DEV 的 IPv6 SSH。请先配置这台电脑的课程网络接入。'
-    } finally { $client.Dispose() }
-    # SSH still verifies the pinned host key; a reachable port alone is not trusted.
-    return '-Direct'
+        if ($pending.Wait(3000) -and $client.Connected) { return '-Direct' }
+    } catch { } finally { $client.Dispose() }
+    # A reachable port is not identity verification: SSH still checks the pinned key.
+    $warp = Join-Path $env:ProgramFiles 'Cloudflare\Cloudflare WARP\warp-cli.exe'
+    if (Test-Path -LiteralPath $warp -PathType Leaf) { Ensure-WarpProxy; return }
+    throw '无法直连 DEV，且未找到 WARP。请检查本机课程网络接入。'
 }
 
 try {
@@ -129,30 +126,45 @@ try {
         }
         $python = (Get-Command python.exe -ErrorAction Stop).Source
         $connectionOptions = @(Get-ConnectionOptions)
-        & $python $gateway check --quiet
-        $credentialReady = ($LASTEXITCODE -eq 0)
-        if (-not $credentialReady) {
-            Write-Host '当前账户缺少可用授权，正在验证 DEV 并初始化本机加密凭据…'
-            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $starter -UseCoursePassword -InitializeAuthorization @connectionOptions
-            if ($LASTEXITCODE -ne 0) {
-                throw '本机授权初始化失败。请检查课程登录资料、固定主机密钥与 DEV 服务；实际令牌不会显示或写入源码。'
+        $useDirectClient = $false
+        if ($connectionOptions -contains '-Direct' -and (Test-Path -LiteralPath $directGateway)) {
+            & $python $directGateway check --quiet
+            $useDirectClient = ($LASTEXITCODE -eq 0)
+        }
+        if ($useDirectClient) {
+            if ($owner) {
+                & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stopper
+                if ($LASTEXITCODE -ne 0) { throw '未能关闭原项目连接，未启动新连接。' }
             }
+            Write-Host '[3/4] 正在建立独立后台通路并验证自动授权…'
+            & $python $directGateway start
+            if ($LASTEXITCODE -ne 0) { throw '独立后台入口启动失败。请查看 project\data\local-dashboard\gateway.log，并检查端口和本机课程资料。' }
+        } else {
             & $python $gateway check --quiet
-            if ($LASTEXITCODE -ne 0) { throw '本机凭据加密后无法读取，请检查当前 Windows 账户。' }
-        }
-        if ($owner) {
-            Write-Host '已有项目连接未就绪，重新建立该连接…'
-            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stopper
-            if ($LASTEXITCODE -ne 0) { throw '原项目连接未能关闭，请检查占用情况后重试。' }
-        }
-        if (Get-NetTCPConnection -LocalPort 18080 -ErrorAction SilentlyContinue |
-            Where-Object { $_.RemotePort -eq 0 }) {
-            throw '内部转发端口 18080 已占用。请关闭原实验网转发后重试；未停止该端口上的程序。'
-        }
-        Write-Host '[3/4] 正在建立 DEV 通路并验证自动授权，请稍候…'
-        & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $starter -UseCoursePassword -Detached @connectionOptions
-        if ($LASTEXITCODE -ne 0) {
-            throw '连接未能启动。请检查上方提示、WARP、课程登录资料和 DEV 可达性；重新双击可再次尝试。'
+            $credentialReady = ($LASTEXITCODE -eq 0)
+            if (-not $credentialReady) {
+                Write-Host '当前账户缺少可用授权，正在验证 DEV 并初始化本机加密凭据…'
+                & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $starter -UseCoursePassword -InitializeAuthorization @connectionOptions
+                if ($LASTEXITCODE -ne 0) {
+                    throw '本机授权初始化失败。请检查课程登录资料、固定主机密钥与 DEV 服务；实际令牌不会显示或写入源码。'
+                }
+                & $python $gateway check --quiet
+                if ($LASTEXITCODE -ne 0) { throw '本机凭据加密后无法读取，请检查当前 Windows 账户。' }
+            }
+            if ($owner) {
+                Write-Host '已有项目连接未就绪，重新建立该连接…'
+                & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stopper
+                if ($LASTEXITCODE -ne 0) { throw '原项目连接未能关闭，请检查占用情况后重试。' }
+            }
+            if (Get-NetTCPConnection -LocalPort 18080 -ErrorAction SilentlyContinue |
+                Where-Object { $_.RemotePort -eq 0 }) {
+                throw '内部转发端口 18080 已占用。请关闭原实验网转发后重试；未停止该端口上的程序。'
+            }
+            Write-Host '[3/4] 正在建立 DEV 通路并验证自动授权，请稍候…'
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $starter -UseCoursePassword -Detached @connectionOptions
+            if ($LASTEXITCODE -ne 0) {
+                throw '连接未能启动。请检查上方提示、WARP、课程登录资料和 DEV 可达性；重新双击可再次尝试。'
+            }
         }
         $verifiedOwner = Get-ProjectGateway
         if (-not $verifiedOwner -or -not (Wait-Ready)) {

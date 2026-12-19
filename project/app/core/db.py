@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -184,28 +185,56 @@ DOCUMENT_DEVICES = (
     ("host-1", "子网 1 测试主机", "192.168.1.1", "test-host"),
     ("host-2", "子网 2 测试主机", "192.168.2.1", "test-host"),
     ("host-3", "子网 3 测试主机", "192.168.3.1", "test-host"),
+    ("r-1-5", "R3 路由节点", "192.168.1.5", "router-candidate"),
+    ("r-1-6", "R4 路由节点", "192.168.1.6", "router-candidate"),
+    ("r-2-2", "R7 路由节点", "192.168.2.2", "router-candidate"),
+    ("r-3-2", "R10 路由节点", "192.168.3.2", "router-candidate"),
+
 )
 
 
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._write_lock = threading.RLock()
+        self._transaction = threading.local()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA busy_timeout=5000")
-        try:
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+    def connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._transaction, "connection", None)
+        if active is not None:
+            yield active
+            return
+        # Network polling can run in parallel; local write transactions cannot.
+        # Readers retain WAL concurrency, and the separate sensor retries its writes.
+        with nullcontext() if read_only else self._write_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=5)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA busy_timeout=5000")
+            if read_only:
+                db.execute("PRAGMA query_only=ON")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+    @contextmanager
+    def transaction(self):
+        """Batch related writes without changing their helpers or mixing threads."""
+        if getattr(self._transaction, "connection", None) is not None:
+            raise RuntimeError("nested explicit transactions are unsupported")
+        with self.connect() as db:
+            self._transaction.connection = db
+            try:
+                yield db
+            finally:
+                del self._transaction.connection
 
     def initialize(self) -> None:
         with self.connect() as db:
@@ -301,10 +330,10 @@ class Database:
             raise RuntimeError(f"no migration path from database schema {version}")
 
     def rows(self, sql: str, params: tuple = ()) -> list[dict]:
-        with self.connect() as db:
+        with self.connect(read_only=True) as db:
             return [dict(row) for row in db.execute(sql, params)]
 
     def row(self, sql: str, params: tuple = ()) -> dict | None:
-        with self.connect() as db:
+        with self.connect(read_only=True) as db:
             result = db.execute(sql, params).fetchone()
             return dict(result) if result else None

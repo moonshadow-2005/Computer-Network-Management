@@ -693,6 +693,7 @@ def test_iperf_cancel_terminates_started_ssh_processes(database, monkeypatch, ca
 
 
 def test_collector_pipeline_with_fake_snmp(database, monkeypatch):
+    monkeypatch.setattr(CollectorService, "_host", lambda self, device: {"status": "ok"})
     class FakeSNMP:
         round = 0
         speed_queries = []
@@ -930,6 +931,7 @@ def test_collector_marks_walk_limit_partial_and_preserves_snapshot(
 
 
 def test_empty_interface_walk_preserves_existing_inventory_and_snapshot(database, monkeypatch):
+    monkeypatch.setattr(CollectorService, "_host", lambda self, device: {"status": "ok"})
     old_sampled_at = "2026-10-13T10:00:00Z"
     old_interface = {
         "interface_id": "r-0-1:2", "description": "ens3",
@@ -981,7 +983,7 @@ def test_empty_interface_walk_preserves_existing_inventory_and_snapshot(database
 
     assert result["state"] == "partial"
     assert result["details"] == [{
-        "device_id": "r-0-1", "status": "error", "reason": "interface index table is empty",
+        "device_id": "r-0-1", "status": "error", "reason": "interface index table is empty", "ping": {"status": "ok"},
     }]
     assert database.row(
         """SELECT description,admin_status,oper_status,reference_speed_bps,
@@ -1002,6 +1004,7 @@ def test_empty_interface_walk_preserves_existing_inventory_and_snapshot(database
 
 
 def test_collector_isolates_snmp_failures_and_keeps_ping_unknown(database, monkeypatch):
+    monkeypatch.setattr(CollectorService, "_local_interfaces", lambda self, device: None)
     calls = []
 
     class FailingSNMP:
@@ -1023,11 +1026,11 @@ def test_collector_isolates_snmp_failures_and_keeps_ping_unknown(database, monke
     result = service.run_once()
 
     assert result["state"] == "partial"
-    assert [item["status"] for item in result["details"]].count("error") == 4
-    assert [item["status"] for item in result["details"]].count("timeout") == 3
-    assert len([call for call in calls if call[0] == "snmp"]) == 4
-    assert len([call for call in calls if call[0] == "ping"]) == 3
-    assert database.row("SELECT COUNT(*) AS n FROM ping_samples WHERE query_status='timeout'")["n"] == 3
+    assert [item["status"] for item in result["details"]].count("error") == 10
+    assert [item["status"] for item in result["details"]].count("timeout") == 2
+    assert len([call for call in calls if call[0] == "snmp"]) == 10
+    assert len([call for call in calls if call[0] == "ping"]) == 12
+    assert database.row("SELECT COUNT(*) AS n FROM ping_samples WHERE query_status='timeout'")["n"] == 12
     assert database.row("SELECT COUNT(*) AS n FROM events")["n"] == 0
     assert database.row("SELECT COUNT(*) AS n FROM fault_state WHERE failures<>0")["n"] == 0
     saved = database.row("SELECT state,details FROM collector_runs WHERE run_id=?", (result["run_id"],))
@@ -1054,7 +1057,7 @@ def test_api_bootstrap_and_write_guard(tmp_path, monkeypatch):
                 health = await client.get("/api/v1/health")
                 assert health.status_code == 200 and not health.json()["data"]["live_enabled"]
                 devices = (await client.get("/api/v1/devices")).json()
-                assert devices["data"]["total"] == 8
+                assert devices["data"]["total"] == 12
                 assert all(x["data_source"] == "document" for x in devices["data"]["items"])
                 sample_task = (await client.get("/api/v1/tasks/sample-task")).json()
                 assert sample_task["data_source"] == sample_task["data"]["data_source"] == "sample"
@@ -1062,6 +1065,8 @@ def test_api_bootstrap_and_write_guard(tmp_path, monkeypatch):
                 assert (await client.get("/api/v1/metrics", params={"from": "2026-10-13T00:00:00Z"})).status_code == 422
                 assert (await client.post("/api/v1/collect", json={})).status_code == 503
                 assert (await client.get("/")).status_code == 200
+                script = await client.get("/static/topology.js")
+                assert script.status_code == 200 and "NmsTopology" in script.text
     asyncio.run(verify())
 
 
