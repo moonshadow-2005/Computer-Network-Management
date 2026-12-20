@@ -6,13 +6,13 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.7.4">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.7.4">
-  <script defer src="/static/auth.js?v=0.7.4"></script>
-  <script defer src="/static/topology.js?v=0.7.4"></script>
-  <script defer src="/static/app.js?v=0.7.4"></script>
-  <script defer src="/static/views.js?v=0.7.4"></script>
-  <script defer src="/static/assistant.js?v=0.7.4"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.7.5">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.7.5">
+  <script defer src="/static/auth.js?v=0.7.5"></script>
+  <script defer src="/static/topology.js?v=0.7.5"></script>
+  <script defer src="/static/app.js?v=0.7.5"></script>
+  <script defer src="/static/views.js?v=0.7.5"></script>
+  <script defer src="/static/assistant.js?v=0.7.5"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -247,18 +247,18 @@
           <span id="metric-trend-error" role="alert"></span>
         </form>
         <p id="metric-trend-summary" class="trend-summary" role="status">正在读取样本…</p>
-        <section class="chart-card"><h4>入方向与出方向（bit/s）</h4><div id="metric-rate-chart"></div></section>
+        <section class="chart-card"><h4>入方向与出方向速率</h4><div id="metric-rate-chart"></div></section>
         <p class="footer-note">有效样本相隔超过 5 分钟时分段显示。无效区间不连线，真实零速率会保留。</p>
         <details><summary>接口速率样本明细（含无效记录）</summary><div id="metrics" class="table-wrap"></div></details>
       </div>
       <div id="performance-tab-iperf" class="subpage" hidden>
         <h3>受控 iperf3 测试</h3>
-        <p class="footer-note">手动开始测试会产生限定流量。结果只代表本次测试条件下的吞吐量。</p>
+        <p class="footer-note">手动开始测试会产生限定流量。结果只代表本次测试条件下的吞吐量。悬停在接收速率上可查看原始 bit/s。</p>
         <p id="iperf-availability" class="footer-note" role="status">正在检查真实吞吐量测试是否已启用…</p>
         <form id="iperf-form" class="form-row">
           <label>客户端 <select id="iperf-client"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
           <label>服务端 <select id="iperf-server"><option value="host-2">子网 2 主机</option><option value="host-1">子网 1 主机</option><option value="host-3">子网 3 主机</option></select></label>
-          <button id="iperf-start" type="submit" disabled>开始 2 秒 / 10 Mbit/s 测试</button>
+          <button id="iperf-start" type="submit" disabled>开始 2 秒 / 10 Mbps 测试</button>
         </form>
         <p id="iperf-result" role="status"></p><div id="tasks" class="table-wrap"></div>
       </div>

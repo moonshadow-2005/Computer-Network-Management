@@ -115,6 +115,10 @@ async function checkTrendFilters(context, state, pings, metrics) {
   assert.match(get('metrics').textContent, /采样间隔过长/);
   const candidates = ['empty', 'failed', 'measured'].map(interface_id =>
     ({interface_id, description:'ens3', data_source:'live', oper_status:'up'}));
+  state.metricRows = [{...metrics[0],in_rate_bps:9932465,out_rate_bps:1600}];
+  await metric();
+  assert.match(get('metrics').textContent,/9\.93 Mbps.*1\.6 kbps/);
+  assert.match(rates.textContent,/9\.93 Mbps（9932465 bit\/s）/);
   const invalid = {...metrics[2],interface_id:'failed'};
   const zero = {...metrics[0],interface_id:'measured',in_rate_bps:0,out_rate_bps:0};
   assert.equal(context.preferredRateInterface(candidates, [invalid, zero]), 'measured');
@@ -196,7 +200,9 @@ async function main() {
     configDiffRequests:[], faultFilters:[], faultAcks:[], securityRequests:[], performanceRequests:[], taskCancelRequests:[],
     collectRequests:[], riskQueries:[], trendQueries:{},
     taskItems:[{task_id:taskId,type:'iperf3',task_state:'running',client_device_id:'host-1',server_device_id:'host-2',
-      result:null,finished_at:null,error:null,data_source:'live'}], faultAcked:false,
+      result:null,finished_at:null,error:null,data_source:'live'},
+      {task_id:'task-past-1',type:'iperf3',task_state:'succeeded',client_device_id:'host-1',server_device_id:'host-2',
+       result:{received_bps:9932465},finished_at:'2026-10-13T10:00:30Z',data_source:'live'}], faultAcked:false,
     writeLimitRequests:[]};
   state.writeLimits = {global_enabled:true, updated_at:null, updated_by:null,
     persistence:'配置保存在数据库 metadata 表。',
@@ -438,6 +444,14 @@ async function main() {
     NmsRequest:async (url,options) => {const response=await fetch(url,options);return {response,body:await response.json()};}};
   vm.runInNewContext(fs.readFileSync('app/web/app.js', 'utf8'), context);
   await new Promise(resolve => setTimeout(resolve, 20));
+  for (const [bps,expected] of [[0,'0 bit/s'],[0.001,'<0.01 bit/s'],[999,'999 bit/s'],
+      [1000,'1 kbps'],[999999,'1 Mbps'],[9932465,'9.93 Mbps'],[1e9,'1 Gbps'],[1e12,'1 Tbps'],
+      [null,'未知'],[NaN,'未知'],[Infinity,'未知'],[-1,'未知']]) {
+    assert.equal(context.formatRate(bps),expected);
+  }
+  assert.match(elements.get('interfaces').textContent,/1 Mbps/);
+  const received = findNodes(elements.get('tasks'),'span').find(n => n.textContent === '9.93 Mbps');
+  assert.equal(received.title,'9932465 bit/s');
   assert.match(elements.get('scan-summary').textContent,/尚未接入.*无法判断/);
   assert.match(elements.get('dash-status').textContent,/实时采集已启用/);
   assert.match(elements.get('dash-events').textContent,/主机连续不可达/);

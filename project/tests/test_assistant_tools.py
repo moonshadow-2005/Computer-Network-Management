@@ -200,6 +200,15 @@ class AssistantToolsTest(TestCase):
         self.assertIn("无匹配测速记录", evidence_summary("speedtests", run_tool("speedtests", read, "R1")))
         self.check_private(result)
 
+    def test_rate_captions_scale_but_keep_the_original_measurements(self):
+        for bps, label in [(0, "0 bit/s"), (0.001, "<0.01 bit/s"), (1000, "1 kbps"), (999999, "1 Mbps"),
+                           (9932465, "9.93 Mbps"), (10**9, "1 Gbps"), (10**12, "1 Tbps")]:
+            result = {"trend": {"in_bps": {"mean": bps}}}
+            self.assertIn("平均入 " + label, evidence_summary("performance", result))
+            self.assertEqual(result["trend"]["in_bps"]["mean"], bps)
+            task = {"received_bps": bps, "state": "succeeded", "data_source": "live"}
+            self.assertIn("接收 " + label, evidence_summary("speedtests", {"recent": [task], "by_state": {}}))
+
     def test_exact_task_and_run_validate_before_read(self):
         calls = []
         for task_id in (None, [], "", TASK_ID.upper(), TASK_ID.replace("-", ""), TASK_ID + "/cancel",
@@ -397,6 +406,8 @@ class AssistantToolsTest(TestCase):
         self.assertEqual(parse_qs(calls[0].query)["metric_id"], ["5"])
         self.assertEqual(result["rows"][0]["source_sample_ids"], [32, 33])
         self.assertIn("出 0 bit/s", sample_summary(result))
+        result["rows"][0]["in_rate_bps"] = 9932465
+        self.assertIn("入 9.93 Mbps", sample_summary(result))
         result = read_samples("counter", read, "R1:2", record_id=33, valid_only=True)
         self.assertEqual(calls[1].path, "/counter-samples")
         self.assertEqual(parse_qs(calls[1].query)["interface_id"], ["r-0-1:2"])

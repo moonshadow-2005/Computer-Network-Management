@@ -402,7 +402,7 @@
     for (const text of [prompts[page] || prompts[primary],
       primary === '#performance' ? samplePrompt : primary === '#fault' ? prompts['#operations'] : '有哪些观察记录尚未达到告警条件？',
       primary === '#security' ? prompts['#overview'] : prompts['#security/scans'],
-      '请从 host-1 向 host-2 发起一次测速，2 秒，10 Mbit/s。', '请对 DEV 执行一轮采集。']) {
+      '请从 host-1 向 host-2 发起一次测速，2 秒，10 Mbps。', '请对 DEV 执行一轮采集。']) {
       const prompt = button(text, 'assistant-prompt');
       prompt.addEventListener('click', () => {
         if (busy) return;
@@ -549,7 +549,7 @@
       node('span', '来源 · ' + named(row.data_source)));
     item.append(head, node('div', '采样时间（北京时间）' + (when || '未知'), 'assistant-sample-time'));
     const facts = node('dl');
-    const add = (label,value) => facts.append(node('dt',label),node('dd',value));
+    const add = (label,value) => appendFact(facts,label,value);
     const numeric = (value,unit) => Number.isFinite(value) && value >= 0 ? value + unit : '未知';
     // Keep 64-bit counter strings intact. Number conversion can round off bytes.
     const integer = (value, unit) => (typeof value === 'string' && /^\d+$/.test(value)) ||
@@ -563,8 +563,8 @@
     } else if (kind === 'metric') {
       add('有效性',row.valid === true ? '有效' : row.valid === false ? '无效' : '未知');
       if (row.interval_start) add('区间起点',sampleTime(row.interval_start) || '未知');
-      add('入速率',row.valid === true ? numeric(row.in_rate_bps,' bit/s') : '未知');
-      add('出速率',row.valid === true ? numeric(row.out_rate_bps,' bit/s') : '未知');
+      add('入速率',row.valid === true ? rateLabel(row.in_rate_bps) : '未知');
+      add('出速率',row.valid === true ? rateLabel(row.out_rate_bps) : '未知');
       if (row.valid === true) {
         add('区间入流量',integer(row.in_delta_bytes,' 字节'));
         add('区间出流量',integer(row.out_delta_bytes,' 字节'));
@@ -672,7 +672,7 @@
   }
   function describeTest(test) {
     return test.client_device_id + ' → ' + test.server_device_id + ' · ' + test.duration_s + ' 秒 · ' +
-      test.target_bps / 1000000 + ' Mbit/s';
+      test.target_bps / 1000000 + ' Mbps';
   }
   function editTest(box, test, hosts) {
     const fields = node('div','','assistant-parameters');
@@ -693,7 +693,7 @@
       [from + '/' + to, from + ' → ' + to]));
     const direction = select('direction','测速方向',directions,test.client_device_id + '/' + test.server_device_id);
     const duration = select('duration','时长',[1,2,3].map(n => [n,n + ' 秒']),test.duration_s);
-    const bandwidth = select('bandwidth','目标速率',Array.from({length:10},(_,i) => [i+1,(i+1) + ' Mbit/s']),test.target_bps/1000000);
+    const bandwidth = select('bandwidth','目标速率',Array.from({length:10},(_,i) => [i+1,(i+1) + ' Mbps']),test.target_bps/1000000);
     box.append(fields);
     return () => {
       const [client,server] = direction.value.split('/');
@@ -716,9 +716,15 @@
     });
     return btn;
   }
+  function appendFact(list,term,value) {
+    const detail = node('dd');
+    if (value instanceof Node) detail.append(value);
+    else detail.textContent = String(value);
+    list.append(node('dt',term),detail);
+  }
   function resultFields(result, entries) {
     result.replaceChildren();
-    for (const [term,value] of entries) result.append(node('dt',term),node('dd',String(value)));
+    for (const [term,value] of entries) appendFact(result,term,value);
   }
   function showRun({result,controls,note}, run) {
     if (!sampleId(run?.run_id) || !Array.isArray(run.details)) throw new Error('Invalid collection response');
@@ -777,8 +783,6 @@
     let timer, finished = false, revision = 0, polls = 0, cancelling = false;
     const current = () => chat === conversation && !finished;
     const measure = (value,unit) => Number.isFinite(value) && value >= 0 ? value + unit : '未知';
-    const throughput = value => Number.isFinite(value) && value >= 100000
-      ? (value / 1000000).toFixed(3) + ' Mbit/s' : measure(value,' bit/s');
     function render(item) {
       if (item.task_id !== id || item.type !== 'iperf3' || item.data_source !== 'live' ||
           item.client_device_id !== params.client_device_id || item.server_device_id !== params.server_device_id ||
@@ -791,7 +795,7 @@
       if (item.finished_at) entries.push(['完成时间',localTime(item.finished_at) + '（北京时间）']);
       if (item.task_state === 'succeeded') {
         const data = item.result || {};
-        entries.push(['发送速率',throughput(data.sent_bps)],['接收速率',throughput(data.received_bps)],
+        entries.push(['发送速率',rateLabel(data.sent_bps)],['接收速率',rateLabel(data.received_bps)],
           ['发送字节',measure(data.sent_bytes,' 字节')],['接收字节',measure(data.received_bytes,' 字节')],
           ['重传',measure(data.retransmits,' 次')]);
       }

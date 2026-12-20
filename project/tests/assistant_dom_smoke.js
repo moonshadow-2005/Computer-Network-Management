@@ -107,7 +107,7 @@ function setup(local, streaming = true) {
     scheduled.delete(next[0]);
     return next[0]();
   };
-  const context = {document,window:state.window,NmsAuth,location:state.location,Event,
+  const context = {document,Node:NodeStub,window:state.window,NmsAuth,location:state.location,Event,
     named:value => ({live:'真实采集',sample:'演示样例',up:'开启',down:'关闭',sample_gap:'采样间隔过长'})[value] || value || '未知',
     performance:{now:() => ms}, setInterval:fn => { timers.add(fn); return fn; }, clearInterval:fn => timers.delete(fn),
     requestAnimationFrame:setImmediate, cancelAnimationFrame:clearImmediate,
@@ -115,6 +115,8 @@ function setup(local, streaming = true) {
     localTime:String, fetch, api, refresh:async () => {},
     setTimeout(fn,delay) { scheduled.set(fn,delay); return fn; },
     clearTimeout(fn) { scheduled.delete(fn); }, AbortController,TextEncoder};
+  const app = read('app.js');
+  vm.runInNewContext(app.slice(app.indexOf('function formatRate('),app.indexOf('function formatAxisValue(')),context);
   vm.runInNewContext(script,context);
   state.ask = text => { get('question').value = text; return get('form').emit('submit'); };
   state.pick = (field, value, event='change') => { get(field).value = value; return get(field).emit(event); };
@@ -303,6 +305,9 @@ async function verifySamples() {
   reply();
   await state.ask('请比较上一条记录');
   assert.equal(calls.at(-1).sample_ref.kind,'status');
+  reply(group('metric',{...metric,valid:true,in_rate_bps:9932465,out_rate_bps:0,invalid_reason:null}));
+  await state.ask('查接口速率 #31');
+  assert.match(find('sample').at(-1).textContent,/入速率9\.93 Mbps.*出速率0 bit\/s/);
   get('clear').emit('click');
   await state.ask('全网概览');
   assert.equal(calls.at(-1).sample_ref,undefined);
@@ -398,7 +403,7 @@ async function verifyOperations() {
   assert.match(latest('operation-result').textContent,/running/);
   taskState = 'succeeded';
   await state.fire(1200);
-  assert.match(latest('operation-result').textContent,/4\.810 Mbit\/s.*1600 bit\/s.*12345 字节.*12000 字节.*重传0 次/);
+  assert.match(latest('operation-result').textContent,/4\.81 Mbps.*1\.6 kbps.*12345 字节.*12000 字节.*重传0 次/);
   assert.equal(writes.length,1);
   click('interpret');
   assert.equal(get('question').value,'解读测速任务 ' + id);

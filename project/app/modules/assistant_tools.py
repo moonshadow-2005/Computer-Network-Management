@@ -456,6 +456,17 @@ def read_samples(kind, read, target="", *, record_id=None, at=None, before=None,
     return result
 
 
+def _rate_text(bps: float) -> str:
+    """Mirror the dashboard's decimal units without changing the underlying evidence."""
+    if 0 < bps < 0.01:
+        return "<0.01 bit/s"
+    for unit in ("bit/s", "kbps", "Mbps", "Gbps", "Tbps"):
+        if bps < 999.995 or unit == "Tbps":
+            break
+        bps /= 1000
+    return f"{bps:.2f}".rstrip("0").rstrip(".") + " " + unit
+
+
 def sample_summary(result: dict) -> str:
     """Describe the newest matching sample without interpolating missing measurements."""
     if result.get("unavailable"):
@@ -483,7 +494,8 @@ def sample_summary(result: dict) -> str:
                 suffix, unit = ("rate_bps", "bit/s") if result["kind"] == "metric" else ("octets", "字节")
                 value = row[direction + "_" + suffix]
                 if value is not None:
-                    parts.append(f"{text} {value} {unit}")
+                    caption = _rate_text(value) if unit == "bit/s" else f"{value} {unit}"
+                    parts.append(f"{text} {caption}")
         if row.get("query_status", "ok") != "ok":
             parts.append("采集未成功")
         parts.append({"live": "实测", "sample": "样例数据"}.get(row["data_source"], "来源待核实"))
@@ -713,7 +725,8 @@ def evidence_summary(name: str, result: dict) -> str:
 
     def add(label, number, unit=""):
         if _number(number) is not None:
-            parts.append(f"{label} {number}{unit}")
+            caption = _rate_text(number) if unit == " bit/s" else f"{number}{unit}"
+            parts.append(f"{label} {caption}")
 
     def health(label, states):
         if states:

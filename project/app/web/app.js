@@ -407,14 +407,27 @@ function renderTopology(topology) {
   }
   root.append(svg);
 }
+// Network rates use decimal multiples. Keep counters and API values unscaled.
+function formatRate(bps) {
+  if (!Number.isFinite(bps) || bps < 0) return '未知';
+  if (bps > 0 && bps < 0.01) return '<0.01 bit/s';
+  const units = ['bit/s', 'kbps', 'Mbps', 'Gbps', 'Tbps'];
+  let index = 0;
+  while (bps >= 999.995 && index < units.length - 1) {
+    bps /= 1000;
+    index++;
+  }
+  return Number(bps.toFixed(2)) + ' ' + units[index];
+}
+function rateLabel(bps) {
+  const label = document.createElement('span');
+  label.textContent = formatRate(bps);
+  if (Number.isFinite(bps) && bps >= 0) label.title = bps + ' bit/s';
+  return label;
+}
 function formatAxisValue(value, unit) {
   if (unit === 'ms' && value < 1) return `${value.toFixed(3)} ms`;
-  if (unit === 'bit/s') {
-    if (value >= 1e9) return `${(value / 1e9).toFixed(2)} Gbit/s`;
-    if (value >= 1e6) return `${(value / 1e6).toFixed(2)} Mbit/s`;
-    if (value >= 1e3) return `${(value / 1e3).toFixed(2)} kbit/s`;
-    return `${value.toFixed(0)} bit/s`;
-  }
+  if (unit === 'bit/s') return formatRate(value);
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${unit}`;
 }
 // A display boundary, independent of the collector's rate validation rules.
@@ -509,7 +522,8 @@ function renderLineChart(containerId, samples, series) {
       for (const point of segment) {
         const circle = svgNode('circle', {cx:point.x, cy:point.y, r:segment.length === 1 ? 3 : 2, fill:item.color});
         const number = point.sample.sample_id ?? point.sample.metric_id;
-        const observed = item.field === 'rtt_ms' ? point.value + ' ms' : formatAxisValue(point.value, item.unit);
+        let observed = item.field === 'rtt_ms' ? point.value + ' ms' : formatAxisValue(point.value, item.unit);
+        if (item.unit === 'bit/s' && observed !== point.value + ' bit/s') observed += `（${point.value} bit/s）`;
         circle.append(svgNode('title', {}, `#${number} · ${chartTimestamp.format(Date.parse(point.sample.sampled_at))} · ${item.label} ${observed}`));
         svg.append(circle);
       }
@@ -621,11 +635,10 @@ function trendHistory(ping, samples) {
   if (ping) {
     pingHistory('ping-trend-history',rows,'target',stamp);
   } else {
-    const rate = value => value === null ? '未知' : formatAxisValue(value,'bit/s');
     const util = value => Number.isFinite(value) && value >= 0 ? value.toFixed(2) + '%' : '未知';
     table('metrics', ['速率编号', '接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
       const [incoming, outgoing] = rateSeries.map(series => trendValue(item,series));
-      return ['#' + item.metric_id, item.interface_id, stamp(item), rate(incoming), rate(outgoing),
+      return ['#' + item.metric_id, item.interface_id, stamp(item), rateLabel(incoming), rateLabel(outgoing),
         [util(incoming === null ? null : item.in_util_pct), util(outgoing === null ? null : item.out_util_pct)].join(' / '),
         incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
     }));
@@ -1033,7 +1046,7 @@ async function refresh(background = false) {
     if (!isCurrent()) return;
     const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考速率', '采样时间', '状态', '来源'],
       items => items.map(x => [x.interface_id, x.description,
-      `${named(x.admin_status)} / ${named(x.oper_status)}`, x.reference_speed_bps ? `${x.reference_speed_bps} bit/s` : '未知',
+      `${named(x.admin_status)} / ${named(x.oper_status)}`, x.reference_speed_bps ? rateLabel(x.reference_speed_bps) : '未知',
       localTime(x.sampled_at), badge(x.query_status), badge(x.data_source)]), failures);
     currentInterfaces = interfaces.items;
     renderResource(routesResult, '路由', 'routes', ['对象', '目的/掩码', '下一跳', '接口', '采样时间', '来源'],
@@ -1068,7 +1081,7 @@ async function refresh(background = false) {
         action = cancel;
       }
       return [x.task_id.slice(0,8), `${x.client_device_id} → ${x.server_device_id}`, badge(x.task_state),
-        x.result?.received_bps === null || x.result?.received_bps === undefined ? '未知' : `${x.result.received_bps.toFixed(0)} bit/s`,
+        rateLabel(x.result?.received_bps),
         localTime(x.finished_at), x.error?.message || '—', badge(x.data_source), action];
     }), failures);
     renderResource(baselinesResult, '服务基线', 'baselines', ['设备', '端口', '协议', '允许', '说明', '来源', '操作'],
