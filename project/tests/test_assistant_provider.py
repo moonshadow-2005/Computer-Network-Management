@@ -445,3 +445,13 @@ def test_windows_openai_connect_tunnel_only_for_fixed_target(monkeypatch):
     connection.return_value.set_tunnel.assert_called_once_with("api.openai.com",443)
     monkeypatch.setattr(provider, "getproxies", lambda: {"https":"http://external.example:7890"})
     assert provider._local_proxy() is None
+
+
+def test_astra_cannot_reach_openai_transport(monkeypatch):
+    def forbidden(*args):
+        pytest.fail("disabled model reached transport")
+
+    monkeypatch.setattr(provider, "_post", forbidden)
+    with pytest.raises(provider.ProviderError) as exc:
+        provider.complete(provider.OPENAI, KEY, "gpt-6.3-astra", MESSAGES)
+    assert exc.value.status == 422

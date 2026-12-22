@@ -268,7 +268,7 @@
     if (!custom) version.value = local && !available['1214'] ? '1017' : '1214';
     if (custom) model.value = 'DeepSeek-V4.1-Flash-' + version.value;
     el('help').textContent = local ? '使用本机配置，无需填写密钥。断开只会清空本页对话与连接。'
-      : openai ? '使用 OpenAI 官方接口，密钥仅暂存于本页。测试连接会产生 API 用量。提问时会向 OpenAI 发送脱敏后的问题、对话和监测摘要。'
+      : openai ? '默认用 Luna 节省费用，复杂排查可手动选 Sol。密钥仅暂存于本页，测试连接也会计费。提问时会向 OpenAI 发送脱敏后的问题、对话和监测摘要。'
       : custom ? '只填写可信的 HTTPS 地址。API Key 仅暂存于本页，更换地址后需重新输入。'
       : '使用官方 deepseek-flash。密钥仅暂存于本页，刷新后需要重新输入。';
     connection(local ? '本机 · ' + version.value : '待填写密钥', local ? 'ready' : '');

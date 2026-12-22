@@ -106,6 +106,8 @@ def _connection(payload, profile):
         _bad("请使用个人模型 API Key，不能使用网页管理令牌。")
     if source == "openai":
         model = payload.get("model", provider.OPENAI_MODELS[0])
+        if model == "gpt-6.3-astra":
+            _bad("GPT-6.3 Astra 已禁用。请刷新页面，选择 GPT-6 Luna 或 Sol。")
         if model not in provider.OPENAI_MODELS or "base_url" in payload or "version" in payload:
             _bad("请选择支持的 OpenAI 模型，官方服务地址固定，无需填写 DeepSeek 版本。")
         return provider.OPENAI, key, model

@@ -49,7 +49,7 @@ function setup(local, streaming = true) {
   }
   const get = id => ids.get('assistant-' + id);
   get('version').options = [{value:'1214'},{value:'1017'}];
-  get('openai-model').value = 'gpt-6.3-astra';
+  get('openai-model').value = html.match(/<select id="assistant-openai-model">\s*<option value="([^"]+)" selected>/)[1];
   get('provider').options = [{value:'openai'},{value:'local'},{value:'official'},{value:'custom'}];
   get('scope').value = 'auto';
   get('form').append(get('send'));
@@ -572,12 +572,15 @@ async function main() {
   assert.equal(gpt.get('openai-model').closest('label').hidden,false);
   await gpt.pick('key','sk-proj-fixture','input');
   await gpt.get('test').emit('click');
-  assert.deepEqual(gpt.calls.at(-1),{provider:'openai',api_key:'sk-proj-fixture',model:'gpt-6.3-astra'});
-  await gpt.pick('openai-model','gpt-5.4');
-  await gpt.ask('刚才发生了什么');
-  assert.equal(gpt.calls.at(-1).model,'gpt-5.4');
-  assert(!Object.hasOwn(gpt.calls.at(-1),'version'));
-  assert.match(gpt.get('connection').textContent,/gpt-5.4/);
+  assert.deepEqual(gpt.calls.at(-1),{provider:'openai',api_key:'sk-proj-fixture',model:'gpt-6-luna'});
+  for (const model of ['gpt-6.2-sol','gpt-6.1-sol','gpt-5.4','gpt-5.4-mini','gpt-6-luna']) {
+    await gpt.pick('openai-model',model);
+    await gpt.ask('刚才发生了什么');
+    assert.equal(gpt.calls.at(-1).model,model);
+    assert.equal(gpt.calls.at(-1).api_key,'sk-proj-fixture');
+    assert(!Object.hasOwn(gpt.calls.at(-1),'version'));
+    assert.equal(gpt.get('connection').textContent,'已连接 · ' + model);
+  }
   const calls = gpt.calls.length;
   await gpt.pick('provider','official');
   await gpt.get('test').emit('click');

@@ -26,7 +26,7 @@ class ProviderError(Exception):
 
 _TIMEOUT = 150
 OPENAI = "https://api.openai.com/v1/responses"
-OPENAI_MODELS = ("gpt-6.3-astra", "gpt-5.4", "gpt-5.4-mini")
+OPENAI_MODELS = ("gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.4", "gpt-5.4-mini")
 _MAX_RESPONSE = 8 * 1024 * 1024  # transport safety bound, independent of token usage
 _BAD_URL = "请填写有效的公网 HTTPS 接口地址，地址中不能包含密钥、查询参数或片段。"
 _BAD_REPLY = "模型响应格式不完整或没有最终正文，请检查模型与接口是否兼容。"

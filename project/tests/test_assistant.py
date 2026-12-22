@@ -834,3 +834,17 @@ def test_openai_rejects_mixed_providers(overrides, model):
         submit("test", {"provider":"openai","api_key":"sk-proj-fixture", **overrides})
     assert exc.value.status == 422
     model.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["test", "ask"])
+def test_openai_defaults_to_luna_and_rejects_astra_before_any_call(operation, model):
+    config = {"provider": "openai", "api_key": KEY, "scope": "overview", "question": "概览"}
+    read = Mock(return_value={})
+    with pytest.raises(assistant.ProviderError) as exc:
+        submit(operation, {**config, "model": "gpt-6.3-astra"}, read)
+    assert exc.value.status == 422 and "已禁用" in str(exc.value)
+    model.assert_not_called()
+    read.assert_not_called()
+    result = submit(operation, config, read)
+    assert result["model"] == "gpt-6-luna"
+    assert all(call.args[2] == "gpt-6-luna" for call in model.call_args_list)

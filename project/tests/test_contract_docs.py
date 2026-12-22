@@ -28,3 +28,16 @@ def test_openapi_operations_match_contract_table():
         f"合同与 OpenAPI 不一致：未记录={sorted(openapi - documented)}；"
         f"合同多余={sorted(documented - openapi)}"
     )
+
+
+def test_openai_picker_matches_allowed_models_and_contract():
+    from app.modules.assistant_provider import OPENAI_MODELS
+
+    project = Path(__file__).resolve().parents[1]
+    html = (project / "app/web/index.html").read_text(encoding="utf-8")
+    options = html.split('<select id="assistant-openai-model">', 1)[1].split("</select>", 1)[0]
+    assert re.findall(r'<option value="([^"]+)"', options) == list(OPENAI_MODELS)
+    assert re.findall(r'<option value="([^"]+)" selected', options) == ["gpt-6-luna"]
+    assert "astra" not in options.lower()
+    contract = (project / "接口与数据合同.md").read_text(encoding="utf-8")
+    assert all(f"`{model}`" in contract for model in OPENAI_MODELS)
