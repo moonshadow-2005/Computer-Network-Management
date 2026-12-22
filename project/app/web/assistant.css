@@ -114,6 +114,9 @@ html:has(#assistant-dialog[open]) { overflow: hidden; }
 .assistant-config .assistant-controls { flex-wrap: wrap; gap: 4px; }
 .assistant-config .assistant-controls > span { margin-left: auto; }
 #assistant-help, .assistant-disclaimer { color: #626f88; font-size: 12px; }
+#assistant-key-error:empty { display: none; }
+#assistant-key-error { color: var(--danger); font-size: 13px; }
+#assistant-key[aria-invalid=true] { border-color: var(--danger); }
 #assistant-welcome { margin: clamp(23px, 7vh, 70px) 0 0; text-align: center; }
 #assistant-settings[open] + #assistant-welcome { margin-top: 26px; }
 #assistant-settings[open] + #assistant-welcome > svg { display: none; }

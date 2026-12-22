@@ -225,10 +225,13 @@ async function verifyProgress() {
   }
   const testStream = mockStream(state);
   const testDone = get('test').emit('click');
+  assert.equal(get('test').textContent,'测试中…');
+  assert.equal(get('connection').textContent,'正在测试连接…');
   await testStream.push({type:'progress',stage:'testing',message:'正在验证模型'});
   assert.equal(live('stage').textContent,'正在验证模型');
   testStream.end({type:'done',data:{connected:true,model:'fixture'}});
   await testDone;
+  assert.equal(get('test').textContent,'测试连接');
   assert.match(get('status').textContent,/连接成功.*用时/);
   assert.equal(live('progress'),undefined);
   assert.equal(state.timers.size,0);
@@ -570,7 +573,17 @@ async function main() {
   assert.equal(gpt.get('version').closest('label').hidden,true);
   assert.equal(gpt.get('base-url').closest('label').hidden,true);
   assert.equal(gpt.get('openai-model').closest('label').hidden,false);
+  const before = gpt.calls.length;
+  await gpt.pick('key','nms2_fixture','input');
+  await gpt.get('test').emit('click');
+  assert.equal(gpt.calls.length,before);
+  assert.equal(gpt.get('connection').textContent,'未发送');
+  assert.match(gpt.get('key-error').textContent,/nms2_.*网页管理令牌/);
+  assert.equal(gpt.get('key').value,'');
+  // Password managers may autofill a hidden, unused field on the local gateway.
+  gpt.admin.value = 'sk-proj-fixture';
   await gpt.pick('key','sk-proj-fixture','input');
+  assert.equal(gpt.get('key-error').textContent,'');
   await gpt.get('test').emit('click');
   assert.deepEqual(gpt.calls.at(-1),{provider:'openai',api_key:'sk-proj-fixture',model:'gpt-6-luna'});
   for (const model of ['gpt-6.2-sol','gpt-6.1-sol','gpt-5.4','gpt-5.4-mini','gpt-6-luna']) {
@@ -599,6 +612,7 @@ async function main() {
   await manual.pick('key','dashboard-admin','input');
   await manual.get('test').emit('click');
   assert.equal(manual.calls.length,1);
+  assert.match(manual.get('key-error').textContent,/两个输入框内容相同/);
   await manual.pick('key','personal-api-key','input');
   await manual.get('test').emit('click');
   assert.deepEqual(manual.calls.at(-1),{provider:'official',api_key:'personal-api-key'});

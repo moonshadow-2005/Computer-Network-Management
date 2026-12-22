@@ -9,6 +9,7 @@ async function check(authenticated, marker, unavailable = false) {
     if (!nodes.has(id)) nodes.set(id, {textContent:'',label:{hidden:false},closest() {return this.label;}});
     return nodes.get(id);
   };
+  get('admin-token').value = 'sk-proj-fixture';
   const requests = [];
   const context = {AbortController,setTimeout,clearTimeout,document:{getElementById:get}, fetch:async (path, options) => {
     requests.push({path, options});
@@ -22,6 +23,13 @@ async function check(authenticated, marker, unavailable = false) {
   const available = marker === '1' && !unavailable;
   assert.equal(get('admin-token').label.hidden, available);
   assert.equal(get('detail-token').label.hidden, available);
+  if (available) {
+    assert.equal(get('admin-token').value,'');
+    assert.equal(get('admin-token').disabled,true);
+  } else {
+    assert.equal(get('admin-token').value,'sk-proj-fixture');
+    await assert.rejects(context.NmsAuth.prepare({method:'POST',headers:{'X-Admin-Token':'sk-proj-fixture'}}),/模型密钥/);
+  }
   for (const path of ['/health', '/settings/write-limits/other', '/risks?next=/settings/write-limits']) {
     const ordinary = {};
     assert.equal(await context.NmsAuth.prepare(ordinary, path), ordinary);

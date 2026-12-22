@@ -10,7 +10,8 @@
   const routes = new Map(Array.from(document.querySelectorAll('.app-bar nav a, .subnav a'),
     a => [a.hash,a.textContent.trim()]));
   const currentPage = () => routes.has(location.hash) ? location.hash : '#overview';
-  const token = () => document.getElementById('admin-token').value.trim();
+  // A hidden password field can be autofilled, even after it was cleared.
+  const token = () => NmsAuth.local ? '' : document.getElementById('admin-token').value.trim();
   const history = [];
   let sampleRef = null, actionRef = null, pageRef = null, pendingPage = null;
   let conversation = 0;
@@ -252,13 +253,19 @@
     el('welcome').hidden = false;
     status();
   }
+  function keyError(message = '') {
+    el('key-error').textContent = message;
+    key.setAttribute('aria-invalid',String(!!message));
+  }
   function forgetKey() {
+    keyError();
     key.value = secret = keyOrigin = '';
-    key.placeholder = '粘贴当前服务商的 API Key';
+    key.placeholder = provider.value === 'openai' ? '粘贴 OpenAI API Key（sk- 开头）' : '粘贴当前服务商的 API Key';
   }
   function configure() {
     const local = provider.value === 'local', custom = provider.value === 'custom';
     const openai = provider.value === 'openai';
+    forgetKey();
     version.closest('label').hidden = openai;
     openaiModel.closest('label').hidden = !openai;
     endpoint.closest('label').hidden = model.closest('label').hidden = !custom;
@@ -275,7 +282,6 @@
   }
   provider.addEventListener('change', () => {
     clearChat();
-    forgetKey();
     configure();
   });
   openaiModel.addEventListener('change', () => {
@@ -292,18 +298,20 @@
     connection('Flash · ' + version.value, 'ready');
   });
   model.addEventListener('input', () => {
+    keyError();
     const suffix = model.value.trim().match(/(1017|1214)$/);
     if (suffix) version.value = suffix[1];
     connection('待测试');
   });
   key.addEventListener('input', () => {
+    keyError();
+    status();
     if (secret) clearChat();
     secret = keyOrigin = '';
     connection(key.value ? '待测试' : '待填写密钥');
   });
   el('disconnect').addEventListener('click', () => {
     clearChat();
-    forgetKey();
     endpoint.value = model.value = '';
     provider.value = 'official';
     configure();
@@ -325,9 +333,9 @@
         forgetKey();
         throw new Error('请先选择 OpenAI 官方，再输入项目密钥。');
       }
-      if (entered === token() || /^nms2_/i.test(entered)) {
+      if (/^nms2_/i.test(entered)) {
         forgetKey();
-        throw new Error('这里需要模型 API Key，请勿使用网页管理令牌。');
+        throw new Error('这是 nms2_ 开头的网页管理令牌。请改填所选服务商的模型 API Key。');
       }
       secret = entered;
       keyOrigin = origin;
@@ -338,16 +346,24 @@
       forgetKey();
       throw new Error('请先在模型连接中填写当前服务商的 API Key。');
     }
+    if (secret === token()) {
+      forgetKey();
+      throw new Error('两个输入框内容相同。请检查“运行 → 采集管理”的管理令牌，关闭密码自动填充后分别填写。');
+    }
     if (type === 'openai') return {provider:type, api_key:secret, model:openaiModel.value};
     return custom ? {provider:type, version:version.value, api_key:secret, base_url:origin, model:model.value.trim()}
       : {provider:type, api_key:secret};
   }
   function readyConfig() {
+    keyError();
     try { return credentials(); }
     catch (error) {
       settings.open = true;
       body.scrollTop = 0;
-      status(error.message, true);
+      connection('未发送', 'error');
+      status();
+      keyError(error.message);
+      key.focus();
       return null;
     }
   }
@@ -356,6 +372,8 @@
     const config = readyConfig();
     if (!config) return;
     lock(true);
+    connection('正在测试连接…');
+    el('test').textContent = '测试中…';
     const work = startProgress(true);
     try {
       const result = await request('test', config, work);
@@ -367,7 +385,11 @@
     } catch (error) {
       connection(work.stopped ? '已停止等待' : '测试失败', work.stopped ? '' : 'error');
       status(error.message, !work.stopped);
-    } finally { work.dispose(); lock(false); }
+    } finally {
+      el('test').textContent = '测试连接';
+      work.dispose();
+      lock(false);
+    }
   });
 
   function selected(id) {
@@ -440,7 +462,7 @@
       const local = result.local_profile && (available['1017'] || available['1214']);
       provider.querySelector('[value="local"]').disabled = !local;
       if (!started || (provider.value === 'local' && !local)) {
-        if (started) { clearChat(); forgetKey(); }
+        if (started) clearChat();
         provider.value = local ? 'local' : 'official';
         configure();
         settings.open = !local;

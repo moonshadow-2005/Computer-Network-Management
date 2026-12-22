@@ -47,7 +47,12 @@
     }
     for (const id of ['admin-token','detail-token']) {
       const input = document.getElementById(id);
-      if (input && state.available) input.closest('label').hidden = true;
+      if (input && state.available) {
+        // The loopback gateway authenticates independently of browser autofill.
+        input.disabled = true;
+        input.value = '';
+        input.closest('label').hidden = true;
+      }
     }
     const help = document.getElementById('auth-help');
     if (help) help.textContent = state.local
@@ -66,7 +71,13 @@
       if (!isMutation(method) && !readSettings) return options;
       await ready;
       if (state.available && !state.local) throw new Error('本机授权暂不可用，请检查连接或更新本机加密凭据。');
-      if (!state.local) return options;
+      if (!state.local) {
+        if (Object.entries(options.headers || {}).some(([name,value]) =>
+            name.toLowerCase() === 'x-admin-token' && /^\s*sk-/i.test(value))) {
+          throw new Error('管理令牌框里填了模型密钥。请改填网页管理令牌，模型密钥只填在网管助手里。');
+        }
+        return options;
+      }
       const headers = {...options.headers};
       for (const key of Object.keys(headers)) {
         if (['x-admin-token','x-nms-actor','x-nms-local-auth'].includes(key.toLowerCase())) delete headers[key];

@@ -17,7 +17,7 @@ FastAPI + SQLite + 原生网页实现故障、配置、性能、计费和安全�
 
 ## 版本与功能
 
-**当前版本 0.7.7，数据库结构为 v5。** 连接真实网页后可从 `/api/v1/health` 核对版本号与实时采集开关。见[历史升级验收](docs/课程要求逐项对照.md#dev-历史实测)。需要练习写操作时可按下文启动本机 local。11 月 17 日的 [DEV 验收记录](docs/机器状态拓扑.md) 对应 0.5.0 / v4。
+**当前版本 0.7.8，数据库结构为 v5。** 连接真实网页后可从 `/api/v1/health` 核对版本号与实时采集开关。见[历史升级验收](docs/课程要求逐项对照.md#dev-历史实测)。需要练习写操作时可按下文启动本机 local。11 月 17 日的 [DEV 验收记录](docs/机器状态拓扑.md) 对应 0.5.0 / v4。
 
 ### 本版功能
 
@@ -32,7 +32,7 @@ FastAPI + SQLite + 原生网页实现故障、配置、性能、计费和安全�
 - [性能趋势](docs/使用说明.md#查看性能趋势)默认过滤无效值并显示最新一段。可切换有效时段，或手动指定北京时间查询历史。时延、丢包率和接口速率均保留原始明细。
 - “运行与采集”可调整七类写操作的限流。默认每个管理令牌每 60 秒可分别确认 30 次告警、30 次风险，保存和删除基线共 20 次，探测、测速、手动采集各 6 次，修改限流配置 10 次。超限返回 `429`、`RATE_LIMITED` 和 `Retry-After`。配置存入 SQLite，计数在内存中。限流只统计通过令牌校验的写请求，无法防止无效令牌重试。
 - 新增[只读命令行客户端](tools/nmsctl.py)和[调用说明](skills/nms/SKILL.md)，共 37 条只读命令，复用现有 GET，支持单项查询、`brief` 汇总、`risk` 详情和 JSON、CSV 导出。
-- 后端设置 CSP、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy` 与 `X-Frame-Options` 等响应头，客户端支持时可用 gzip。直连后端时带 `?v=0.7.7` 的静态资源可缓存一年，HTML 和 API 使用 `no-store`。本机授权网关转发的响应统一使用 `no-store`。
+- 后端设置 CSP、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy` 与 `X-Frame-Options` 等响应头，客户端支持时可用 gzip。直连后端时带 `?v=0.7.8` 的静态资源可缓存一年，HTML 和 API 使用 `no-store`。本机授权网关转发的响应统一使用 `no-store`。
 
 ### 历史更新与截图
 
