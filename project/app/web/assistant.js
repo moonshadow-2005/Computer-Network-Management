@@ -129,13 +129,12 @@
       if (event.type === 'delta' && typeof event.text === 'string' && !testing) {
         if (!event.text) return;
         if (!streamText) {
-          streamText = document.createTextNode('');
-          draft.append(streamText);
+          streamText = replyWriter(draft);
           stage.textContent = '正在生成回答';
           if (firstText) record('收到首字，正在生成回答');
           firstText = false;
         }
-        streamText.appendData(event.text);
+        streamText(event.text);
       } else if (event.type === 'progress' && (typeof event.message === 'string' || event.stage === 'followup')) {
         // A second pass may query the same tool again. Keep its first result visible.
         if (event.stage === 'followup') rows.clear();
@@ -1071,16 +1070,121 @@
       } finally { lock(false); }
     });
   }
+  // Keep model output as text. Only the fixed elements below can be created.
+  function inlineText(parent, text) {
+    const parts = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g);
+    if (parts.length === 1) parent.textContent = text;
+    else parts.forEach((part, i) => {
+      if (!(i % 2)) parent.append(document.createTextNode(part));
+      else if (part.startsWith('**')) parent.append(node('strong',part.slice(2,-2)));
+      else parent.append(node('code',part.slice(1,-1)));
+    });
+  }
+  function tableCells(line, partial = false) {
+    if (!line.includes('|')) return null;
+    const text = line.trim();
+    const cells = [];
+    let pos = 0, cell = '';
+    // Escaped pipes and pipes inside inline code belong to the current cell.
+    for (const m of text.matchAll(/\\[\\|]|`[^`\n]+`|\|/g)) {
+      cell += text.slice(pos,m.index);
+      if (m[0] === '|') {
+        if (m.index) cells.push(cell.trim());
+        cell = '';
+      } else cell += m[0] === '\\|' ? '|' : m[0];
+      pos = m.index + m[0].length;
+    }
+    if (pos < text.length || cell) cells.push((cell + text.slice(pos)).trim());
+    if (cells.length >= 2 || (partial && text.startsWith('|'))) return cells;
+    return cells.length && text.startsWith('|') && text.endsWith('|') ? cells : null;
+  }
+  function replyTable(root, headings, separators) {
+    const box = node('div','','assistant-table');
+    box.setAttribute('role','region');
+    box.setAttribute('aria-label','回答表格，可横向滚动');
+    box.tabIndex = 0;
+    const table = node('table'), head = node('thead'), rows = node('tbody');
+    const align = separators.map(s => s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left');
+    function add(values, header = false) {
+      const tr = node('tr');
+      values.forEach((text,i) => {
+        const cell = node(header ? 'th' : 'td');
+        if (header) cell.setAttribute('scope','col');
+        cell.dataset.align = align[i];
+        // Keep the measured value and its parenthesized time together on narrow screens.
+        const timed = !header && text.match(/^(.+?)(（[^（）]*\d{1,2}:\d{2}[^（）]*）)$/);
+        if (!header && /^[-+]?\d+(?:[.,]\d+)*\s*[a-z%/]{1,8}$/i.test(text)) cell.className = 'assistant-quantity';
+        inlineText(cell,timed ? timed[1] : text);
+        if (timed) cell.append(node('span',timed[2],'assistant-cell-time'));
+        tr.append(cell);
+      });
+      (header ? head : rows).append(tr);
+      return tr;
+    }
+    add(headings,true);
+    table.append(head,rows);
+    box.append(table);
+    root.append(box);
+    return {count:headings.length,add};
+  }
+  // Commit complete lines once. While streaming, only the unfinished row is
+  // provisional, so a long table keeps its scroll position as new rows arrive.
+  function replyWriter(root) {
+    let candidate = null, table = null, fence = '', tail = '', preview = null, blank = null;
+    function commit(line, newline) {
+      const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      const literal = fence || marker;
+      if (!fence && marker) fence = marker[1];
+      else if (fence && marker?.[1].startsWith(fence) && !line.slice(marker[0].length).trim()) fence = '';
+      const cells = literal ? null : tableCells(line);
+      if (candidate && cells?.length === candidate.cells.length && cells.every(s => /^:?-+:?$/.test(s))) {
+        candidate.element.remove();
+        candidate.blank?.remove();
+        table = replyTable(root,candidate.cells,cells);
+        candidate = null;
+        return;
+      }
+      candidate = null;
+      if (table && cells?.length === table.count) {
+        table.add(cells);
+        return;
+      }
+      const afterTable = !!table;
+      table = null;
+      if (afterTable && !line.trim()) return;
+      const element = node('span');
+      if (literal) element.textContent = line + newline;
+      else inlineText(element,line + newline);
+      root.append(element);
+      if (cells) candidate = {cells,element,blank};
+      blank = !literal && !line.trim() ? element : null;
+    }
+    return (chunk, final = false) => {
+      if (!final && !table && preview && !chunk.includes('\n')) {
+        tail += chunk;
+        preview.appendData(chunk);
+        return;
+      }
+      const lines = (tail + chunk).split('\n');
+      tail = lines.pop();
+      if (preview) preview.remove();
+      preview = null;
+      for (const line of lines) commit(line.replace(/\r$/,''),'\n');
+      if (!tail) return;
+      if (final) return commit(tail,'');
+      const cells = table && tableCells(tail,true);
+      if (table && cells && cells.length <= table.count) {
+        preview = table.add(cells);
+      } else {
+        preview = document.createTextNode(tail);
+        root.append(preview);
+      }
+    };
+  }
   function answerText(text) {
     const value = node('div', '', 'assistant-answer');
-    // Support emphasis and short identifiers without interpreting links or HTML.
-    const parts = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g);
-    if (parts.length === 1) value.textContent = text;
-    else parts.forEach((part, i) => {
-      if (!(i % 2)) value.append(node('span',part));
-      else if (part.startsWith('**')) value.append(node('strong',part.slice(2,-2)));
-      else value.append(node('code',part.slice(1,-1)));
-    });
+    if (text.includes('|') && text.includes('\n')) replyWriter(value)(text,true);
+    else inlineText(value,text);
     return value;
   }
   function answer(data, trace) {

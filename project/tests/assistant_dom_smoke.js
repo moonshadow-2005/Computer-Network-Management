@@ -157,6 +157,56 @@ function mockStream(state) {
   };
 }
 
+async function verifyTables() {
+  const state = setup(true);
+  await state.get('open').emit('click');
+  const stream = mockStream(state);
+  const answer = [
+    '| 主机 | 平均往返时延 | 最高分段平均时延（分段起点） |',
+    '|---|---:|---|',
+    '| host-1 | 0.594 ms | 0.795 ms（21 日 19:02:54） |',
+    '| host-2 | 1.537 ms | 1.605 ms（21 日 19:02:54） |',
+    '| host-3 | 1.735 ms | 1.840 ms（22 日 00:38:54） |'
+  ].join('\r\n');
+  const pending = state.ask('对比三个主机');
+  for (let i=0; i<answer.length; i+=9) await stream.push({type:'delta',text:answer.slice(i,i+9)});
+  const table = () => state.find('table')[0].children[0];
+  function checkRows() {
+    assert.equal(state.find('table').length,1);
+    const [head,body] = table().children;
+    assert.equal(table().tag,'table');
+    assert.equal(head.children[0].children[1].dataset.align,'right');
+    assert.equal(head.children[0].children[2].scope,'col');
+    assert.equal(body.children.length,3);
+    assert.deepEqual(body.children[0].children.map(c => c.textContent),['host-1','0.594 ms','0.795 ms（21 日 19:02:54）']);
+    assert.equal(body.children[2].children[2].textContent,'1.840 ms（22 日 00:38:54）');
+    assert.doesNotMatch(table().textContent,/\||---/);
+  }
+  checkRows();
+  stream.end({type:'done',data:{answer,model:'fixture'}});
+  await pending;
+  checkRows();
+  const other = [
+    '**对比结果**','对象 | 说明',':---: | ---:', '`A|B` | **正常**', 'C\\|D | <img src=x onerror=oops>',
+    '说明中的 a / b 保持原样。','', '~~~','| a | b |','|---|---|','~~~',
+    '不完整 | 的表格','---|---|---','正文'
+  ].join('\n');
+  state.reply = async () => ({ok:true,json:async()=>({status:'ok',data:{answer:other,model:'fixture'}})});
+  await state.ask('换一组');
+  assert.equal(state.calls.at(-1).history[1].content,answer);
+  assert.equal(state.find('table').length,2);
+  const second = state.find('table')[1].children[0];
+  const [a,b] = second.children[1].children;
+  assert.equal(a.children[0].dataset.align,'center');
+  assert.equal(a.children[0].textContent,'A|B');
+  assert.equal(a.children[1].children[1].tag,'strong');
+  assert.equal(b.children[0].textContent,'C|D');
+  assert.equal(b.children[1].children.length,0);
+  assert.equal(b.children[1].textContent,'<img src=x onerror=oops>');
+  assert.match(state.find('answer')[1].textContent,/\|---\|---\|/);
+  assert.match(state.find('answer')[1].textContent,/正文$/);
+}
+
 async function verifyProgress() {
   const state = setup(true);
   const {get,find,live} = state;
@@ -701,6 +751,7 @@ async function main() {
   assert.deepEqual(local.changes,['/risks/3/acknowledge']);
   await local.get('disconnect').emit('click');
   assert.equal(local.find('answer').length,0);
+  await verifyTables();
   await verifyProgress();
   await verifySamples();
   await verifyOperations();

@@ -140,7 +140,7 @@ html:has(#assistant-dialog[open]) { overflow: hidden; }
 }
 .assistant-prompt::after { content: '↗'; font-size: 15px; color: var(--accent); }
 #assistant-dialog .assistant-prompt:hover, #assistant-dialog a.assistant-evidence:hover { background: #f2f1ff; border-color: #cecbfb; }
-#assistant-messages { display: grid; gap: 18px; }
+#assistant-messages { display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; }
 #assistant-messages:empty { display: none; }
 #assistant-dialog .assistant-user {
   justify-self: right;
@@ -156,6 +156,38 @@ html:has(#assistant-dialog[open]) { overflow: hidden; }
 .assistant-meta { margin-bottom: 7px; gap: 7px; }
 .assistant-meta strong { color: var(--accent-strong); }
 .assistant-answer, #assistant-draft { white-space: pre-wrap; line-height: 1.8; }
+/* Size reply tables to the assistant pane, independent of the dashboard grids. */
+#assistant-messages > article, #assistant-progress { min-width: 0; }
+.assistant-table {
+  margin: 10px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid #dfe4ef;
+  border-radius: 11px;
+  background: #fff;
+  white-space: normal;
+  scrollbar-width: thin;
+}
+.assistant-table:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.assistant-table table { width: 100%; min-width: 0; font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
+.assistant-table :is(th,td) {
+  min-width: 4.8em;
+  max-width: 23em;
+  padding: 9px 10px;
+  white-space: normal;
+  vertical-align: middle;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.assistant-table th { position: static; color: #424d78; background: #f0f2fd; text-wrap: balance; letter-spacing: normal; }
+.assistant-table td:first-child { color: #273856; font-weight: 550; }
+.assistant-table [data-align=right] { text-align: right; }
+.assistant-table [data-align=center] { text-align: center; }
+.assistant-table .assistant-quantity { white-space: nowrap; }
+.assistant-cell-time { display: block; color: #526483; font-size: 12px; white-space: nowrap; }
+@media(max-width: 460px) {
+  .assistant-table :is(th,td) { padding: 8px 6px; }
+}
 #assistant-progress {
   padding: 13px 15px;
   background: linear-gradient(115deg,#f5f4ff,#fff 80%);
