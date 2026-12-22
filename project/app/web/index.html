@@ -6,15 +6,15 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.8.0">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.8.0">
-  <script defer src="/static/auth.js?v=0.8.0"></script>
-  <script defer src="/static/topology.js?v=0.8.0"></script>
-  <script defer src="/static/app.js?v=0.8.0"></script>
-  <script defer src="/static/views.js?v=0.8.0"></script>
-  <link rel="stylesheet" href="/static/analytics.css?v=0.8.0">
-  <script defer src="/static/analytics.js?v=0.8.0"></script>
-  <script defer src="/static/assistant.js?v=0.8.0"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.8.1">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.8.1">
+  <script defer src="/static/auth.js?v=0.8.1"></script>
+  <script defer src="/static/topology.js?v=0.8.1"></script>
+  <script defer src="/static/app.js?v=0.8.1"></script>
+  <script defer src="/static/views.js?v=0.8.1"></script>
+  <link rel="stylesheet" href="/static/analytics.css?v=0.8.1">
+  <script defer src="/static/analytics.js?v=0.8.1"></script>
+  <script defer src="/static/assistant.js?v=0.8.1"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -64,6 +64,7 @@
       <section class="machine-map" aria-label="网络状态图">
         <div class="topology-controls">
           <h3>网络状态图</h3>
+          <button id="map-rewind" type="button" class="map-rewind"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>回放近 1 小时</button>
           <span id="machine-summary" class="sr-only" role="status">正在读取状态…</span>
           <div class="search-box"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg><input id="topology-search" type="search" aria-label="查找机器" placeholder="搜索节点或 IP" autocomplete="off"><button id="topology-search-clear" type="button" aria-label="清除搜索" hidden>×</button></div>
           <label class="highlight"><input id="topology-alerts-only" type="checkbox">突出异常与未知</label>
@@ -85,7 +86,13 @@
             </div>
             <div id="machine-topology" class="machine-diagram"><p class="loading">正在加载网络状态图…</p></div>
             <div id="machine-list" class="machine-list" hidden></div>
-            <div class="canvas-caption"><span>连线表示接口子网关系，点击查看依据</span><span id="latest-collection">正在读取采集记录…</span></div>
+            <div class="flow-bar">
+              <span class="flow-key send">发送</span><span class="flow-key receive">接收</span>
+              <span class="flow-helper">淡色为上次值</span>
+              <button id="flow-switch" type="button" aria-pressed="true">动效开</button>
+              <span id="flow-status" class="flow-status">等待读数</span>
+            </div>
+            <div class="canvas-caption"><span>线宽随速率变化 · 箭头只表示本端收发 · 点击连线查看依据</span><span id="latest-collection">正在读取采集记录…</span></div>
           </div>
           <aside id="machine-detail" class="machine-detail" aria-live="polite"></aside>
         </div>
@@ -180,6 +187,7 @@
       <div id="config-tab-topology" class="subpage config-tab" hidden>
         <h3>接口与子网关系</h3>
         <p id="topology-summary" class="footer-note"></p>
+        <div class="flow-bar"><span class="flow-key send">发送</span><span class="flow-key receive">接收</span><span class="flow-helper">淡色为上次值</span><span id="config-flow-status" class="flow-status"></span></div>
         <div id="topology-diagram" class="machine-diagram"></div>
         <div id="topology-detail" class="machine-detail"></div>
         <details><summary>查看连接依据与身份候选</summary>

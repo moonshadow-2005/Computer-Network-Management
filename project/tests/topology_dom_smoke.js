@@ -45,6 +45,26 @@ window.NmsTopology.render({...graph,nodes:[...graph.nodes,extra],machine_count:3
 const sample=find('data-node-id',extra.node_id);
 assert.equal(sample.children.find(c=>c.attributes.class==='topology-node-name').textContent,extra.label);
 assert.equal(sample.children.find(c=>c.attributes.class==='node-name').textContent,'N3');
+// Both traffic directions must follow the same curved link, never the chord.
+const end=graph.edges[0].endpoints[0];
+end.flow={sampled_at:graph.generated_at,in_rate_bps:24000,out_rate_bps:1500};
+const motions=()=>all(find('data-edge-id','pair')).filter(n=>n.tag==='animateMotion');
+window.NmsTopology.render(graph);
+assert.equal(motions().length,2);
+for(const {attributes:m} of motions()){
+  assert.match(m.path,/ C/);assert(!m.path.includes('NaN'));
+  assert.equal(m.rotate,'auto');assert.equal(m.repeatCount,'indefinite');
+}
+assert.notEqual(motions()[0].attributes.path,motions()[1].attributes.path);
+assert.equal(find('data-edge-id','pair').children[1].attributes.d,find('data-edge-id','pair').children.at(-1).attributes.d);
+end.last_flow=end.flow;end.flow=null;window.NmsTopology.render(graph);
+assert.equal(all(find('data-edge-id','pair')).filter(n=>n.attributes.class?.includes('flow-delayed')).length,2);
+window.NmsTopology.replay('history-map',{pings:[],rates:[]},0);
+assert(!all(els.get('history-map')).some(n=>n.tag==='animateMotion'));
+els.get('flow-switch').handlers.click();assert.equal(motions().length,0);
+els.get('flow-switch').handlers.click();assert.equal(motions().length,2);
+graph.generated_at='2026-11-17T08:02:30Z';window.NmsTopology.render(graph);
+assert.equal(motions().length,0);
 window.NmsTopology.clear();assert.equal(els.get('machine-topology').children.length,0);assert(els.get('machine-summary').textContent.includes('状态未知'));
 assert.equal(els.get('online-count').textContent,'—');assert.equal(els.get('node-meter').children.length,0);assert.equal(els.get('machine-list').children.length,0);
 console.log('机器拓扑检查通过：可达性与风险分离、过期/样例/未来/失败观测、列表排序/筛选/空状态/选中、适应全图、一机一点、颜色状态、点击/键盘详情、刷新保留选择、搜索缩放、文本安全与失败清空。');

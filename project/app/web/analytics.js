@@ -319,7 +319,7 @@
     }
     slider.oninput=()=>{stop();draw();};
     bar.append(play,slider,label,btn('关闭回放',()=>{stop();root.remove();}));
-    root.append(el('h3','历史观测 · 每段 '+d.step+' 秒'),bar,note('在当前逻辑布局上叠加历史分段。绿色节点有响应且无丢包，橙色表示测得丢包，绿色线表示取得接口速率，灰色表示缺测。仅供对照，不判定设备故障。'),map);
+    root.append(el('h3','历史观测 · 每段 '+d.step+' 秒'),bar,note('在当前逻辑布局上叠加历史分段。绿色节点有响应且无丢包，橙色表示测得丢包，绿色线表示取得接口速率，灰色表示缺测。蓝箭头发送，橙箭头接收。仅供对照，不判定设备故障。'),map);
     box.append(root);draw();
   }
   function report(box,d){
@@ -461,15 +461,16 @@
   $('fault-device').addEventListener('change',()=>{
     if(location.hash==='#fault/replay')$('fault-tab-replay').querySelector('button.an-primary')?.click();
   });
-  const playbackBox=$('map-playback'),toolbar=div('an-tools');
-  const loadMap=btn('回放近 1 小时',async()=>{
+  const playbackBox=$('map-playback'),loadMap=$('map-rewind');
+  loadMap.addEventListener('click',async()=>{
+    if(playbackBox.children.length){playbackBox.replaceChildren();return;}
     loadMap.disabled=true;const t=now();
+    playbackBox.append(note('正在读取历史分段…'));
     try{
       const d=await read('analysis',{from:utc(local(t-3600000)),to:utc(local(t))});
-      playbackBox.replaceChildren(toolbar);playback(playbackBox,d,d.slots-1,'history-map');
-    }catch{playbackBox.replaceChildren(toolbar,note('回放数据暂不可用。'));}
+      playbackBox.replaceChildren();playback(playbackBox,d,d.slots-1,'history-map');
+    }catch{playbackBox.replaceChildren(note('回放数据暂不可用。'),btn('关闭',()=>playbackBox.replaceChildren()));}
     finally{loadMap.disabled=false;}
   });
-  toolbar.append(loadMap,note('线宽随接口速率变化，蓝点发出、白点接收。仅表示该端收发，不能确定对端。'));
-  playbackBox.append(toolbar);navigate();
+  navigate();
 })();

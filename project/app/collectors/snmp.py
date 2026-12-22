@@ -252,6 +252,20 @@ class SnmpClient:
     def get(self, address: str, oid: str | tuple[int, ...]) -> SnmpValue:
         return self._call(address, parse_oid(oid) if isinstance(oid, str) else oid, False)
 
+    def get_many(self, address: str, oids: list[str]) -> list[SnmpValue]:
+        """One bounded read of known objects. Require an exact, ordered reply."""
+        if not 1 <= len(oids) <= 16:
+            raise ValueError("expected 1 to 16 objects")
+        keys = [parse_oid(oid) for oid in oids]
+        bindings = b"".join(_tlv(0x30, _oid(key) + b"\x05\x00") for key in keys)
+        request_id = secrets.randbelow(2**31 - 1) + 1
+        pdu = _tlv(0xA0, _integer(request_id) + _integer(0) + _integer(0) + _tlv(0x30, bindings))
+        packet = _tlv(0x30, _integer(1) + _tlv(0x04, self._community.encode("utf-8")) + pdu)
+        values = _response_values(self._exchange(address, packet, request_id), request_id, self._community)
+        if [v.oid for v in values] != keys or any(v.value is None for v in values):
+            raise SnmpError("incomplete or out-of-order GET response")
+        return values
+
     def get_next(self, address: str, oid: str | tuple[int, ...]) -> SnmpValue:
         parsed = parse_oid(oid) if isinstance(oid, str) else oid
         value = self._call(address, parsed, True)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+from datetime import datetime
 
 from app.core.network_inventory import INVENTORY_AT
 from app.modules.alarm_status import AlarmSnapshot, FRESH_SECONDS, course_network, fresh
@@ -12,6 +13,31 @@ LABELS = {"healthy": "正常", "warning": "告警", "critical": "故障", "unkno
 
 def status(state, reasons, **evidence):
     return {"state": state, "label": LABELS[state], "color": COLORS[state], "reasons": reasons, **evidence}
+
+
+RATE_FRESH_S = 60
+RATE_EXPIRE_S = 150
+
+
+def _flow_evidence(db, iface, now):
+    """An older point is a display hint only, never a replacement metric."""
+    rows = db.execute("""SELECT sampled_at,data_source,valid,invalid_reason,in_rate_bps,out_rate_bps
+        FROM metric_samples WHERE interface_id=? ORDER BY sampled_at DESC,metric_id DESC LIMIT 8""",
+        (iface,)).fetchall()
+    for i, row in enumerate(rows):
+        if not fresh(dict(row), now):
+            break
+        age = (now - datetime.fromisoformat(row["sampled_at"].replace("Z", "+00:00"))).total_seconds()
+        if age >= RATE_EXPIRE_S:
+            break
+        if row["valid"]:
+            delayed = i > 0 or age > RATE_FRESH_S
+            return {"flow": None if delayed else dict(row), "last_flow": dict(row) if delayed else None,
+                    "flow_reason": rows[0]["invalid_reason"] or ("stale" if delayed else None)}
+        # A reset, device restart or source change breaks continuity immediately.
+        if row["invalid_reason"] not in ("sample_gap", "query_failed", "first_or_previous_invalid_sample"):
+            break
+    return {"flow": None, "last_flow": None, "flow_reason": "missing"}
 
 
 def machine_topology(database, discoveries, now=None):
@@ -25,11 +51,7 @@ def machine_topology(database, discoveries, now=None):
         for iface, info in interfaces.items():
             if info["data_source"] != "live":
                 continue
-            latest = db.execute("""SELECT sampled_at,data_source,valid,in_rate_bps,out_rate_bps
-                FROM metric_samples WHERE interface_id=? ORDER BY sampled_at DESC,metric_id DESC LIMIT 1""",
-                (iface,)).fetchone()
-            if latest and latest["valid"] and fresh(dict(latest), now):
-                flows[iface] = dict(latest)
+            flows[iface] = _flow_evidence(db, iface, now)
             device = info["device_id"]
             ticks = db.execute("""SELECT sampled_at,data_source,sys_uptime_ticks,query_status
                 FROM counter_samples WHERE interface_id=? ORDER BY sampled_at DESC,sample_id DESC LIMIT 1""",
@@ -97,7 +119,8 @@ def machine_topology(database, discoveries, now=None):
             memberships.setdefault(str(net), []).append({"node_id": spec["node_id"],
                 "interface_id": row["interface_id"], "address": row["address"], "mask": row["mask"],
                 "sampled_at": row["sampled_at"], "data_source": row["data_source"], "interface": iface,
-                "flow": flows.get(row["interface_id"]) if snmp_ok and fresh(row, now) else None,
+                **(flows[row["interface_id"]] if link_state == "healthy" and row["interface_id"] in flows
+                   else {"flow": None, "last_flow": None, "flow_reason": "unavailable"}),
                 "health": status(link_state, why, events=related)})
     links, buses = [], []
     priority = {"critical": 3, "warning": 2, "unknown": 1, "healthy": 0}
@@ -124,5 +147,6 @@ def machine_topology(database, discoveries, now=None):
     counts = {state: sum(n["health"]["state"] == state for n in machine_nodes) for state in COLORS}
     return {"nodes": machine_nodes, "edges": links, "buses": buses, "counts": counts,
             "generated_at": now.isoformat(), "freshness_seconds": FRESH_SECONDS,
+            "rate_fresh_s": RATE_FRESH_S, "rate_expire_s": RATE_EXPIRE_S,
             "registered_address_count": len(alarms.devices), "machine_count": len(machine_nodes),
             "note": "圆点代表归并后的逻辑机器；线表示接口子网关系，不是已验证物理线缆。灰色表示缺少有效观测；红色表示观测到持续故障，不代表硬件损坏。"}

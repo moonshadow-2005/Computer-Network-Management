@@ -4,6 +4,8 @@ import ipaddress
 import json
 import logging
 import threading
+import time
+from datetime import datetime
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -12,6 +14,7 @@ from app.collectors import ping
 from app.collectors.snmp import SnmpClient, SnmpError
 from app.core.config import Settings
 from app.core.db import Database, utc_now
+from app.modules.alarm_status import AlarmSnapshot, course_network, fresh
 from app.modules.fault_config import record_interface_status, record_ping, save_snapshot
 from app.modules.perf_accounting import record_counter
 from app.modules.security import record_snmp_access_risk, record_utilization_risk
@@ -45,16 +48,105 @@ class CollectorService:
         self._pending_finish: tuple[str, str, str, int] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._rate_thread: threading.Thread | None = None
+        self._rate_period = max(25.0, self.settings.poll_interval_s)
+        # Only accessed inside a database write transaction.
+        self._last_fast: dict[str, float] = {}
 
     def start(self) -> None:
         if self.settings.enable_live and self.settings.poll_interval_s > 0:
             self._thread = threading.Thread(target=self._loop, name="nms-collector", daemon=True)
             self._thread.start()
+            if self.settings.snmp_community and self._rate_period < 60:
+                self._rate_thread = threading.Thread(target=self._rate_loop, name="nms-interface-rates", daemon=True)
+                self._rate_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self._rate_thread:
+            self._rate_thread.join(timeout=10)
         if self._thread:
             self._thread.join(timeout=30)
+
+    def _rate_loop(self):
+        # A single background reader. No overlapping runs or catch-up bursts.
+        delay = self._rate_period
+        while not self._stop.wait(delay):
+            start = time.monotonic()
+            try:
+                self._sample_rates()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Interface rate cycle failed (%s)", type(exc).__name__)
+            delay = max(3.0, self._rate_period - (time.monotonic() - start))
+
+    def _sample_rates(self):
+        """Read counters only on already observed course interfaces, never discover new targets."""
+        if not (self.settings.enable_live and self.settings.snmp_community and self.settings.poll_interval_s > 0):
+            return
+        snapshot = AlarmSnapshot(self.database)
+        client = SnmpClient(self.settings.snmp_community, min(self.settings.snmp_timeout_s, 1.5))
+        for node in snapshot.nodes:
+            if self._stop.is_set():
+                return
+            device_id = node["device_id"]
+            device = snapshot.devices[device_id]
+            if (device["data_source"] != "live" or not router_capable(device)
+                    or not snapshot.inventory_ok(device_id)):
+                continue
+            ports = {}
+            for row in snapshot.addresses.get(device_id, []):
+                iface = snapshot.interfaces.get(row["interface_id"])
+                if (not fresh(row, snapshot.now) or not fresh(iface, snapshot.now)
+                        or iface["device_id"] != device_id or iface["if_index"] != row["if_index"]
+                        or iface["query_status"] != "ok" or iface["oper_status"] != "up"
+                        or iface["admin_status"] != "up" or not course_network(ipaddress.ip_network(row["network"]))):
+                    continue
+                ports[iface["if_index"]] = iface
+            if not ports:
+                continue
+            # Course routers have 2–3 visible ports. Cap each PDU at 16 bindings.
+            for start in range(0, len(ports), 5):
+                if self._stop.is_set():
+                    return
+                indices = list(ports)[start:start+5]
+                keys = [SYS_UPTIME] + [f"{oid}.{idx}" for idx in indices
+                                       for oid in (IF_IN, IF_OUT, IF_DISCONTINUITY)]
+                try:
+                    values = client.get_many(device["address"], keys)
+                except SnmpError:
+                    # No invented measurement. The regular collector retains single-GET fallback.
+                    break
+                if any(type(v.value) is not int or not 0 <= v.value < 2**64 for v in values):
+                    continue
+                at = utc_now()
+                with self.database.transaction():
+                    for n, idx in enumerate(indices):
+                        incoming, outgoing, change = (v.value for v in values[1+3*n:4+3*n])
+                        self._save_counter(ports[idx], at, values[0].value, incoming, outgoing, change, fast=True)
+
+    def _save_counter(self, iface, at, uptime, incoming, outgoing, change, *, fast=False):
+        """Both writers use the same serialized transaction and monotonic sample order."""
+        iid, device_id = iface["interface_id"], iface["device_id"]
+        if self._rate_thread or fast:
+            if not fast and time.monotonic() - self._last_fast.get(iid, float("-inf")) < self._rate_period + 5:
+                return
+            previous = self.database.row("SELECT sampled_at FROM counter_samples WHERE interface_id=? "
+                                         "ORDER BY sampled_at DESC,sample_id DESC LIMIT 1", (iid,))
+            if previous:
+                gap = datetime.fromisoformat(at.replace("Z","+00:00")) - datetime.fromisoformat(
+                    previous["sampled_at"].replace("Z","+00:00"))
+                if gap.total_seconds() < 8:
+                    return
+        metric = record_counter(
+            self.database, iid, incoming if isinstance(incoming, int) else None,
+            outgoing if isinstance(outgoing, int) else None, at,
+            uptime if isinstance(uptime, int) else None, change if isinstance(change, int) else None,
+            query_status="ok" if isinstance(incoming, int) and isinstance(outgoing, int) else "error",
+            reference_speed_bps=iface["reference_speed_bps"],
+        )
+        record_utilization_risk(self.database, device_id, iid, metric["metric_id"])
+        if fast:
+            self._last_fast[iid] = time.monotonic()
 
     def _loop(self) -> None:
         while not self._stop.wait(self.settings.poll_interval_s):
@@ -188,22 +280,31 @@ class CollectorService:
             raise SnmpError("interface index table is empty")
         interfaces: list[dict] = []
         problems: list[str] = []
+        grouped = callable(getattr(snmp, "get_many", None))
         for item in index_values:
             if_index = item.value
             if not isinstance(if_index, int) or if_index <= 0:
                 problems.append("invalid interface index")
                 continue
+            oids = {"description": IF_DESCR, "admin_status": IF_ADMIN, "oper_status": IF_OPER,
+                    "high_speed": IF_HIGH_SPEED, "in_octets": IF_IN, "out_octets": IF_OUT,
+                    "discontinuity": IF_DISCONTINUITY}
+            counter_at = utc_now() if self._rate_thread else sampled_at
             fields = {}
-            for name, oid in (("description", IF_DESCR), ("admin_status", IF_ADMIN),
-                              ("oper_status", IF_OPER), ("high_speed", IF_HIGH_SPEED),
-                              ("in_octets", IF_IN), ("out_octets", IF_OUT),
-                              ("discontinuity", IF_DISCONTINUITY)):
+            if grouped:
                 try:
-                    fields[name] = snmp.get(address, f"{oid}.{if_index}").value
+                    values = snmp.get_many(address, [f"{oid}.{if_index}" for oid in oids.values()])
+                    fields = dict(zip(oids, (v.value for v in values)))
                 except SnmpError:
-                    fields[name] = None
-                    if name in {"admin_status", "oper_status", "in_octets", "out_octets"}:
-                        problems.append(f"interface {if_index}: {name} unavailable")
+                    grouped = False
+            if not grouped:
+                for name, oid in oids.items():
+                    try:
+                        fields[name] = snmp.get(address, f"{oid}.{if_index}").value
+                    except SnmpError:
+                        fields[name] = None
+                        if name in {"admin_status", "oper_status", "in_octets", "out_octets"}:
+                            problems.append(f"interface {if_index}: {name} unavailable")
             speed = (int(fields["high_speed"]) * 1_000_000
                      if isinstance(fields["high_speed"], int) and fields["high_speed"] > 0 else None)
             if speed is None:
@@ -242,16 +343,8 @@ class CollectorService:
                     interface["admin_status"], interface["oper_status"],
                     interface["query_status"], self.settings.fault_threshold,
                 )
-                metric = record_counter(
-                    self.database, interface_id,
-                    fields["in_octets"] if isinstance(fields["in_octets"], int) else None,
-                    fields["out_octets"] if isinstance(fields["out_octets"], int) else None,
-                    sampled_at, uptime if isinstance(uptime, int) else None,
-                    fields["discontinuity"] if isinstance(fields["discontinuity"], int) else None,
-                    query_status="ok" if isinstance(fields["in_octets"], int) and isinstance(fields["out_octets"], int) else "error",
-                    reference_speed_bps=speed,
-                )
-                record_utilization_risk(self.database, device_id, interface_id, metric["metric_id"])
+                self._save_counter(interface, counter_at, uptime, fields["in_octets"], fields["out_octets"],
+                                   fields["discontinuity"])
         routes: list[dict] = []
         route_complete = True
         try:
@@ -273,9 +366,14 @@ class CollectorService:
                     route_complete = False
                     continue
                 try:
-                    mask = snmp.get(address, f"{ROUTE_MASK}.{suffix}").value
-                    next_hop = snmp.get(address, f"{ROUTE_NEXT_HOP}.{suffix}").value
-                    if_index = snmp.get(address, f"{ROUTE_IF_INDEX}.{suffix}").value
+                    keys = [f"{oid}.{suffix}" for oid in (ROUTE_MASK, ROUTE_NEXT_HOP, ROUTE_IF_INDEX)]
+                    if grouped:
+                        try:
+                            mask, next_hop, if_index = (v.value for v in snmp.get_many(address, keys))
+                        except SnmpError:
+                            grouped = False
+                    if not grouped:
+                        mask, next_hop, if_index = [snmp.get(address, key).value for key in keys]
                 except SnmpError:
                     problems.append(f"route {suffix}: fields unavailable")
                     route_complete = False

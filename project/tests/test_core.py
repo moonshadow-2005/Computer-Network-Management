@@ -1529,3 +1529,26 @@ def test_database_refuses_migration_when_backup_permissions_are_ineffective(tmp_
         database.initialize()
     assert database.row("PRAGMA user_version")["user_version"] == 0
     assert not list((tmp_path / "backups").glob("*.sqlite3"))
+
+
+def test_multi_get_read_order_and_limits(monkeypatch):
+    client = SnmpClient("fixture")
+    keys = ["1.3.6.1.2.1.1.3.0","1.3.6.1.2.1.31.1.1.1.6.3"]
+    sequence = list(keys)
+    def exchange(address, packet, request_id):
+        body, _ = _expect(packet, 0x30)
+        _, _, pos = _read(body)
+        _, pos = _expect(body, 0x04, pos)
+        get, _ = _expect(body, 0xA0, pos)
+        expected = b''.join(_tlv(0x30,_oid(parse_oid(key))+b'\x05\x00') for key in keys)
+        assert get.endswith(_tlv(0x30,expected))
+        values = b''.join(_tlv(0x30, _oid(parse_oid(key))+_tlv(0x46,b'\x01')) for key in sequence)
+        pdu = _tlv(0xA2,_integer(request_id)+_integer(0)+_integer(0)+_tlv(0x30,values))
+        return _tlv(0x30,_integer(1)+_tlv(0x04,b'fixture')+pdu)
+    monkeypatch.setattr(client,'_exchange',exchange)
+    assert [v.value for v in client.get_many("192.0.2.1",keys)]==[1,1]
+    sequence.reverse()
+    with pytest.raises(SnmpError):
+        client.get_many("192.0.2.1",keys)
+    with pytest.raises(ValueError):
+        client.get_many("192.0.2.1",keys*9)

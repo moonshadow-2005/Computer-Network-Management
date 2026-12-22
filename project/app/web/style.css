@@ -634,3 +634,74 @@ summary { cursor: pointer; color: #096f92; font-weight: 600; }
   .view-toolbar { flex-wrap: wrap; }
   .auto span:last-child { display: none; }
 }
+
+/* Live map. Keep movement, measurement freshness and health visually separate. */
+.machine-map { border-color:#dfe5f1; border-radius:20px; box-shadow:0 7px 24px -16px #1e396935; }
+.topology-controls { gap:12px; padding:14px 20px; flex-wrap:wrap; }
+.topology-controls h3 { margin-right:0; }
+.topology-controls .map-rewind { margin-right:auto; font-size:12px; gap:6px; padding:7px 10px; border:1px solid #dce3f5; background:#f7f9ff; border-radius:9px; color:#4a57b9; }
+.map-rewind .i { width:16px; height:16px; }
+.machine-map:has(#history-map) :is(.topology-layout,.topology-controls .search-box,.highlight,.topology-view-switch,.map-rewind) { display:none; }
+#map-playback:not(:empty) { padding:0 16px; }
+.canvas,#topology-diagram,.an-replay .machine-diagram {
+  background-color:#f9fbff;
+  background-image:radial-gradient(#9aacc536 .85px,transparent 1px),radial-gradient(ellipse at top,#eef2ff80,transparent 72%);
+  background-size:17px 17px,auto;
+}
+.canvas .machine-diagram { padding:0 12px; }
+.canvas-bar { margin:14px 19px 0; }
+.canvas-caption { margin:9px 19px 14px; }
+.network-art .topology-network { font-size:13px; font-weight:600; fill:#485d80; }
+.network-art .topology-zone { font-size:15px; font-weight:680; }
+.network-art .zone-range { font-size:13px; font-weight:550; }
+.network-art .node-shell { filter:drop-shadow(0 3px 4px #273d7112); }
+.network-art .node-name { font-size:20px; letter-spacing:-.4px; }
+.network-art .topology-address { font:500 13px ui-monospace,Consolas,monospace; letter-spacing:-.1px; }
+.network-art .node-mark { font:700 9px system-ui; fill:white; }
+.network-art [data-node-id=DEV] .node-shell { filter:drop-shadow(0 4px 6px #26389438); }
+.network-art [data-node-id=DEV] .node-name { fill:white; }
+.network-art [data-node-id=DEV] :is(.dev-label,.topology-address) { fill:#e3eaff; font-size:13px; }
+.network-art .topology-link:is(:hover,:focus-visible) path:first-child { stroke:#b6c8ff;stroke-width:10; }
+.network-art .topology-link:is(:hover,:focus-visible) path:nth-of-type(2) { stroke-opacity:1; }
+.network-art .topology-machine:is(:hover,:focus-visible) .node-shell { filter:drop-shadow(0 5px 9px #384da52e); }
+.flow-bar { display:flex;align-items:center;gap:15px;flex-wrap:wrap;margin:3px 19px 0;font-size:12px;color:#495d79; }
+.flow-key,.flow-status { display:inline-flex;align-items:center;gap:6px; }
+.flow-key:before { content:"";width:15px;height:11px;clip-path:polygon(0 0,100% 50%,0 100%,22% 50%);background:#2765e8; }
+.flow-key.receive:before { transform:rotate(180deg);background:#e87819; }
+.flow-helper { color:#6a7891; }
+.flow-status { margin-left:auto; font-variant-numeric:tabular-nums; }
+.flow-status:before {content:"";width:7px;height:7px;border-radius:50%;background:#94a3b8; }
+.flow-status[data-quality=live]:before {background:#0aaf82;box-shadow:0 0 0 3px #0aaf8219}
+.flow-status[data-quality=delayed] {color:#946119}
+.flow-status[data-quality=delayed]:before {background:#d59a22}
+.console #flow-switch {padding:4px 9px;background:#e6ecf8;color:#495d79;border-radius:7px;font-size:12px;}
+.console #flow-switch[aria-pressed=true] {background:#eaeefe;color:#4856b7}
+#topology-diagram {margin-top:12px}
+.machine-detail {padding:19px 20px;max-height:680px;}
+.inspector-hero {padding:14px 12px;border:1px solid #e2e8fb;border-radius:14px;margin:14px 0;background:linear-gradient(120deg,#f5f7ff,#edf3fe)}
+.inspector-hero:has(.server-icon) {background:linear-gradient(120deg,#4759cc,#2d3e9a);border-color:#3848ac}
+.inspector-hero:has(.server-icon) :is(h3,span) {color:white}
+.inspector-stats {background:transparent;border-bottom:1px solid #e7ecf5;border-radius:0;margin-bottom:7px;padding:5px 0 14px}
+.inspector-stats div {padding-left:8px}
+.inspector-stats strong {font-variant-numeric:tabular-nums;color:#162a4c}
+.port-readings {display:grid;grid-template-columns:auto 1fr;gap:5px;font-size:12px;align-items:center;padding:6px 0;grid-column:1/-1;}
+.port-readings small {text-align:right;color:#60728e;font-size:11px}
+.console button.port-rate {display:grid;grid-column:1/-1;grid-template-columns:auto 1fr;width:100%;text-align:left;gap:2px 6px;background:#f4f7fc;color:#435879;border:1px solid #e8edfa;padding:7px 9px;font-size:11.5px;font-weight:500}
+.console button.port-rate:hover {border-color:#818bdd;background:#edf2ff}
+.port-rate b {text-align:right;font-weight:600}
+.port-rate small {grid-column:1/-1}
+@media(max-width:1100px){.machine-detail{max-height:none}}
+@media(max-width:700px){
+  .topology-controls {gap:9px;padding:13px}
+  .topology-controls .map-rewind {margin-left:auto;margin-right:0}
+  .flow-bar {gap:9px;margin:8px 12px;font-size:11px}
+  .flow-status {margin-left:0}
+  .canvas .machine-diagram {padding:0 5px}
+  .canvas-caption {margin:6px 12px 12px}
+  .network-art .topology-zone {font-size:17px}
+  .network-art .topology-address {font-size:14px}
+  .network-art .node-name {font-size:21px}
+}
+@media(prefers-reduced-motion:reduce){.flow-dot,#flow-switch,.flow-key,.flow-helper{display:none!important}}
+.network-art .subnet-junction {filter:drop-shadow(0 2px 3px #314c8914)}
+.network-art .topology-link path {transition:stroke-opacity .2s,stroke-width .2s}

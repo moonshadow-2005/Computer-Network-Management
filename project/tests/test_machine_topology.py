@@ -113,3 +113,82 @@ def test_batched_measurements_share_transaction_and_roll_back_together(tmp_path)
     with d.transaction():
         with d.connect() as c:c.execute("INSERT INTO metadata VALUES ('batch','committed')")
     assert d.row("SELECT value FROM metadata WHERE key='batch'")['value']=='committed'
+
+
+def test_flow_lifetime_and_counter_reset(tmp_path):
+    from app.modules.perf_accounting import record_counter
+
+    db = database(tmp_path)
+    inventory(db)
+    def counter(second, value):
+        return record_counter(db, 'r-0-1:3', value, value, ts(second), 200+second)
+    def end():
+        return branch(db)['endpoints'][0]
+
+    counter(-120, 100)
+    counter(-95, 200)
+    assert end()['flow'] is None and end()['last_flow']['in_rate_bps']==32
+    assert counter(-25, 400)['invalid_reason']=='sample_gap'
+    assert end()['flow'] is None and end()['last_flow']['sampled_at']==ts(-95)
+    assert counter(-10, 430)['valid']
+    assert end()['flow']['out_rate_bps']==16 and end()['last_flow'] is None
+    counter(0, 1)
+    assert end()['flow'] is None and end()['last_flow'] is None
+
+
+def test_flow_expires_without_current_inventory_or_fresh_samples(tmp_path):
+    from app.modules.perf_accounting import record_counter
+
+    db = database(tmp_path)
+    inventory(db)
+    def sample(second):
+        record_counter(db,'r-0-1:3',1000+second,1000+second,ts(second),2000+second)
+    for second in [-175,-150]:
+        sample(second)
+    assert branch(db)['endpoints'][0]['last_flow'] is None
+    sample(-30)
+    sample(-5)
+    assert branch(db)['endpoints'][0]['flow']['valid']
+    with db.connect() as c:
+        c.execute("UPDATE interfaces SET oper_status='down'")
+    endpoint = branch(db)['endpoints'][0]
+    assert endpoint['last_flow'] is None and endpoint['flow'] is None
+
+
+def test_counter_lane_registered_only_and_no_double_writes(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from app.collectors.snmp import SnmpClient
+    from app.modules.alarm_status import AlarmSnapshot
+    import app.service as service
+
+    db = database(tmp_path)
+    inventory(db)
+    with db.connect() as c:
+        c.execute("UPDATE devices SET data_source='live' WHERE device_id='r-0-1'")
+    monkeypatch.setattr(service,'AlarmSnapshot',lambda db:AlarmSnapshot(db,NOW))
+    settings = Settings(enable_live=True, poll_interval_s=15, snmp_community='fixture')
+    collector = CollectorService(db,settings)
+    calls = []
+    def poll(self,address,oids):
+        calls.append(address)
+        assert oids == [service.SYS_UPTIME,service.IF_IN+'.3',service.IF_OUT+'.3',service.IF_DISCONTINUITY+'.3']
+        return [SimpleNamespace(value=v) for v in (5000,100*len(calls),400*len(calls),0)]
+    monkeypatch.setattr(SnmpClient,'get_many',poll)
+    monkeypatch.setattr(service,'utc_now',iter([ts(-50),ts(-25),ts(-24),ts()]).__next__)
+    for field in [dict(enable_live=False),dict(poll_interval_s=0),dict(snmp_community=None)]:
+        CollectorService(db,replace(settings,**field))._sample_rates()
+    assert not calls
+    collector._rate_thread=threading.current_thread()
+    collector._sample_rates()
+    collector._sample_rates()
+    collector._sample_rates()
+    iface = db.row("SELECT * FROM interfaces WHERE interface_id='r-0-1:3'")
+    with db.transaction():
+        collector._save_counter(iface,ts(-35),5000,0,0,0)
+    assert calls == ['192.168.0.1']*3
+    assert db.row("SELECT count(*) n FROM counter_samples")['n']==2
+    assert branch(db)['endpoints'][0]['flow']['in_rate_bps']==32
+    assert db.row("SELECT count(*) n FROM collector_runs")['n']==0
+    store_inventory(db,'r-0-1',ts(0),[],'unavailable')
+    collector._sample_rates()
+    assert len(calls)==3
