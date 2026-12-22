@@ -30,7 +30,7 @@
         $(field).disabled = pairs;
       }
     }
-    if (view === 'operations') $('admin-access').hidden = selected.hash === '#operations/runs';
+    if (view === 'operations') $('admin-access').hidden = ['#operations/runs','#operations/health'].includes(selected.hash);
     const title = titles.get(view);
     $('page-title').textContent = view === 'overview' ? '网络概览' : title;
     document.title = [selected?.textContent.trim(), title, '第 2 组网络管理'].filter(Boolean).join(' · ');

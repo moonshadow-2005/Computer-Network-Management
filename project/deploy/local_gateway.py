@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gzip
 import hmac
 import http.client
 import json
@@ -227,15 +228,21 @@ class Handler(BaseHTTPRequestHandler):
         self.reject(403, "Cross-origin access is not enabled.")
 
     def assistant_read(self, path):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port, timeout=20)
+        history = path.startswith("/api/v1/analysis?")
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port, timeout=65 if history else 20)
         try:
             # Only the authorization check needs the dashboard credential.
             headers = {"X-Admin-Token":self.server.token} if path == AUTH_PATH else {}
+            if history:
+                headers["Accept-Encoding"] = "gzip"
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
             if response.status != 200:
                 raise ValueError("Dashboard read failed.")
-            return json.loads(response.read())["data"]
+            raw = response.read()
+            if history and response.getheader("Content-Encoding")=="gzip":
+                raw = gzip.decompress(raw)
+            return json.loads(raw)["data"]
         finally:
             connection.close()
 
@@ -347,6 +354,8 @@ class Handler(BaseHTTPRequestHandler):
         # Forward only an explicit header allowlist. Never forward arbitrary credentials or cookies.
         headers = {name: self.headers[name] for name in ("Accept", "Content-Type")
                    if name in self.headers}
+        if parsed.path == "/api/v1/analysis" and "gzip" in self.headers.get("Accept-Encoding",""):
+            headers["Accept-Encoding"] = "gzip"
         if authorize:
             headers["X-Admin-Token"] = server.token
             headers["X-NMS-Actor"] = "local-gateway"

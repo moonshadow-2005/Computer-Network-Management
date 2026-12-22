@@ -6,12 +6,12 @@ const vm = require('node:vm');
 
 const routes = {
   overview: [],
-  fault: ['current', 'observations', 'history', 'diagnostics', 'ping'],
+  fault: ['current', 'observations', 'history', 'diagnostics', 'ping', 'replay'],
   config: ['devices', 'interfaces', 'addresses', 'discovery', 'routes', 'topology', 'snapshots'],
-  performance: ['latency', 'rates', 'iperf'],
-  accounting: ['interfaces', 'pairs'],
+  performance: ['latency', 'rates', 'iperf', 'history'],
+  accounting: ['interfaces', 'pairs', 'analysis'],
   security: ['risks', 'scans', 'baselines', 'checks', 'changes', 'rules'],
-  operations: ['collect', 'runs', 'limits'],
+  operations: ['collect', 'runs', 'limits', 'health'],
 };
 const read = file => fs.readFileSync(path.join(__dirname, '../app/web', file), 'utf8');
 const html = read('index.html');
@@ -105,7 +105,7 @@ function check(view, tab) {
       assert.equal(get(id).disabled, tab === 'pairs', location.hash);
     }
   }
-  if (view === 'operations') assert.equal(get('admin-access').hidden, tab === 'runs', location.hash);
+  if (view === 'operations') assert.equal(get('admin-access').hidden, ['runs', 'health'].includes(tab), location.hash);
 }
 function visit(hash, view, tab) {
   location.hash = hash;

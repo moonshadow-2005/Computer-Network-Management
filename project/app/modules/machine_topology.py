@@ -19,6 +19,25 @@ def machine_topology(database, discoveries, now=None):
     now = alarms.now
     interfaces = alarms.interfaces
     risks = database.rows("SELECT risk_id,device_id,rule_id,state,last_seen,data_source FROM risks WHERE state IN ('open','acknowledged')")
+    # Indexed lookups only. Never replace an invalid latest interval with an older one.
+    flows, uptime = {}, {}
+    with database.connect(read_only=True) as db:
+        for iface, info in interfaces.items():
+            if info["data_source"] != "live":
+                continue
+            latest = db.execute("""SELECT sampled_at,data_source,valid,in_rate_bps,out_rate_bps
+                FROM metric_samples WHERE interface_id=? ORDER BY sampled_at DESC,metric_id DESC LIMIT 1""",
+                (iface,)).fetchone()
+            if latest and latest["valid"] and fresh(dict(latest), now):
+                flows[iface] = dict(latest)
+            device = info["device_id"]
+            ticks = db.execute("""SELECT sampled_at,data_source,sys_uptime_ticks,query_status
+                FROM counter_samples WHERE interface_id=? ORDER BY sampled_at DESC,sample_id DESC LIMIT 1""",
+                (iface,)).fetchone()
+            if (ticks and fresh(dict(ticks),now) and ticks["query_status"]=="ok"
+                    and str(ticks["sys_uptime_ticks"]).isdigit() and
+                    ticks["sampled_at"]>uptime.get(device, ("",))[0]):
+                uptime[device] = (ticks["sampled_at"], int(ticks["sys_uptime_ticks"])/100)
     machine_nodes, memberships = [], {}
     for spec in alarms.nodes:
         members = spec["member_ids"]
@@ -47,7 +66,7 @@ def machine_topology(database, discoveries, now=None):
             reasons = ["最近 180 秒内缺少有效的在线证据，尚未核实持续不可达。"]
         if len(events) > len(confirmed):
             reasons.append(f"另有 {len(events)-len(confirmed)} 条观察记录，未计入故障告警。")
-        node = {**spec, "kind": "machine", "health": status(state, reasons,
+        node = {**spec, "kind": "machine", "agent_uptime_s": uptime.get(device_id,(None,None))[1], "health": status(state, reasons,
                 sampled_at=ping.get("sampled_at") if ping else None,
                 ping=ping, discovery=inv, events=events, risks=live_risks),
                 "data_source": "live" if reachable or snmp_ok or confirmed else "none"}
@@ -78,6 +97,7 @@ def machine_topology(database, discoveries, now=None):
             memberships.setdefault(str(net), []).append({"node_id": spec["node_id"],
                 "interface_id": row["interface_id"], "address": row["address"], "mask": row["mask"],
                 "sampled_at": row["sampled_at"], "data_source": row["data_source"], "interface": iface,
+                "flow": flows.get(row["interface_id"]) if snmp_ok and fresh(row, now) else None,
                 "health": status(link_state, why, events=related)})
     links, buses = [], []
     priority = {"critical": 3, "warning": 2, "unknown": 1, "healthy": 0}

@@ -173,7 +173,21 @@ def _c(name: str, gui: str, summary: str, **kwargs: Any) -> Command:
     return Command(name, gui, summary, **kwargs)
 
 
+# Standalone copies keep the same stdlib-only wire contract.
+try:
+    from app.core.read_queries import ANALYSIS, MONITORING, window_query
+except ModuleNotFoundError:
+    ANALYSIS, MONITORING = "/analysis", "/monitoring"
+
+    def window_query(start, end):
+        return {"from": _format_z(start), "to": _format_z(end)}
+
+
 COMMANDS: tuple[Command, ...] = (
+    _c("analysis", "性能 → 历史分析", "查历史分段、环比、偏离及事件（默认最近 24 小时）",
+       path="/api/v1"+ANALYSIS, time_window=True,
+       flags=(Flag("--source", "source", "choice", choices=("live", "sample"), help="数据来源"),)),
+    _c("monitoring", "运行 → 系统健康", "查采集覆盖与运行质量", path="/api/v1"+MONITORING),
     # ---- 基础 -------------------------------------------------------------
     _c(
         "health",
@@ -827,7 +841,7 @@ def _build_window(
         if start >= end:
             raise UsageError("--from 必须早于 --to")
         return start, end
-    if command.name == "brief":
+    if command.name in ("brief", "analysis"):
         # brief 的默认窗口：最近 24 小时。
         end = now()
         if end.tzinfo is None:
@@ -854,8 +868,7 @@ def _build_query(
         if flag.key in values:
             query[flag.key] = _query_value(values[flag.key])
     if command.time_window and window is not None:
-        query["from"] = _format_z(window[0])
-        query["to"] = _format_z(window[1])
+        query.update(window_query(*window))
     if command.paginated:
         query["limit"] = options.limit
         query["offset"] = options.offset

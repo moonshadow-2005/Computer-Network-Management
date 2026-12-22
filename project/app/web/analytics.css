@@ -1,0 +1,56 @@
+#view-accounting:has(#accounting-tab-analysis:not([hidden])) > .form-row,
+#view-fault:has(#fault-tab-replay:not([hidden])) > #fault-filter-summary {display:none}
+.analytics{--accent:#5048c4;min-width:0;max-width:100%;color:#1b2c48;line-height:1.55}
+.analytics h3{margin:1.2rem 0 .5rem;font-size:1.12rem;letter-spacing:.01em}
+.analytics > h3:first-child{margin-top:.55rem}
+.an-tools,.an-legend{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:12px 0}
+.analytics label{display:inline-flex;flex-direction:column;gap:4px;color:#506480;font-size:13px;font-weight:600;max-width:100%}
+.analytics input,.analytics select{min-height:36px;max-width:100%;min-width:0;padding:6px 9px;border:1px solid #cdd6e5;border-radius:8px;background:white;font-size:14px;color:#1d3454}
+.analytics input[type=range]{accent-color:var(--accent);flex:1;min-width:140px;padding:0}
+.analytics button{font-size:13px;min-height:36px;padding:6px 12px;border-radius:9px;white-space:normal}
+.analytics button.an-primary{background:var(--accent);color:white}
+.analytics button.an-link{color:var(--accent);background:transparent;border:0;padding:0;min-height:24px;font-weight:650;box-shadow:none}
+.analytics button.an-link:hover{text-decoration:underline}
+.an-body,.an-chart{min-width:0;max-width:100%;margin:10px 0}
+.an-note{font-size:13px;color:#576d88;line-height:1.65;overflow-wrap:anywhere;margin:8px 0}
+.an-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:12px;margin:16px 0}
+.an-stat{background:linear-gradient(126deg,#f3f5ff,#f5fafc);border:1px solid #e2e7f3;border-radius:14px;padding:16px 18px;display:grid;gap:6px}
+.an-stat span{font-size:13px;color:#536585}
+.an-stat strong{font-size:clamp(17px,1.5vw,22px);letter-spacing:-.02em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.an-table{border-radius:12px;overflow:auto;border:1px solid #e0e7f0;margin:13px 0;max-height:460px;max-width:100%}
+.an-table table{border:0;width:100%;margin:0;min-width:0;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:13px;border-collapse:collapse}
+.an-table th,.an-table td{padding:10px 14px;white-space:nowrap;border:0;border-bottom:1px solid #e9eef7;text-align:left}
+.an-table th{background:#f3f6fb;color:#546688;position:sticky;top:0;z-index:1}
+.an-table tbody tr:hover{background:#f7f8ff}
+.an-table input{width:88px}
+.an-body>svg{width:100%;height:auto;display:block;min-width:0;background:#fafbff;border-radius:12px;padding:6px}
+.an-body>svg text{fill:#526685;font:13px system-ui}
+.an-legend{font-size:13px;font-weight:600;gap:16px}
+.an-bar{display:grid;gap:3px}
+.an-bar progress{height:6px;width:100px;accent-color:#5853cb}
+.analytics details{margin:16px 0;padding:14px;border:1px solid #e0e7f0;border-radius:12px}
+.analytics summary{cursor:pointer;font-weight:600}
+.an-inline,.an-replay{padding:14px;border:1px solid #dee6f3;border-radius:14px;background:white;margin:14px 0}
+.an-inline .an-table{max-height:220px}
+.an-inline .an-table td,.an-inline .an-table th{padding:7px 9px}
+dialog.an-enlarge{width:min(1050px,94vw);max-width:95vw;max-height:90dvh;overflow:auto;border:0;border-radius:18px;padding:22px}
+.an-enlarge::backdrop{background:#14244277}
+#map-playback .an-tools{align-items:center;margin:6px 0}
+#map-playback .an-note{font-size:12px;margin:0}
+.an-replay .machine-diagram{height:auto;max-height:55vh;overflow:auto}
+.an-replay .machine-diagram svg{min-width:680px}
+@media(prefers-reduced-motion:reduce){.flow-dot{display:none}}
+@media(max-width:650px){
+  .an-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .an-stat{padding:11px}.analytics .an-tools{gap:8px}
+  .an-body>svg text{font-size:16px}
+  .analytics button{padding:7px 9px}
+  .an-inline{padding:8px}
+}
+@media print{
+  body:has(.subpage.analytics:not([hidden])) :is(.app-bar,.notice,.subnav,.form-row,.an-tools,button,#admin-access,.analytics details,header,.topbar){display:none!important}
+  .analytics .an-table{overflow:visible;max-height:none}
+  .analytics .an-table th,.analytics .an-table td{font-size:9px;padding:4px;white-space:normal}
+  .analytics .an-stat,.analytics svg,.analytics tr{break-inside:avoid}
+  body:has(.subpage.analytics:not([hidden])),body:has(.subpage.analytics:not([hidden])) main{display:block;margin:0;padding:0;width:100%;max-width:none;overflow:visible}
+}

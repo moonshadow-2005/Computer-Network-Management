@@ -5,6 +5,7 @@ by the caller, including the time spent on the single permitted retry.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import http.client
 import ipaddress
 import json
@@ -269,6 +270,20 @@ class _VisibleAnswer:
         return answer
 
 
+meter = ContextVar("assistant_meter", default=None)
+
+
+def _usage(obj):
+    if not isinstance(obj, dict):
+        return None
+    incoming = obj.get("input_tokens", obj.get("prompt_tokens"))
+    outgoing = obj.get("output_tokens", obj.get("completion_tokens"))
+    details = obj.get("input_tokens_details") or obj.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens", obj.get("prompt_cache_hit_tokens", 0)) if isinstance(details,dict) else 0
+    if all(type(x) is int and 0 <= x <= 10**10 for x in (incoming,outgoing,cached)) and cached <= incoming:
+        return dict(input=incoming, output=outgoing, cached=cached)
+
+
 class _ChatReply:
     """Read UTF-8 SSE events as they arrive. Also accept a single JSON body."""
 
@@ -277,6 +292,7 @@ class _ChatReply:
         self.buffer = bytearray()
         self.mode = None
         self.finished = False
+        self.usage = None
 
     def feed(self, data):
         start = len(self.buffer)
@@ -294,10 +310,20 @@ class _ChatReply:
         del self.buffer[:pos]
 
     def _line(self, line):
-        if self.finished or not line.startswith("data:"):
+        if not line.startswith("data:"):
             return
         self.mode = "sse"
         raw = line[5:].strip()
+        if self.finished:
+            # Some compatible providers emit a usage-only frame after finish_reason.
+            if raw.startswith("{") and '"usage"' in raw:
+                try:
+                    info = json.loads(raw)
+                    if isinstance(info,dict) and info.get("choices")==[]:
+                        self.usage = _usage(info.get("usage")) or self.usage
+                except ValueError:
+                    pass
+            return
         if raw == "[DONE]":
             self._done()
         elif raw:
@@ -309,6 +335,7 @@ class _ChatReply:
     def _event(self, event, *, stream):
         if not isinstance(event, dict) or "error" in event:
             raise ProviderError(502, _BAD_REPLY)
+        self.usage = _usage(event.get("usage")) or self.usage
         choices = event.get("choices")
         if stream and choices == []:
             return  # usage-only event
@@ -384,6 +411,7 @@ class _ResponsesReply(_ChatReply):
         if (not isinstance(event, dict) or event.get("status") != "completed" or event.get("error")
                 or not isinstance(event.get("output"), list)):
             raise ProviderError(502, _BAD_REPLY)
+        self.usage = _usage(event.get("usage"))
         text = "".join(part["text"] for item in event["output"] if self._message(item)
                        for part in item.get("content", []) if isinstance(part, dict)
                        and part.get("type") == "output_text" and isinstance(part.get("text"), str))
@@ -440,7 +468,10 @@ def complete(endpoint: str, api_key: str, model: str, messages: list[dict], *,
             status, data = send(payload)
         if status == 200:
             reply.feed(data)
-            return reply.finish()
+            answer = reply.finish()
+            if meter.get() is not None:
+                meter.get().append(reply.usage)
+            return answer
         if openai and status in (403, 404):
             raise ProviderError(502, "请核对 OpenAI 项目的模型权限、可用地区，或选择其他模型测试。")
         if openai and status == 429:

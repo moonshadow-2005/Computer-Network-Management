@@ -6,13 +6,15 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.7.8">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.7.8">
-  <script defer src="/static/auth.js?v=0.7.8"></script>
-  <script defer src="/static/topology.js?v=0.7.8"></script>
-  <script defer src="/static/app.js?v=0.7.8"></script>
-  <script defer src="/static/views.js?v=0.7.8"></script>
-  <script defer src="/static/assistant.js?v=0.7.8"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.8.0">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.8.0">
+  <script defer src="/static/auth.js?v=0.8.0"></script>
+  <script defer src="/static/topology.js?v=0.8.0"></script>
+  <script defer src="/static/app.js?v=0.8.0"></script>
+  <script defer src="/static/views.js?v=0.8.0"></script>
+  <link rel="stylesheet" href="/static/analytics.css?v=0.8.0">
+  <script defer src="/static/analytics.js?v=0.8.0"></script>
+  <script defer src="/static/assistant.js?v=0.8.0"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -68,6 +70,7 @@
           <div class="topology-view-switch" role="group" aria-label="展示方式"><button id="topology-view-map" type="button" aria-pressed="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2h6v6H9z M2 16h6v6H2z M16 16h6v6h-6z M12 8v4 M5 16v-4h14v4"/></svg>拓扑</button><button id="topology-view-list" type="button" aria-pressed="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h13 M8 12h13 M8 19h13 M3 5h.5 M3 12h.5 M3 19h.5"/></svg>列表</button></div>
           <button id="topology-expand" class="icon-button" type="button" title="展开状态图" aria-label="展开状态图" aria-pressed="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6 M14 4h6v6 M20 14v6h-6 M10 20H4v-6 M8 16l8-8"/></svg></button>
         </div>
+        <div id="map-playback" class="analytics"></div>
         <p id="topology-search-note" role="status" hidden></p>
         <div class="topology-layout">
           <div class="canvas">
@@ -108,7 +111,9 @@
         <a href="#fault/history" aria-controls="fault-tab-history"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>恢复历史</a>
         <a href="#fault/diagnostics" aria-controls="fault-tab-diagnostics"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>故障诊断</a>
         <a href="#fault/ping" aria-controls="fault-tab-ping"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 15l4-5 3 3 6-8"/></svg>连通样本</a>
+        <a href="#fault/replay" aria-controls="fault-tab-replay"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>故障回放</a>
       </nav>
+      <div id="fault-tab-replay" class="subpage analytics" hidden></div>
       <div class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
       <p id="fault-filter-summary" class="footer-note" role="status">正在读取故障与连通性历史…</p>
       <div id="fault-tab-current" class="subpage">
@@ -201,7 +206,9 @@
         <a href="#performance/latency" aria-controls="performance-tab-latency"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>时延与丢包</a>
         <a href="#performance/rates" aria-controls="performance-tab-rates"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 20V4M3 20h18M7 15l4-5 3 3 6-8M15 5h5v5"/></svg>接口速率</a>
         <a href="#performance/iperf" aria-controls="performance-tab-iperf"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>网络测速</a>
+        <a href="#performance/history" aria-controls="performance-tab-history"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>历史分析</a>
       </nav>
+      <div id="performance-tab-history" class="subpage analytics" hidden></div>
       <div id="performance-tab-latency" class="subpage">
         <div class="trend-toolbar">
           <h3>端到端时延与丢包趋势</h3>
@@ -267,7 +274,9 @@
       <nav class="subnav" aria-label="计费分区">
         <a href="#accounting/interfaces" aria-controls="accounting-tab-interfaces"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19V9M12 19V4M19 19v-6"/></svg>接口流量</a>
         <a href="#accounting/pairs" aria-controls="accounting-tab-pairs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h7v6H2zM15 14h7v6h-7zM9 7h9v4M15 17H6v-4"/></svg>网元对流量</a>
+        <a href="#accounting/analysis" aria-controls="accounting-tab-analysis"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>流量排行</a>
       </nav>
+      <div id="accounting-tab-analysis" class="subpage analytics" hidden></div>
       <div class="form-row"><button id="traffic-15m" class="secondary" type="button">最近 15 分钟</button><button id="traffic-1h" class="secondary" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
       <form id="traffic-form" class="form-row">
         <label id="traffic-interface-field">接口 <select id="traffic-interface" required><option value="">先等待接口采样</option></select></label>
@@ -363,7 +372,9 @@
         <a href="#operations/collect" aria-controls="operations-tab-collect"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5v5h5M20 19v-5h-5M4 10a8 8 0 0 1 15-2M20 14a8 8 0 0 1-15 2"/></svg>采集管理</a>
         <a href="#operations/runs" aria-controls="operations-tab-runs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5"/></svg>采集记录</a>
         <a href="#operations/limits" aria-controls="operations-tab-limits"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>写操作限流</a>
+        <a href="#operations/health" aria-controls="operations-tab-health"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>系统健康</a>
       </nav>
+      <div id="operations-tab-health" class="subpage analytics" hidden></div>
       <div id="admin-access">
         <p id="auth-help" class="footer-note">正在检查本机管理授权…</p>
         <label>管理令牌 <input id="admin-token" type="password" autocomplete="off" placeholder="在此填写本人的管理令牌"></label>

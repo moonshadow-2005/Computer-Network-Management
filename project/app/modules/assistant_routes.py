@@ -82,7 +82,7 @@ def register_assistant(app, require_admin, reply):
 
         def read(path):
             future = asyncio.run_coroutine_threadsafe(_read(app,path), loop)
-            return future.result(timeout=20)
+            return future.result(timeout=65 if path.startswith("/analysis?") else 20)
 
         try:
             stream = None

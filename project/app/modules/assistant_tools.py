@@ -836,3 +836,60 @@ def evidence_summary(name: str, result: dict) -> str:
     if result.get("unavailable"):
         parts.append("部分数据未知")
     return " · ".join(parts)
+
+
+def history_evidence(data, query, targets, event_id=None):
+    """Project only typed values. Addresses, snapshot content and arbitrary labels stay local."""
+    if any(data.get(k) != query[q] for k, q in (("start","from"),("end","to"),("source","source"))):
+        raise ValueError("window mismatch")
+    result = {**query, "truncated": data.get("truncated") is True,
+              "slots":_int(data["slots"]), "step_seconds":_int(data["step"])}
+    devices = set(t.partition(":")[0] for t in targets)
+    for node in NODES:
+        if devices.intersection(node["aliases"]):
+            devices.add(node["device_id"])
+    def summary(row):
+        return {k: (_bytes(row.get(k)) if k in ("inbound", "outbound") else _number(row.get(k)))
+                for k in ("good","n","rtt","loss","rx","tx","util","inbound","outbound","covered") if k in row}
+    for kind in ("pings","rates"):
+        rows = []
+        for r in data[kind]:
+            ident = _id(r["id"], kind=="rates")
+            if not ident or (devices and ident.split(":")[0] not in devices):
+                continue
+            if kind=="rates" and any(":" in t for t in targets) and ident not in targets:
+                continue
+            now = summary(r["now"])
+            peak = max(r["observations"], key=lambda x: _int(x.get("consecutive")) or 0, default={})
+            obs = {}
+            if peak:
+                obs = {k:_number(peak.get(k)) for k in ("baseline","threshold","value","consecutive")}
+                obs["metric"] = _choice(peak.get("metric"), ("loss","rtt","util","rate"))
+                obs["at"] = _stamp(_date(data["start"]) + timedelta(seconds=_int(peak["slot"])*_int(data["step"])))
+            # Bound the time series sent to the provider. The browser fetches all points.
+            keys = ("rtt","loss") if kind=="pings" else ("rate","util")
+            peaks = {}
+            for key in keys:
+                highest = max((p for p in r["points"] if _number(p.get(key)) is not None),
+                              key=lambda p:p[key], default=None)
+                if highest:
+                    peaks[key] = {"value":highest[key], "slot":_int(highest["slot"])}
+            rows.append(dict(id=ident, now=now, previous=summary(r["previous"]), peak=obs,
+                             maxima=peaks, empty_slots=sum(not p["good"] for p in r["points"]),
+                             last=_stamp(_date(r["now"].get("last")))))
+        if kind=="rates":
+            rows.sort(key=lambda r: (r["now"].get("inbound") or 0)+(r["now"].get("outbound") or 0), reverse=True)
+        result[kind] = rows[:16]
+        result[kind+"_count"] = len(rows)
+    result["events"] = [dict(id=_int(e.get("event_id")), device=_id(e["device_id"]),
+        kind=_choice(e.get("type"), _FAULTS),
+        **{key:_stamp(_date(e.get(key))) for key in ("first_seen","acknowledged_at","recovered_at")})
+        for e in data["events"] if _id(e["device_id"]) and (not devices or e["device_id"] in devices)
+        and (event_id is None or event_id==e.get("event_id"))][:10]
+    result["changes"] = [dict(device=_id(c["device"]), at=_stamp(_date(d["at"])),
+        before=_int(d["before"]), after=_int(d["after"]), partial=bool(d["incomplete"]),
+        counts={k:_int(v) for k,v in d["counts"].items() if re.fullmatch(
+            r"(interfaces|routes|addresses)\.(added|removed|changed)", k)})
+        for c in data["configs"] if _id(c["device"]) and (not devices or c["device"] in devices)
+        for d in c["diffs"]][:12]
+    return result

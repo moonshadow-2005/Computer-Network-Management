@@ -377,6 +377,7 @@
     const work = startProgress(true);
     try {
       const result = await request('test', config, work);
+      window.NmsAnalytics?.usage(result);
       if (!result?.connected) throw new Error('未能验证模型连接。');
       connection('已连接 · ' + currentModel(), 'connected');
       status('连接成功，用时 ' + work.duration() + '。可使用 ' + result.model + ' 提问。');
@@ -418,6 +419,10 @@
     const selection = pageSelection(page);
     if (selection) el('page').textContent += ' · ' + selection;
     const prompts = {
+      '#performance/history':'按当前时段对比三台主机的 Ping 趋势，标出异常对象。',
+      '#accounting/analysis':'按当前时段列出接口流量排行，说明覆盖和环比。',
+      '#fault/replay':'复盘当前时段的故障，对照配置快照与性能变化。',
+      '#operations/health':'检查系统健康、采集覆盖与成功率。',
       '#overview':'全网运行情况如何？哪些问题需要我先处理？',
       '#fault':'当前有哪些已核实的故障？列出证据和排查顺序。',
       '#config':'比较 R1 最近两份配置快照，哪些变化需要复核？',
@@ -438,7 +443,7 @@
     el('prompts').replaceChildren();
     for (const text of [prompts[page] || prompts[primary],
       primary === '#performance' ? samplePrompt : primary === '#fault' ? prompts['#operations'] : '有哪些观察记录尚未达到告警条件？',
-      primary === '#security' ? prompts['#overview'] : prompts['#security/scans'],
+      primary === '#security' ? prompts['#overview'] : primary === '#overview' ? '画出三台主机近 24 小时的 Ping 曲线。' : prompts['#security/scans'],
       '请从 host-1 向 host-2 发起一次测速，2 秒，10 Mbps。', '请对 DEV 执行一轮采集。']) {
       const prompt = button(text, 'assistant-prompt');
       prompt.addEventListener('click', () => {
@@ -1023,6 +1028,8 @@
     const meta = node('div', '', 'assistant-meta');
     meta.append(node('strong','网管助手'),node('span',data.model));
     reply.append(meta,trace,answerText(data.answer));
+    window.NmsAnalytics?.usage(data,reply);
+    if (data.chart) window.NmsAnalytics?.inline(reply,data.chart);
     const destination = navigation(reply,data);
     if (data.evidence?.length) {
       reply.append(node('div','数据依据','assistant-sources'));
@@ -1039,6 +1046,8 @@
   }
   function chatPayload(config, text) {
     const payload = {...config, question:text, scope:el('scope').value, page:currentPage(), history:history.slice(-8)};
+    const range = window.NmsAnalytics?.range(payload.page);
+    if (range) payload.history_window = range;
     const selection = pageSelection(payload.page);
     if (selection) payload.selected = selection;
     if (sampleRef) payload.sample_ref = sampleRef;

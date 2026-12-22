@@ -112,6 +112,7 @@
       box.append(stats);
       row(box,'节点角色',item.node_id==='DEV'?'管理主机':item.test_roles.length?'路由器 · 测试主机':/^R\d+$/.test(item.label)?'路由器':'其他节点');
       row(box,'可达性',reach.label);
+      row(box,'管理代理运行',duration(item.agent_uptime_s));
       row(box,'关联连接',graph.edges.filter(e=>e.source===item.node_id||e.target===item.node_id).length+' 条');
       row(box,'最近观测',clock([ping?.sampled_at,h.discovery?.sampled_at].filter(Boolean).sort().pop()));
       const info=el('details','','inspector-info');info.open=!!open;
@@ -140,6 +141,7 @@
       box.append(el('h3',item.source+' → '+dest),el('p',item.network,'link-network'));
       for(const end of item.endpoints){
         box.append(el('h4',end.node_id+' · '+end.health.label));
+        if(end.flow)row(box,'接口入 / 出',rate(end.flow.in_rate_bps)+' / '+rate(end.flow.out_rate_bps));
         row(box,'接口',end.interface_id);row(box,'地址',end.address);row(box,'掩码',end.mask);
         row(box,'采样时间',clock(end.sampled_at));
         for(const r of end.health.reasons||[])box.append(el('p',r,'topology-reason'));
@@ -161,12 +163,17 @@
   }
   // The three groups are course subnets. All connecting paths and status
   // colours come from the API. No decorative or inferred links are added.
-  function paint(container, detailId) {
+  const rate = n => Number.isFinite(n) ? typeof formatRate==='function' ? formatRate(n) : n+' bit/s' : '—';
+  const duration = n => Number.isFinite(n) ? Math.floor(n/86400)+' 天 '+Math.floor(n/3600%24)+' 小时 '+Math.floor(n/60%60)+' 分' : '—';
+  const flowText = e => e.interface_id+' · 入 '+rate(e.flow?.in_rate_bps)+' · 出 '+rate(e.flow?.out_rate_bps);
+  function paint(container, detailId, snapshot=null) {
+    const history=!!snapshot;
+    const layout=snapshot||graph;
     const root=$(container);if(!root)return;
     const left=root.scrollLeft, top=root.scrollTop;
     const coords={DEV:[535,42],R1:[100,222],R2:[278,222],R3:[100,380],R4:[278,380],
       R5:[535,222],R6:[452,380],R7:[618,380],R8:[874,222],R9:[791,380],R10:[957,380]};
-    const extras=graph.nodes.filter(n=>!Object.hasOwn(coords,n.node_id));
+    const extras=layout.nodes.filter(n=>!Object.hasOwn(coords,n.node_id));
     extras.forEach((n,i)=>{coords[n.node_id]=[135+i%4*260,510+Math.floor(i/4)*125];});
     const W=1060,H=450+Math.ceil(extras.length/4)*125;
     const drawing=svg('svg',{viewBox:'0 0 '+W+' '+H,role:'group','aria-label':'机器与接口子网状态图'});
@@ -178,7 +185,7 @@
       drawing.append(svg('text',{x:x+w-16,y:168,fill:'#737e94','text-anchor':'end',class:'zone-range'},'R'+start+' – R'+end));
     }
     const buses=new Map(), labels=svg('g',{'pointer-events':'none'});
-    for(const [i,bus] of graph.buses.entries()){
+    for(const [i,bus] of layout.buses.entries()){
       const main=bus.label==='192.168.0.0/24', third=bus.label==='192.168.3.0/29';
       const b=main?{x:100,y:105,w:774}:third?{x:791,y:300,w:166}:{x:68,y:89+i*24,w:924};
       buses.set(bus.bus_id,b);
@@ -187,33 +194,49 @@
       labels.append(svg('rect',{x:cx-width/2,y:b.y-13,width,height:26,rx:13,fill:'#edf1f9',stroke:'#cbd6e7'}));
       labels.append(svg('text',{x:cx,y:b.y+5,'text-anchor':'middle',class:'topology-network'},(main?'共享子网  ':'')+bus.label));
     }
-    const matchIds=new Set(graph.nodes.filter(matches).map(n=>n.node_id));
+    const matchIds=new Set(layout.nodes.filter(matches).map(n=>n.node_id));
     const only=$('topology-alerts-only')?.checked;
-    for(const edge of graph.edges){
+    for(const edge of layout.edges){
       const a=coords[edge.source],bus=buses.get(edge.target);
       const b=bus?[Math.max(bus.x,Math.min(a?.[0]||bus.x,bus.x+bus.w)),bus.y]:coords[edge.target];
       if(!a||!b)continue;
-      const chosen=selected?.type==='edge'&&selected.id===edge.edge_id;
-      const attached=selected?.type==='node'&&(selected.id===edge.source||selected.id===edge.target);
+      const chosen=!history&&selected?.type==='edge'&&selected.id===edge.edge_id;
+      const attached=!history&&selected?.type==='node'&&(selected.id===edge.source||selected.id===edge.target);
       const color=COLORS[edge.health.state];
       const g=svg('g',{'data-edge-id':edge.edge_id,'data-state':edge.health.state,class:'topology-link','aria-pressed':chosen});
-      const faded=(!matchIds.has(edge.source)&&!matchIds.has(edge.target))||(only&&edge.health.state==='healthy');
+      const faded=!history&&(!matchIds.has(edge.source)&&!matchIds.has(edge.target))||(!history&&only&&edge.health.state==='healthy');
       g.setAttribute('opacity',faded?.16:1);
       const path='M'+a.join(' ')+'L'+b.join(' ');
-      g.append(svg('path',{d:path,stroke:color,'stroke-width':chosen?6:attached?3.6:2.7,
+      const measured=(edge.endpoints||[]).filter(e=>e.flow);
+      const peak=Math.max(0,...measured.flatMap(e=>[e.flow.in_rate_bps||0,e.flow.out_rate_bps||0]));
+      const thickness=peak?Math.min(7,2.5+Math.log10(1+peak/1000)):2.7;
+      g.append(svg('path',{d:path,stroke:color,'stroke-width':Math.max(thickness,chosen?6:attached?3.6:0),
         'stroke-opacity':chosen||attached?1:.75,'stroke-dasharray':edge.health.state==='unknown'?'6 5':'none'}));
+      // Stay on the measured half of the link. Never imply a measured peer conversation.
+      for(const end of measured){
+        const start=end.node_id===edge.source?a:b, far=start===a?b:a;
+        for(const [outgoing,speed] of [[true,end.flow.out_rate_bps],[false,end.flow.in_rate_bps]]){
+          if(!(speed>0))continue;
+          const dx=far[0]-start[0],dy=far[1]-start[1],len=Math.hypot(dx,dy)||1;
+          const at=t=>[start[0]+dx*t-dy*2/len*(outgoing?1:-1),start[1]+dy*t+dx*2/len*(outgoing?1:-1)].join(' ');
+          const segment='M'+at(outgoing?.12:bus?.94:.5)+'L'+at(outgoing?(bus?.94:.5):.12);
+          const dot=svg('circle',{r:2.6,fill:outgoing?'#113982':'#fff',stroke:color,'stroke-width':1,class:'flow-dot'});
+          dot.append(svg('animateMotion',{path:segment,dur:Math.max(.8,3-Math.log10(1+speed/1000)*.4)+'s',repeatCount:'indefinite'}));
+          g.append(dot);
+        }
+      }
       g.append(svg('path',{d:path,stroke:'transparent','stroke-width':19}));
       if(bus)g.append(svg('circle',{cx:b[0],cy:b[1],r:5,fill:color,stroke:'white','stroke-width':2}));
-      g.append(svg('title',{},edge.source+' → '+edge.network+' · '+edge.health.label));
-      activate(g,()=>choose('edge',edge.edge_id,container),edge.network+' '+edge.health.label+'，查看接口依据');
+      g.append(svg('title',{},edge.source+' → '+edge.network+' · '+edge.health.label+'\n'+measured.map(flowText).join('\n')));
+      if(!history)activate(g,()=>choose('edge',edge.edge_id,container),edge.network+' '+edge.health.label+'，查看接口依据');
       drawing.append(g);
     }
     drawing.append(labels);
-    for(const [index,node] of graph.nodes.entries()){
+    for(const [index,node] of layout.nodes.entries()){
       const [x,y]=coords[node.node_id],h=node.health;
-      const chosen=selected?.type==='node'&&selected.id===node.node_id;
+      const chosen=!history&&selected?.type==='node'&&selected.id===node.node_id;
       const g=svg('g',{'data-node-id':node.node_id,'data-state':h.state,class:'topology-machine','aria-pressed':chosen});
-      g.setAttribute('opacity',!matches(node)||(only&&h.state==='healthy')?.2:1);
+      g.setAttribute('opacity',!history&&(!matches(node)||(only&&h.state==='healthy'))?.2:1);
       const w=node.node_id==='DEV'?164:140;
       const start=x-w/2;
       if(chosen)g.append(svg('rect',{x:start-5,y:y-34,width:w+10,height:68,rx:19,fill:'#655df5','fill-opacity':.13}));
@@ -225,11 +248,15 @@
       if(node.node_id==='DEV')g.append(svg('text',{x:start+95,y:y-3,class:'dev-label'},'管理端'));
       if(h.state!=='healthy')g.append(svg('text',{x:start+w-18,y:y-2,fill:COLORS[h.state],class:'node-mark'},SYMBOLS[h.state]));
       g.append(svg('text',{x:start+51,y:y+16,class:'topology-address'},node.address));
-      g.append(svg('title',{},node.label+' '+node.address+' · '+LABELS[h.state]+' · '+h.reasons.join(' ')));
-      activate(g,()=>choose('node',node.node_id,container),node.label+' '+node.address+' '+LABELS[h.state]+'，查看详情');
+      const p=h.ping, valid=history||fresh(p);
+      const traffic=layout.edges.flatMap(e=>e.endpoints||[]).filter(e=>e.node_id===node.node_id&&e.flow);
+      const stats=(valid?'RTT '+(p?.rtt_ms?.toFixed(2)??'—')+' ms · 丢包 '+(p?.loss_pct?.toFixed(2)??'—')+'%':'缺少有效 Ping')+
+        (history?'':' · 管理代理运行 '+duration(node.agent_uptime_s))+'\n'+traffic.map(flowText).join('\n');
+      g.append(svg('title',{},node.label+' '+node.address+' · '+(history?'历史观测':LABELS[h.state])+' · '+h.reasons.join(' ')+'\n'+stats));
+      if(!history)activate(g,()=>choose('node',node.node_id,container),node.label+' '+node.address+' '+LABELS[h.state]+'，查看详情');
       drawing.append(g);
     }
-    root.replaceChildren(drawing);root.scrollLeft=left;root.scrollTop=top;detail(detailId);
+    root.replaceChildren(drawing);root.scrollLeft=left;root.scrollTop=top;if(!history)detail(detailId);
   }
   function renderAll(){if(!graph)return;
     const focus=document.activeElement,focusNode=focus?.getAttribute?.('data-node-id'),focusEdge=focus?.getAttribute?.('data-edge-id');
@@ -256,6 +283,32 @@
   }
   window.NmsTopology={
     render(data){graph=data;renderAll();},
+    highlight(id){
+      const match=graph?.nodes.find(n=>n.member_ids.includes(id)||n.node_id===id);
+      if(!match)return;
+      $('topology-search').value=match.label;
+      $('topology-alerts-only').checked=false;
+      selected={type:'node',id:match.node_id};view='map';renderAll();
+    },
+    replay(container,data,i){
+      if(!graph)return false;
+      const nodes=graph.nodes.map(n=>{
+        const point=data.pings.find(s=>s.id===n.device_id)?.points[i];
+        const state=!point?.good?'unknown':point.loss===0?'healthy':'warning';
+        return {...n,health:{state,ping:{rtt_ms:point?.rtt,loss_pct:point?.loss},
+          reasons:[point?.good?'该段有 '+point.good+' 次有效测量':'该段缺少测量']}};
+      });
+      const edges=graph.edges.map(e=>{
+        const endpoints=e.endpoints.map(end=>{
+          const series=data.rates.find(s=>s.id===end.interface_id&&s.networks.length===1&&s.networks[0]===e.network);
+          const p=series?.points[i];
+          return {...end,flow:p?.good?{in_rate_bps:p.rx,out_rate_bps:p.tx}:null};
+        });
+        const known=endpoints.some(end=>end.flow);
+        return {...e,endpoints,health:{state:known?'healthy':'unknown',label:known?'该段有接口速率':'缺少速率'}};
+      });
+      paint(container,null,{...graph,nodes,edges});return true;
+    },
     clear(){
       graph=null;
       for(const id of ['machine-topology','topology-diagram','machine-detail','topology-detail','machine-list','node-meter','link-meter'])$(id)?.replaceChildren();

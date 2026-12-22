@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
+from app.modules.analytics import Analysis, monitoring
 from app.modules.alarm_status import AlarmSnapshot
 from app.modules.assistant_routes import register_assistant
 from app.modules.fault_config import acknowledge_event, diff_snapshots
@@ -36,7 +37,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.7.8"
+APP_VERSION = "0.8.0"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -184,6 +185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     service = CollectorService(database, settings)
     tasks = IperfTaskManager(database, settings)
     limiter = WriteLimiter(database)
+    analysis = Analysis(database)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -342,6 +344,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def alert_javascript():
         return Response((WEB / "alert-detail.js").read_text(encoding="utf-8"),
                         media_type="application/javascript; charset=utf-8")
+
+    @app.get("/static/analytics.js", include_in_schema=False)
+    async def analytics_js():
+        return Response((WEB / "analytics.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/analytics.css", include_in_schema=False)
+    async def analytics_css():
+        return Response((WEB / "analytics.css").read_bytes(), media_type="text/css")
+
+    @app.get("/api/v1/analysis")
+    def history(from_time: str = Query(alias="from"), to_time: str = Query(alias="to"),
+                source: str = "live", slots: int = Query(60, ge=1, le=120)):
+        start, end = _window(from_time, to_time)
+        try:
+            return reply(analysis.read(start, end, source, slots), data_source=source)
+        except TimeoutError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except (ValueError, OverflowError, OSError) as exc:
+            raise HTTPException(422, "请选择有效数据来源和不超过 31 天的时间段。") from exc
+
+    @app.get("/api/v1/monitoring")
+    def monitoring_status():
+        return reply(monitoring(database, settings.poll_interval_s), data_source="live")
 
     @app.get("/api/v1/health")
     async def health():
