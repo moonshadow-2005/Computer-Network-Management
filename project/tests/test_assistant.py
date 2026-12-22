@@ -810,3 +810,27 @@ def test_answer_has_trusted_primary_page_even_when_model_mentions_another_view(m
     data = submit("ask", {**OFFICIAL, "question": "不要打开测速，我只看历史测速记录", "scope": "speedtests"}, read)
     assert not data.get("open_page") and not data["actions"]
     assert all(c.args[0].split("?")[0] in {"/tasks", "/ping-samples", "/metrics"} for c in read.call_args_list)
+
+
+def test_openai_keeps_gateway_profile_separate_and_routes_both_steps(model):
+    cfg = {"provider":"openai", "model":"gpt-5.4", "api_key":"sk-proj-fixture"}
+    model.side_effect = ["就绪", '{"tools":["overview"]}', "已读"]
+    assert submit("test",cfg,profile=PROFILE) == {"connected":True,"model":"gpt-5.4"}
+    answer = submit("ask", {**cfg, "question":"请帮我看一下"}, lambda path: {}, PROFILE)
+    assert answer["answer"] == "已读"
+    assert [c.kwargs["effort"] for c in model.call_args_list] == ["low","low","medium"]
+    for call in model.call_args_list:
+        assert call.args[:3] == (assistant.provider.OPENAI,cfg["api_key"],cfg["model"])
+        assert cfg["api_key"] not in str(call.args[3])
+    assert not any(secret in str(answer) for secret in [cfg["api_key"], *PROFILE.values()])
+
+
+@pytest.mark.parametrize("overrides", [
+    {"base_url":CUSTOM["base_url"]}, {"model":"unknown"}, {"version":"1017"},
+    {"api_key":"nms2_not_a_provider_key"}, {"provider":"official"}, {"provider":"custom", **CUSTOM, "api_key":"sk-proj-fixture"},
+])
+def test_openai_rejects_mixed_providers(overrides, model):
+    with pytest.raises(assistant.ProviderError) as exc:
+        submit("test", {"provider":"openai","api_key":"sk-proj-fixture", **overrides})
+    assert exc.value.status == 422
+    model.assert_not_called()

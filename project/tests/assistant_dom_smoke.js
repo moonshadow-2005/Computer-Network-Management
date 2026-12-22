@@ -49,7 +49,8 @@ function setup(local, streaming = true) {
   }
   const get = id => ids.get('assistant-' + id);
   get('version').options = [{value:'1214'},{value:'1017'}];
-  get('provider').options = [{value:'local'},{value:'official'},{value:'custom'}];
+  get('openai-model').value = 'gpt-6.3-astra';
+  get('provider').options = [{value:'openai'},{value:'local'},{value:'official'},{value:'custom'}];
   get('scope').value = 'auto';
   get('form').append(get('send'));
   const document = {
@@ -563,6 +564,27 @@ async function verifyNavigation() {
 
 async function main() {
   assert.doesNotMatch(script,/innerHTML|localStorage|sessionStorage|document\.cookie/);
+  const gpt = setup(true);
+  await gpt.get('open').emit('click');
+  await gpt.pick('provider','openai');
+  assert.equal(gpt.get('version').closest('label').hidden,true);
+  assert.equal(gpt.get('base-url').closest('label').hidden,true);
+  assert.equal(gpt.get('openai-model').closest('label').hidden,false);
+  await gpt.pick('key','sk-proj-fixture','input');
+  await gpt.get('test').emit('click');
+  assert.deepEqual(gpt.calls.at(-1),{provider:'openai',api_key:'sk-proj-fixture',model:'gpt-6.3-astra'});
+  await gpt.pick('openai-model','gpt-5.4');
+  await gpt.ask('刚才发生了什么');
+  assert.equal(gpt.calls.at(-1).model,'gpt-5.4');
+  assert(!Object.hasOwn(gpt.calls.at(-1),'version'));
+  assert.match(gpt.get('connection').textContent,/gpt-5.4/);
+  const calls = gpt.calls.length;
+  await gpt.pick('provider','official');
+  await gpt.get('test').emit('click');
+  await gpt.pick('key','sk-proj-fixture','input');
+  await gpt.get('test').emit('click');
+  assert.equal(gpt.calls.length,calls);
+  assert.equal(gpt.get('key').value,'');
   const manual = setup(false);
   await manual.get('open').emit('click');
   assert.equal(manual.calls.length,0);

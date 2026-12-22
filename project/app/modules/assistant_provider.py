@@ -1,4 +1,4 @@
-"""Synchronous, credential-isolated OpenAI-compatible chat transport.
+"""Synchronous, credential-isolated Responses and Chat Completions transport.
 
 Only the configured HTTPS origin receives a request. Concurrency is controlled
 by the caller, including the time spent on the single permitted retry.
@@ -11,9 +11,11 @@ import json
 import re
 import socket
 import ssl
+import sys
 import time
 from typing import Callable
 from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 
 class ProviderError(Exception):
@@ -23,6 +25,8 @@ class ProviderError(Exception):
 
 
 _TIMEOUT = 150
+OPENAI = "https://api.openai.com/v1/responses"
+OPENAI_MODELS = ("gpt-6.3-astra", "gpt-5.4", "gpt-5.4-mini")
 _MAX_RESPONSE = 8 * 1024 * 1024  # transport safety bound, independent of token usage
 _BAD_URL = "请填写有效的公网 HTTPS 接口地址，地址中不能包含密钥、查询参数或片段。"
 _BAD_REPLY = "模型响应格式不完整或没有最终正文，请检查模型与接口是否兼容。"
@@ -98,10 +102,37 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         raise OSError("connection failed")
 
 
+def _local_proxy():
+    """Respect an existing Windows loopback CONNECT proxy for the fixed OpenAI host only."""
+    if sys.platform != "win32":
+        return None
+    try:
+        url = urlsplit(getproxies().get("https", ""))
+        if (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
+                and url.port and url.username is None and url.path in ("", "/")
+                and not url.query and not url.fragment and not proxy_bypass("api.openai.com")):
+            return ("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _connection(endpoint):
+    url = urlsplit(endpoint)
+    context = ssl.create_default_context()
+    proxy = _local_proxy() if endpoint == OPENAI else None
+    if proxy:
+        # No authorization on CONNECT. TLS and hostname verification precede the POST.
+        conn = http.client.HTTPSConnection(*proxy, timeout=_TIMEOUT, context=context)
+        conn.set_tunnel("api.openai.com", 443)
+        return conn
+    return _PinnedHTTPS(url.hostname, url.port or 443, timeout=_TIMEOUT, context=context)
+
+
 def _post(endpoint: str, key: str, payload: dict,
           on_chunk: Callable[[bytes], None] | None = None) -> tuple[int, bytes]:
     url = urlsplit(endpoint)
-    conn = _PinnedHTTPS(url.hostname, url.port or 443, timeout=_TIMEOUT, context=ssl.create_default_context())
+    conn = _connection(endpoint)
     conn.set_debuglevel(0)
     try:
         conn.request("POST", url.path, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {
@@ -268,9 +299,12 @@ class _ChatReply:
         self.mode = "sse"
         raw = line[5:].strip()
         if raw == "[DONE]":
-            self.finished = True
+            self._done()
         elif raw:
             self._event(json.loads(raw), stream=True)
+
+    def _done(self):
+        self.finished = True
 
     def _event(self, event, *, stream):
         if not isinstance(event, dict) or "error" in event:
@@ -310,22 +344,82 @@ class _ChatReply:
         return self.answer.finish()
 
 
+class _ResponsesReply(_ChatReply):
+    """Only final assistant text is visible. A terminal Responses event is required."""
+
+    def __init__(self, key, host, callback):
+        super().__init__(key, host, callback)
+        self.visible_items = set()
+        self.deltas = []
+
+    def _done(self):
+        # A chat-style [DONE] marker cannot replace response.completed.
+        raise ProviderError(502, _BAD_REPLY)
+
+    @staticmethod
+    def _message(item):
+        return (isinstance(item, dict) and item.get("type") == "message"
+                and item.get("role") == "assistant" and item.get("phase") in (None, "final_answer"))
+
+    def _event(self, event, *, stream):
+        if not isinstance(event, dict) or event.get("error"):
+            raise ProviderError(502, _BAD_REPLY)
+        if stream:
+            kind = event.get("type")
+            if kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+                raise ProviderError(502, _BAD_REPLY)
+            if kind == "response.output_item.added":
+                item = event.get("item")
+                if self._message(item) and isinstance(item.get("id"), str):
+                    self.visible_items.add(item["id"])
+            if kind == "response.output_text.delta" and event.get("item_id") in self.visible_items:
+                delta = event.get("delta")
+                if not isinstance(delta, str):
+                    raise ProviderError(502, _BAD_REPLY)
+                self.deltas.append(delta)
+                self.answer.feed(delta)
+            if kind != "response.completed":
+                return
+            event = event.get("response")
+        if (not isinstance(event, dict) or event.get("status") != "completed" or event.get("error")
+                or not isinstance(event.get("output"), list)):
+            raise ProviderError(502, _BAD_REPLY)
+        text = "".join(part["text"] for item in event["output"] if self._message(item)
+                       for part in item.get("content", []) if isinstance(part, dict)
+                       and part.get("type") == "output_text" and isinstance(part.get("text"), str))
+        if not text or (self.deltas and text != "".join(self.deltas)):
+            raise ProviderError(502, _BAD_REPLY)
+        if not self.deltas:
+            self.answer.feed(text)
+        self.finished = True
+
+
 def complete(endpoint: str, api_key: str, model: str, messages: list[dict], *,
+             effort: str = "medium",
              on_text: Callable[[str], None] | None = None,
              on_wait: Callable[[str], None] | None = None) -> str:
     """Return the visible answer. Optional on_text receives deltas, never the plan."""
-    endpoint = normalize_endpoint(endpoint)
+    openai = endpoint == OPENAI
+    if not openai:
+        endpoint = normalize_endpoint(endpoint)
     if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]{1,4096}", api_key):
         raise ProviderError(422, "请检查 API Key，不能包含空格或换行。")
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/+-]{1,200}", model):
         raise ProviderError(422, "请检查模型名称。")
     host = urlsplit(endpoint).hostname
-    payload = {"model": model, "messages": messages, "stream": on_text is not None}
-    # Some OpenAI-compatible gateways reject the DeepSeek extension before
-    # streaming starts. Request standard SSE from those servers first.
-    if not payload["stream"] or host == "api.deepseek.com":
-        payload["thinking"] = {"type": "disabled"}
-    reply = _ChatReply(api_key, host, on_text)
+    if openai:
+        if model not in OPENAI_MODELS or effort not in ("low", "medium"):
+            raise ProviderError(422, "请检查 OpenAI 模型与推理设置。")
+        payload = {"model": model, "input": messages, "stream": on_text is not None,
+                   "reasoning": {"effort": effort}, "store": False}
+        reply = _ResponsesReply(api_key, host, on_text)
+    else:
+        if api_key.lower().startswith("sk-proj-"):
+            raise ProviderError(422, "OpenAI 项目密钥只可用于 OpenAI 官方入口。")
+        payload = {"model": model, "messages": messages, "stream": on_text is not None}
+        if not payload["stream"] or host == "api.deepseek.com":
+            payload["thinking"] = {"type": "disabled"}
+        reply = _ChatReply(api_key, host, on_text)
 
     def send(body):
         if body["stream"]:
@@ -334,7 +428,7 @@ def complete(endpoint: str, api_key: str, model: str, messages: list[dict], *,
 
     try:
         status, data = send(payload)
-        if status in (400, 422) or (payload["stream"] and status in (406, 415)):
+        if not openai and (status in (400, 422) or (payload["stream"] and status in (406, 415))):
             if on_wait:
                 on_wait("fallback")
             # One compatibility retry without either optional feature.
@@ -347,6 +441,10 @@ def complete(endpoint: str, api_key: str, model: str, messages: list[dict], *,
         if status == 200:
             reply.feed(data)
             return reply.finish()
+        if openai and status in (403, 404):
+            raise ProviderError(502, "请核对 OpenAI 项目的模型权限、可用地区，或选择其他模型测试。")
+        if openai and status == 429:
+            raise ProviderError(429, "OpenAI 请求受限，请检查项目额度、账单和速率限制。")
         if status in (401, 403):
             raise ProviderError(502, "模型服务鉴权失败，请核对 API Key 和模型使用权限。")
         if status in (400, 404, 422):

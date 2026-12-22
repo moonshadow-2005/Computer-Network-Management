@@ -91,10 +91,10 @@ def _clean(value, key):
 
 
 def _connection(payload, profile):
-    version = payload.get("version", "1214")
-    if version not in VERSIONS:
-        _bad("仅支持 DeepSeek Flash 1017 和 1214。")
     source = payload.get("provider")
+    version = payload.get("version", "1214")
+    if source != "openai" and version not in VERSIONS:
+        _bad("仅支持 DeepSeek Flash 1017 和 1214。")
     if source == "local":
         if not profile:
             raise ProviderError(503, "当前入口未配置本机模型，请填写个人 API Key。")
@@ -102,8 +102,15 @@ def _connection(payload, profile):
             _bad("本机配置不能覆盖服务地址或密钥。")
         return profile["endpoint"], profile["api_key"], "DeepSeek-V4.1-Flash-" + version
     key = _text(payload.get("api_key"), 4096)
-    if not key or not re.fullmatch(r"[!-~]+", key) or key.startswith("nms2_"):
+    if not key or not re.fullmatch(r"[!-~]+", key) or key.lower().startswith("nms2_"):
         _bad("请使用个人模型 API Key，不能使用网页管理令牌。")
+    if source == "openai":
+        model = payload.get("model", provider.OPENAI_MODELS[0])
+        if model not in provider.OPENAI_MODELS or "base_url" in payload or "version" in payload:
+            _bad("请选择支持的 OpenAI 模型，官方服务地址固定，无需填写 DeepSeek 版本。")
+        return provider.OPENAI, key, model
+    if key.lower().startswith("sk-proj-"):
+        _bad("请切换到 OpenAI 官方入口使用项目密钥。")
     if source == "official":
         if version != "1214" or payload.get("base_url") or payload.get("model"):
             _bad("官方入口使用固定的 DeepSeek Flash 1214 地址和模型。")
@@ -807,14 +814,15 @@ def _execute(operation, body, read, profile, stream=None):
             progress("fallback", "正在切换到兼容的响应方式")
 
     def call(messages, *, answer=False):
+        options = {"effort": "medium" if answer else "low"} if endpoint == provider.OPENAI else {}
         if stream is None:
-            return provider.complete(endpoint, key, model, messages)
+            return provider.complete(endpoint, key, model, messages, **options)
         # The planner's response, the test message and model reasoning are private.
         def on_text(text):
             stream.send({"type": "delta", "text": text})
 
         return provider.complete(endpoint, key, model, messages,
-                                 on_text=on_text if answer else None, on_wait=waiting)
+                                 on_text=on_text if answer else None, on_wait=waiting, **options)
 
     progress("accepted", "已收到请求")
     if operation == "test":

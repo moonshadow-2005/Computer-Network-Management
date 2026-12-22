@@ -4,6 +4,8 @@
   const dialog = el('dialog'), settings = el('settings'), body = el('body');
   const provider = el('provider'), version = el('version'), endpoint = el('base-url');
   const key = el('key'), model = el('model'), question = el('question');
+  const openaiModel = el('openai-model');
+  const currentModel = () => provider.value === 'openai' ? openaiModel.value : version.value;
   const messages = el('messages'), form = el('form');
   const routes = new Map(Array.from(document.querySelectorAll('.app-bar nav a, .subnav a'),
     a => [a.hash,a.textContent.trim()]));
@@ -35,7 +37,7 @@
   function lock(active) {
     busy = active;
     form.setAttribute('aria-busy', String(active));
-    for (const id of ['send','test','clear','disconnect','scope','provider','base-url','model','key']) {
+    for (const id of ['send','test','clear','disconnect','scope','provider','base-url','model','openai-model','key']) {
       el(id).disabled = active;
     }
     version.disabled = active || provider.value === 'official';
@@ -256,6 +258,9 @@
   }
   function configure() {
     const local = provider.value === 'local', custom = provider.value === 'custom';
+    const openai = provider.value === 'openai';
+    version.closest('label').hidden = openai;
+    openaiModel.closest('label').hidden = !openai;
     endpoint.closest('label').hidden = model.closest('label').hidden = !custom;
     key.closest('label').hidden = local;
     version.disabled = busy || provider.value === 'official';
@@ -263,6 +268,7 @@
     if (!custom) version.value = local && !available['1214'] ? '1017' : '1214';
     if (custom) model.value = 'DeepSeek-V4.1-Flash-' + version.value;
     el('help').textContent = local ? '使用本机配置，无需填写密钥。断开只会清空本页对话与连接。'
+      : openai ? '使用 OpenAI 官方接口，密钥仅暂存于本页。测试连接会产生 API 用量。提问时会向 OpenAI 发送脱敏后的问题、对话和监测摘要。'
       : custom ? '只填写可信的 HTTPS 地址。API Key 仅暂存于本页，更换地址后需重新输入。'
       : '使用官方 deepseek-flash。密钥仅暂存于本页，刷新后需要重新输入。';
     connection(local ? '本机 · ' + version.value : '待填写密钥', local ? 'ready' : '');
@@ -271,6 +277,10 @@
     clearChat();
     forgetKey();
     configure();
+  });
+  openaiModel.addEventListener('change', () => {
+    connection(secret || key.value.trim() ? '待测试' : '待填写密钥');
+    status();
   });
   endpoint.addEventListener('input', () => {
     forgetKey();
@@ -305,12 +315,16 @@
     const type = provider.value;
     if (type === 'local') return {provider:type, version:version.value};
     const custom = type === 'custom';
-    const origin = custom ? endpoint.value.trim() : 'official';
+    const origin = custom ? endpoint.value.trim() : type;
     if (custom && (!origin.startsWith('https://') || !endpoint.validity.valid || !model.value.trim())) {
       throw new Error('请填写完整的 HTTPS 服务地址和模型 ID。');
     }
     const entered = key.value.trim();
     if (entered) {
+      if (type !== 'openai' && /^sk-proj-/i.test(entered)) {
+        forgetKey();
+        throw new Error('请先选择 OpenAI 官方，再输入项目密钥。');
+      }
       if (entered === token() || /^nms2_/i.test(entered)) {
         forgetKey();
         throw new Error('这里需要模型 API Key，请勿使用网页管理令牌。');
@@ -324,6 +338,7 @@
       forgetKey();
       throw new Error('请先在模型连接中填写当前服务商的 API Key。');
     }
+    if (type === 'openai') return {provider:type, api_key:secret, model:openaiModel.value};
     return custom ? {provider:type, version:version.value, api_key:secret, base_url:origin, model:model.value.trim()}
       : {provider:type, api_key:secret};
   }
@@ -345,7 +360,7 @@
     try {
       const result = await request('test', config, work);
       if (!result?.connected) throw new Error('未能验证模型连接。');
-      connection('已连接 · ' + version.value, 'connected');
+      connection('已连接 · ' + currentModel(), 'connected');
       status('连接成功，用时 ' + work.duration() + '。可使用 ' + result.model + ' 提问。');
       settings.open = false;
       question.focus();
@@ -1043,7 +1058,7 @@
       history.push({role:'user',content:text},{role:'assistant',content:data.answer.slice(0,3000)});
       if (history.length > 8) history.splice(0,2);
       // Local operations and menu navigation do not verify the model key.
-      if (!['站内操作','站内导航'].includes(data.model)) connection('已连接 · ' + version.value, 'connected');
+      if (!['站内操作','站内导航'].includes(data.model)) connection('已连接 · ' + currentModel(), 'connected');
       status();
       if (destination && dialog.open && location.hash === originPage && explicitVisit(text)) visit(destination);
     } catch (error) {

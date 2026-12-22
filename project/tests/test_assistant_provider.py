@@ -354,3 +354,94 @@ def test_stream_interruption_and_aggregate_size_bound_do_not_replay(monkeypatch,
     assert pieces == ["网络"] and not waits
     conn.request.assert_called_once()
     conn.close.assert_called_once()
+
+
+def openai_response(text="就绪"):
+    return {"status": "completed", "output": [
+        {"type": "reasoning", "summary": [{"text": "private"}]},
+        {"type": "message", "role": "assistant", "phase": "commentary",
+         "content": [{"type": "output_text", "text": "not final"}]},
+        {"type": "message", "role": "assistant", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": text}]}]}
+
+
+@pytest.mark.parametrize("model", provider.OPENAI_MODELS)
+def test_openai_responses_json(monkeypatch, model):
+    def post(url, key, body):
+        assert url == "https://api.openai.com/v1/responses" and key == KEY
+        assert body == {"model": model, "input": MESSAGES, "stream": False, "store": False,
+                        "reasoning": {"effort": "low"}}
+        return 200, json.dumps(openai_response()).encode()
+
+    monkeypatch.setattr(provider, "_post", post)
+    assert provider.complete(provider.OPENAI, KEY, model, MESSAGES, effort="low") == "就绪"
+
+
+def test_openai_stream_requires_completion_and_only_emits_final_text(monkeypatch):
+    pieces = []
+
+    def event(kind, **data):
+        return ("event: response." + kind + "\ndata: " + json.dumps(
+            {"type": "response." + kind, **data}, ensure_ascii=False) + "\n\n").encode()
+
+    def chunks():
+        yield event("created")
+        yield event("reasoning_text.delta", delta="private")
+        yield event("output_item.added", item={"type":"message","role":"assistant","phase":"commentary","id":"c"})
+        yield event("output_text.delta", item_id="c", delta="private")
+        assert not pieces
+        yield event("output_item.added", item={"type":"message","role":"assistant","id":"m"})
+        raw = event("output_text.delta", item_id="m", delta="网络")
+        for byte in raw:
+            yield bytes([byte])
+        assert pieces == ["网络"]
+        yield event("output_text.delta", item_id="m", delta="正常")
+        yield event("output_text.done", text="网络正常")
+        yield event("completed", response=openai_response("网络正常"))
+        yield b""
+
+    monkeypatch.setattr(provider, "_local_proxy", lambda: None)
+    conn = stream_server(monkeypatch, chunks())
+    text = provider.complete(provider.OPENAI, KEY, "gpt-5.4", MESSAGES, on_text=pieces.append)
+    assert text == "".join(pieces) == "网络正常"
+    assert conn.request.call_args.args[1] == "/v1/responses"
+    assert json.loads(conn.request.call_args.args[2])["reasoning"]["effort"] == "medium"
+
+
+@pytest.mark.parametrize("raw", [
+    b'data: {"type":"response.incomplete"}\n',
+    b'data: {"type":"response.failed"}\n', b'data: [DONE]\n',
+    b'data: {"type":"response.output_text.done","text":"partial"}\n',
+    json.dumps(openai_response(KEY)).encode(), json.dumps(openai_response("")).encode(),
+])
+def test_openai_rejects_partial_and_secret_outputs(monkeypatch, raw):
+    pieces = []
+    monkeypatch.setattr(provider, "_post", lambda *args: (200,raw))
+    with pytest.raises(provider.ProviderError):
+        provider.complete(provider.OPENAI, KEY, "gpt-5.4", MESSAGES, on_text=pieces.append)
+    assert not pieces
+
+
+def test_openai_never_retries_chat_body_or_routes_project_key_elsewhere(monkeypatch):
+    sent = []
+    def post(url, key, payload):
+        sent.append(url)
+        return 400, b"upstream"
+    monkeypatch.setattr(provider, "_post", post)
+    for endpoint in [provider.OPENAI, URL]:
+        with pytest.raises(provider.ProviderError):
+            provider.complete(endpoint, "sk-proj-fixture", "gpt-5.4", MESSAGES)
+    assert sent == [provider.OPENAI]
+
+
+def test_windows_openai_connect_tunnel_only_for_fixed_target(monkeypatch):
+    monkeypatch.setattr(provider, "sys", MagicMock(platform="win32"))
+    monkeypatch.setattr(provider, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(provider, "getproxies", lambda: {"https":"http://127.0.0.1:7890"})
+    assert isinstance(provider._connection(URL), provider._PinnedHTTPS)
+    connection = MagicMock()
+    monkeypatch.setattr(provider.http.client, "HTTPSConnection", connection)
+    assert provider._connection(provider.OPENAI) is connection.return_value
+    connection.return_value.set_tunnel.assert_called_once_with("api.openai.com",443)
+    monkeypatch.setattr(provider, "getproxies", lambda: {"https":"http://external.example:7890"})
+    assert provider._local_proxy() is None

@@ -6,13 +6,13 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.7.5">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.7.5">
-  <script defer src="/static/auth.js?v=0.7.5"></script>
-  <script defer src="/static/topology.js?v=0.7.5"></script>
-  <script defer src="/static/app.js?v=0.7.5"></script>
-  <script defer src="/static/views.js?v=0.7.5"></script>
-  <script defer src="/static/assistant.js?v=0.7.5"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.7.6">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.7.6">
+  <script defer src="/static/auth.js?v=0.7.6"></script>
+  <script defer src="/static/topology.js?v=0.7.6"></script>
+  <script defer src="/static/app.js?v=0.7.6"></script>
+  <script defer src="/static/views.js?v=0.7.6"></script>
+  <script defer src="/static/assistant.js?v=0.7.6"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -419,14 +419,22 @@
           <label>服务商
             <select id="assistant-provider">
               <option value="local" disabled>本机预配置</option>
+              <option value="openai">OpenAI 官方</option>
               <option value="official" selected>DeepSeek 官方</option>
-              <option value="custom">其他兼容服务</option>
+              <option value="custom">DeepSeek 兼容服务</option>
             </select>
           </label>
           <label>模型版本
             <select id="assistant-version">
               <option value="1214">Flash · 1214</option>
               <option value="1017">Flash · 1017</option>
+            </select>
+          </label>
+          <label hidden>OpenAI 模型
+            <select id="assistant-openai-model">
+              <option value="gpt-6.3-astra">GPT-6.3 Astra</option>
+              <option value="gpt-5.4">GPT-5.4</option>
+              <option value="gpt-5.4-mini">GPT-5.4 mini</option>
             </select>
           </label>
           <label class="assistant-wide" hidden>服务地址（OpenAI 兼容）
