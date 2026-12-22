@@ -6,15 +6,15 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.8.1">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.8.1">
-  <script defer src="/static/auth.js?v=0.8.1"></script>
-  <script defer src="/static/topology.js?v=0.8.1"></script>
-  <script defer src="/static/app.js?v=0.8.1"></script>
-  <script defer src="/static/views.js?v=0.8.1"></script>
-  <link rel="stylesheet" href="/static/analytics.css?v=0.8.1">
-  <script defer src="/static/analytics.js?v=0.8.1"></script>
-  <script defer src="/static/assistant.js?v=0.8.1"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.8.2">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.8.2">
+  <script defer src="/static/auth.js?v=0.8.2"></script>
+  <script defer src="/static/topology.js?v=0.8.2"></script>
+  <script defer src="/static/app.js?v=0.8.2"></script>
+  <script defer src="/static/views.js?v=0.8.2"></script>
+  <link rel="stylesheet" href="/static/analytics.css?v=0.8.2">
+  <script defer src="/static/analytics.js?v=0.8.2"></script>
+  <script defer src="/static/assistant.js?v=0.8.2"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -437,7 +437,7 @@
         <div class="assistant-config">
           <label>服务商
             <select id="assistant-provider">
-              <option value="local" disabled>本机预配置</option>
+              <option value="local" disabled>DeepSeek 本机预配置</option>
               <option value="openai">OpenAI 官方</option>
               <option value="official" selected>DeepSeek 官方</option>
               <option value="custom">DeepSeek 兼容服务</option>
@@ -467,6 +467,11 @@
           <label class="assistant-wide">API Key
             <input id="assistant-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="assistant-key-error assistant-help" placeholder="粘贴当前服务商的 API Key">
           </label>
+          <div class="assistant-wide assistant-controls" id="assistant-local-keys" hidden>
+            <button type="button" id="assistant-save-key" hidden>保存到本机</button>
+            <button type="button" id="assistant-switch-key" hidden>本次手填</button>
+            <button type="button" id="assistant-remove-key" hidden>移除本机密钥</button>
+          </div>
           <p class="assistant-wide" id="assistant-key-error" role="alert"></p>
           <p class="assistant-wide" id="assistant-help"></p>
           <div class="assistant-wide assistant-controls">

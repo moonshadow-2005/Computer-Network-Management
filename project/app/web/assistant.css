@@ -113,6 +113,9 @@ html:has(#assistant-dialog[open]) { overflow: hidden; }
 .assistant-config :is(select, input) { width: 100%; min-width: 0; font-size: 13px; }
 .assistant-config .assistant-controls { flex-wrap: wrap; gap: 4px; }
 .assistant-config .assistant-controls > span { margin-left: auto; }
+#assistant-local-keys[hidden], #assistant-local-keys button[hidden] { display:none; }
+#assistant-local-keys button { color:var(--accent-strong); background:var(--accent-soft); min-height:30px; padding:5px 10px; font-size:12px; }
+#assistant-local-keys #assistant-remove-key { color:#ad3948; background:transparent; margin-left:auto; }
 #assistant-help, .assistant-disclaimer { color: #626f88; font-size: 12px; }
 #assistant-key-error:empty { display: none; }
 #assistant-key-error { color: var(--danger); font-size: 13px; }

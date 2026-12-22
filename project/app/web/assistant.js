@@ -16,6 +16,9 @@
   let sampleRef = null, actionRef = null, pageRef = null, pendingPage = null;
   let conversation = 0;
   let available = {}, started = false, busy = false, secret = '', keyOrigin = '';
+  let keySource = '', manualOpenAI = false;
+  const hasOpenAI = () => keySource === 'saved' || keySource === 'environment';
+  const usingOpenAIKey = () => provider.value === 'openai' && hasOpenAI() && !manualOpenAI;
   const node = (tag, text, className) => {
     const child = document.createElement(tag);
     if (className) child.className = className;
@@ -38,7 +41,7 @@
   function lock(active) {
     busy = active;
     form.setAttribute('aria-busy', String(active));
-    for (const id of ['send','test','clear','disconnect','scope','provider','base-url','model','openai-model','key']) {
+    for (const id of ['send','test','clear','disconnect','scope','provider','base-url','model','openai-model','key','save-key','switch-key','remove-key']) {
       el(id).disabled = active;
     }
     version.disabled = active || provider.value === 'official';
@@ -205,6 +208,7 @@
       requireAdmin(message);
       throw new Error(message);
     }
+    if (action === 'openai-key' && (!NmsAuth.local || !keySource)) throw new Error('请从 Windows 本机网关保存密钥。');
     const path = '/assistant/' + action;
     const options = await NmsAuth.prepare({
       method:'POST', headers:{'Content-Type':'application/json', 'X-Admin-Token':token()}
@@ -269,7 +273,14 @@
     version.closest('label').hidden = openai;
     openaiModel.closest('label').hidden = !openai;
     endpoint.closest('label').hidden = model.closest('label').hidden = !custom;
-    key.closest('label').hidden = local;
+    const auto = usingOpenAIKey();
+    key.closest('label').hidden = local || auto;
+    el('local-keys').hidden = !openai || !keySource;
+    el('save-key').hidden = auto;
+    el('save-key').textContent = keySource === 'saved' ? '更新本机密钥' : '保存到本机';
+    el('switch-key').hidden = !hasOpenAI();
+    el('switch-key').textContent = auto ? '本次手填' : '用本机密钥';
+    el('remove-key').hidden = keySource !== 'saved' && keySource !== 'unavailable';
     version.disabled = busy || provider.value === 'official';
     for (const option of version.options) option.disabled = local && !available[option.value];
     if (!custom) version.value = local && !available['1214'] ? '1017' : '1214';
@@ -278,13 +289,51 @@
       : openai ? '默认用 Luna 节省费用，复杂排查可手动选 Sol。密钥仅暂存于本页，测试连接也会计费。提问时会向 OpenAI 发送脱敏后的问题、对话和监测摘要。'
       : custom ? '只填写可信的 HTTPS 地址。API Key 仅暂存于本页，更换地址后需重新输入。'
       : '使用官方 deepseek-flash。密钥仅暂存于本页，刷新后需要重新输入。';
+    if (openai && keySource) {
+      const tip = auto ? (keySource === 'saved' ? '使用当前 Windows 账户加密保存的密钥。' : '使用网关的 OPENAI_API_KEY 环境变量。')
+        : (keySource === 'unavailable' ? '无法读取已保存的密钥，请重新保存。' : '') +
+          '手填仅本页有效。保存后由 Windows 加密，下次默认使用 OpenAI。';
+      el('help').textContent = tip + '保存不调用模型。测试和提问会计费，提问会向 OpenAI 发送脱敏的对话和监测摘要。';
+    }
+    if (auto) return connection('本机 · ' + openaiModel.value, 'ready');
     connection(local ? '本机 · ' + version.value : '待填写密钥', local ? 'ready' : '');
   }
+  el('switch-key').addEventListener('click', () => {
+    if (busy || !hasOpenAI()) return;
+    manualOpenAI = !manualOpenAI;
+    clearChat();
+    configure();
+    if (manualOpenAI) key.focus();
+  });
+  async function updateKey(remove) {
+    if (busy || !NmsAuth.local || !keySource || provider.value !== 'openai') return;
+    if (remove && !window.confirm('移除这个 Windows 账户为网管助手保存的 OpenAI 密钥？此操作不会撤销平台密钥或删除环境变量。')) return;
+    const config = remove ? null : readyConfig();
+    if (!remove && !config?.api_key) return;
+    lock(true);
+    connection(remove ? '正在移除…' : '正在保存…');
+    try {
+      const result = await request('openai-key', remove ? {action:'remove'} : {action:'save',api_key:config.api_key});
+      keySource = result.openai_key_source;
+      manualOpenAI = false;
+      if (remove) clearChat();
+      configure();
+      if (!remove && keySource !== 'saved') throw new Error('密钥未保存，请检查本机网关。');
+      status(remove ? '已移除本机保存的密钥。' : '已加密保存。可测试连接或直接提问。');
+    } catch (error) {
+      connection(remove ? '移除失败' : '保存失败','error');
+      keyError(error.message);
+    } finally { lock(false); }
+  }
+  el('save-key').addEventListener('click', () => updateKey(false));
+  el('remove-key').addEventListener('click', () => updateKey(true));
   provider.addEventListener('change', () => {
+    manualOpenAI = false;
     clearChat();
     configure();
   });
   openaiModel.addEventListener('change', () => {
+    if (usingOpenAIKey()) return connection('本机 · ' + openaiModel.value, 'ready');
     connection(secret || key.value.trim() ? '待测试' : '待填写密钥');
     status();
   });
@@ -304,6 +353,7 @@
     connection('待测试');
   });
   key.addEventListener('input', () => {
+    if (usingOpenAIKey()) return forgetKey();
     keyError();
     status();
     if (secret) clearChat();
@@ -321,6 +371,7 @@
 
   function credentials() {
     const type = provider.value;
+    if (usingOpenAIKey()) return {provider:'openai', model:openaiModel.value, use_local_key:true};
     if (type === 'local') return {provider:type, version:version.value};
     const custom = type === 'custom';
     const origin = custom ? endpoint.value.trim() : type;
@@ -463,16 +514,25 @@
     try {
       const result = await request('status', {});
       el('auth').hidden = true;
+      const oldSource = keySource;
+      keySource = NmsAuth.local && ['saved','environment','none','unavailable'].includes(result.openai_key_source)
+        ? result.openai_key_source : '';
       available = result.models || {};
       const local = result.local_profile && (available['1017'] || available['1214']);
       provider.querySelector('[value="local"]').disabled = !local;
       if (!started || (provider.value === 'local' && !local)) {
         if (started) clearChat();
-        provider.value = local ? 'local' : 'official';
+        manualOpenAI = false;
+        provider.value = keySource === 'saved' ? 'openai' : local ? 'local' : hasOpenAI() ? 'openai' : 'official';
         configure();
-        settings.open = !local;
+        settings.open = !local && !usingOpenAIKey();
         started = true;
         status();
+      } else if (provider.value === 'openai' && oldSource !== keySource) {
+        clearChat();
+        manualOpenAI = false;
+        configure();
+        settings.open = true;
       }
       if (result.busy >= result.parallel) status('两路模型请求都在运行，稍后再试。');
     } catch (error) {

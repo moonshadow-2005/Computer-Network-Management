@@ -286,3 +286,84 @@ def test_gateway_flushes_ndjson_while_model_is_waiting(gateway, monkeypatch):
     finally:
         end.set()
         connection.close()
+
+
+def test_openai_local_key_lifecycle_and_isolation(gateway, tmp_path, monkeypatch):
+    server, request, calls = gateway
+    path = tmp_path / "assistant-openai.dpapi"
+    key = "sk-proj-private-fixture-only"
+    headers = {"Origin": server.origin, "X-NMS-Local-Auth": "1", "Content-Type": "application/json"}
+    monkeypatch.setattr(local_gateway, "_openai_path", lambda: path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(local_gateway, "load_model_profile",
+                        lambda: {"endpoint": "https://example.com/v1", "api_key": "separate-ds-key"})
+    def fake_crypt(data, *, decrypt=False, openai=False):
+        assert openai
+        return data[::-1]
+    monkeypatch.setattr(local_gateway, "crypt", fake_crypt)
+    sent = []
+    def complete(endpoint, secret, model, messages, **options):
+        sent.append((endpoint, secret, model))
+        return "ok"
+    monkeypatch.setattr(local_gateway.assistant.provider, "complete", complete)
+
+    def post(operation, data, code=200):
+        status, h, raw = request("/api/v1/assistant/" + operation, "POST", headers, json.dumps(data).encode())
+        assert status == code and h["Cache-Control"] == "no-store"
+        assert all(secret not in str(raw) + str(h) + str(calls) for secret in (key, "separate-ds-key"))
+        return json.loads(raw)["data"]
+
+    saved = {"action": "save", "api_key": key}
+    auto = {"provider": "openai", "model": "gpt-6.2-sol", "use_local_key": True}
+    assert post("status", {})["openai_key_source"] == "none"
+    post("test", auto, 422)
+    post("openai-key", {"action": "save", "api_key": TOKEN}, 422)
+    post("openai-key", {**saved, "base_url": "https://example.com"}, 422)
+    assert not path.exists()
+    assert post("openai-key", saved)["openai_key_source"] == "saved"
+    assert key.encode() not in path.read_bytes()
+    assert post("status", {})["local_profile"] is True
+    assert post("status", {})["openai_key_source"] == "saved"
+    for patch in ({"provider":"local"}, {"provider":"custom"}, {"provider":"official"},
+                  {"api_key":"other"}, {"version":"1017"}, {"base_url":"https://example.com"},
+                  {"use_local_key":"yes"}, {"model":"gpt-6.3-astra"}):
+        post("test", {**auto, **patch}, 422)
+    assert not sent
+    assert post("test", auto)["connected"]
+    assert post("ask", {**auto, "question":"查看拓扑", "scope":"topology"})["answer"] == "ok"
+    assert sent == [(local_gateway.assistant.provider.OPENAI, key, "gpt-6.2-sol")] * 2
+    assert post("test", {"provider":"local", "version":"1214"})["connected"]
+    assert sent[-1][1] == "separate-ds-key"
+    assert post("openai-key", {"action":"remove"})["openai_key_source"] == "none"
+    assert not path.exists()
+    post("test", auto, 422)
+    assert all(r["method"] == "GET" and r["body"] == b"" for r in calls)
+
+
+def test_openai_environment_rejects_other_origins_and_broken_profile(tmp_path, monkeypatch):
+    path = tmp_path / "openai.dpapi"
+    monkeypatch.setattr(local_gateway, "_openai_path", lambda: path)
+    key = "sk-proj-fake-environment"
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.example/v1")
+    assert local_gateway.load_openai_key(TOKEN) == ("none", None)
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    assert local_gateway.load_openai_key(TOKEN) == ("environment", key)
+    assert local_gateway.load_openai_key(key) == ("none", None)
+    path.write_bytes(b"broken")
+    monkeypatch.setattr(local_gateway, "crypt", lambda *a, **kw: b"bad")
+    assert local_gateway.load_openai_key(TOKEN) == ("unavailable", None)
+    with pytest.raises(local_gateway.ProviderError):
+        local_gateway.update_openai_key(json.dumps({"action":"save","api_key":key}), TOKEN)
+    assert path.read_bytes() == b"broken"
+
+
+def test_openai_profile_requires_active_gateway_authorization(gateway, monkeypatch):
+    server, request, calls = gateway
+    headers = {"Origin": server.origin, "X-NMS-Local-Auth": "1", "Content-Type": "application/json"}
+    monkeypatch.setattr(local_gateway, "update_openai_key", lambda *args: pytest.fail("unauthorized write"))
+    url = "/api/v1/assistant/openai-key"
+    assert request(url, "POST", {**headers, "Origin":"https://other.example"}, b"{}")[0] == 403
+    monkeypatch.setattr(local_gateway.Handler, "assistant_read", lambda *args: {"authenticated": False})
+    assert request(url, "POST", headers, b"{}")[0] == 401
+    assert not calls

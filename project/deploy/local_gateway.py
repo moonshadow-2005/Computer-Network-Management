@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import wait
@@ -36,7 +37,7 @@ WRITE_PATHS = {
     "POST": re.compile(
         r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"
         r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel"
-        r"|assistant/(?:status|test|ask))"
+        r"|assistant/(?:status|test|ask|openai-key))"
     ),
     "PUT": re.compile(re.escape(LIMITS_PATH)),
     "DELETE": re.compile(r"/api/v1/service-baselines/[a-zA-Z0-9_-]+/([1-9][0-9]{0,4})"),
@@ -51,7 +52,7 @@ def credential_path() -> Path:
     return Path(os.environ["LOCALAPPDATA"]) / "NMS-Team2" / "admin-token.dpapi"
 
 
-def crypt(data: bytes, *, decrypt: bool = False, model_profile: bool = False) -> bytes:
+def crypt(data: bytes, *, decrypt: bool = False, model_profile: bool = False, openai: bool = False) -> bytes:
     if os.name != "nt":
         raise RuntimeError("Windows DPAPI is required.")
     from ctypes import wintypes
@@ -62,6 +63,8 @@ def crypt(data: bytes, *, decrypt: bool = False, model_profile: bool = False) ->
     raw = ctypes.create_string_buffer(data)
     source = Blob(len(data), ctypes.cast(raw, ctypes.POINTER(ctypes.c_ubyte)))
     purpose = b"NMS-Team2:assistant:v1" if model_profile else b"NMS-Team2:DEV-admin:v1"
+    if openai:
+        purpose = b"NMS-Team2:openai-official:v1"
     entropy_raw = ctypes.create_string_buffer(purpose)
     entropy = Blob(len(entropy_raw.value), ctypes.cast(entropy_raw, ctypes.POINTER(ctypes.c_ubyte)))
     output = Blob()
@@ -76,6 +79,8 @@ def crypt(data: bytes, *, decrypt: bool = False, model_profile: bool = False) ->
     function.restype = wintypes.BOOL
     # CRYPTPROTECT_UI_FORBIDDEN, current-user scope (not LOCAL_MACHINE).
     label = "NMS Team2 assistant profile" if model_profile else "NMS Team2 DEV admin token"
+    if openai:
+        label = "NMS Team2 OpenAI official"
     if not function(ctypes.byref(source), None if decrypt else label,
                     ctypes.byref(entropy), None, None, 1, ctypes.byref(output)):
         raise RuntimeError("Windows could not decrypt this account's credential." if decrypt
@@ -156,6 +161,67 @@ def load_model_profile():
         return json.loads(crypt(path.read_bytes(),decrypt=True,model_profile=True))
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _openai_path():
+    return credential_path().with_name("assistant-openai.dpapi")
+
+
+def _valid_openai_key(key, admin):
+    return (isinstance(key, str) and re.fullmatch(r"sk-[A-Za-z0-9_-]{13,1021}", key)
+            and not hmac.compare_digest(key, admin))
+
+
+def load_openai_key(admin):
+    """Resolve only the current user's official profile, never a compatible endpoint."""
+    try:
+        encrypted = _openai_path().read_bytes()
+    except FileNotFoundError:
+        base = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if base in ("", "https://api.openai.com/v1") and _valid_openai_key(key, admin):
+            return "environment", key
+        return "none", None
+    except (OSError, RuntimeError):
+        return "unavailable", None
+    try:
+        key = crypt(encrypted, decrypt=True, openai=True).decode("ascii")
+        if _valid_openai_key(key, admin):
+            return "saved", key
+    except (OSError, RuntimeError, ValueError):
+        pass
+    # A broken profile must not silently switch billing to the environment.
+    return "unavailable", None
+
+
+def update_openai_key(raw, admin):
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        obj = None
+    try:
+        path = _openai_path()
+        if obj == {"action": "remove"}:
+            path.unlink(missing_ok=True)
+        elif (isinstance(obj, dict) and set(obj) == {"action", "api_key"}
+              and obj["action"] == "save" and _valid_openai_key(obj["api_key"], admin)):
+            plain = obj["api_key"].encode("ascii")
+            encrypted = crypt(plain, openai=True)
+            if not hmac.compare_digest(crypt(encrypted, decrypt=True, openai=True), plain):
+                raise RuntimeError("OpenAI credential verification failed")
+            # The existing gateway directory has a current-user-only ACL.
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                temporary = Path(tmp.name)
+            try:
+                temporary.write_bytes(encrypted)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        else:
+            raise ProviderError(422, "请填写完整的 OpenAI 官方 API Key（sk- 开头）。")
+    except (RuntimeError, OSError):
+        raise ProviderError(503, "无法更新本机密钥，请检查 Windows 账户和本机网关。") from None
+    return {"openai_key_source": load_openai_key(admin)[0]}
 
 
 @contextmanager
@@ -285,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject(503, "无法核对 DEV 授权，请检查本机连接。")
         try:
             operation = path.rsplit("/", 1)[-1]
+            if operation == "openai-key":
+                return self.assistant_result(update_openai_key(body or b"", self.server.token))
             with model_slot(operation):
                 stream = None
                 if assistant.wants_stream(operation, self.headers.get("Accept", "")):
@@ -292,14 +360,19 @@ class Handler(BaseHTTPRequestHandler):
                     stream = assistant.AssistantStream(ready.set)
                 task = assistant.submit(operation, body or b"",
                                         lambda p: self.assistant_read("/api/v1"+p), load_model_profile(),
-                                        admin_token=self.server.token, stream=stream)
+                                        admin_token=self.server.token, stream=stream,
+                                        openai_local=lambda: load_openai_key(self.server.token))
                 if stream is not None:
                     return self.stream_assistant(stream, ready, task)
-                data = json.dumps({"status":"ok", "data":task.result(), "error":None}).encode()
+                result = task.result()
         except ProviderError as error:
             return self.reject(error.status, str(error))
         except Exception:
             return self.reject(502, "助手无法完成请求，请检查模型连接和监测数据。")
+        self.assistant_result(result)
+
+    def assistant_result(self, result):
+        data = json.dumps({"status":"ok", "data":result, "error":None}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")

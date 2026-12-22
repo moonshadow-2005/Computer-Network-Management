@@ -70,7 +70,7 @@ function setup(local, streaming = true) {
     return options;
   }};
   const fetch = async (url,options) => {
-    assert.match(url,/^\/api\/v1\/assistant\/(?:status|test|ask)$/);
+    assert.match(url,/^\/api\/v1\/assistant\/(?:status|test|ask|openai-key)$/);
     assert.equal(options.method,'POST');
     assert.equal(options.redirect,'error');
     assert.equal(options.mode,'same-origin');
@@ -78,10 +78,15 @@ function setup(local, streaming = true) {
     const body = JSON.parse(options.body);
     state.calls.push(body);
     assert.ok(!options.body.includes('dashboard-admin'));
-    assert.equal(options.headers.Accept,streaming && !url.endsWith('/status') ? 'application/x-ndjson' : undefined);
+    assert.equal(options.headers.Accept,streaming && !url.endsWith('/status') && !url.endsWith('/openai-key') ? 'application/x-ndjson' : undefined);
+    if (url.endsWith('/openai-key')) {
+      assert(local);
+      state.source = body.action === 'save' ? 'saved' : 'none';
+      return {ok:true,status:200,json:async () => ({status:'ok',data:{openai_key_source:state.source}})};
+    }
     if (state.reply && !url.endsWith('/status')) return state.reply(options);
     const data = url.endsWith('/status')
-      ? {local_profile:local,models:{'1017':true,'1214':true},parallel:2,busy:0}
+      ? {local_profile:local,openai_key_source:state.source,models:{'1017':true,'1214':true},parallel:2,busy:0}
       : url.endsWith('/test') ? {connected:true,model:'fixture'}
       : {answer:'<img src=x onerror=oops>',model:state.model || 'fixture',
         evidence:[{href:'#security/scans',title:'监测'},{href:'https://bad.invalid/',title:'恶意外链'}],
@@ -567,6 +572,39 @@ async function verifyNavigation() {
 
 async function main() {
   assert.doesNotMatch(script,/innerHTML|localStorage|sessionStorage|document\.cookie/);
+  const localGPT = setup(true);
+  localGPT.source = 'none';
+  await localGPT.get('open').emit('click');
+  await localGPT.pick('provider','openai');
+  assert.equal(localGPT.get('local-keys').hidden,false);
+  await localGPT.pick('key','sk-proj-fixture-personal','input');
+  await localGPT.get('save-key').emit('click');
+  assert.deepEqual(localGPT.calls.at(-1),{action:'save',api_key:'sk-proj-fixture-personal'});
+  assert.equal(localGPT.get('key').value,'');
+  assert.equal(localGPT.get('key').closest('label').hidden,true);
+  const fresh = setup(true);
+  fresh.source = localGPT.source;
+  await fresh.get('open').emit('click');
+  assert.equal(fresh.get('provider').value,'openai');
+  assert.equal(fresh.get('key').closest('label').hidden,true);
+  await fresh.pick('openai-model','gpt-6.2-sol');
+  await fresh.get('test').emit('click');
+  assert.deepEqual(fresh.calls.at(-1),{provider:'openai',model:'gpt-6.2-sol',use_local_key:true});
+  await fresh.ask('查看拓扑');
+  assert.equal(fresh.calls.at(-1).use_local_key,true);
+  assert(!('api_key' in fresh.calls.at(-1)));
+  await fresh.get('switch-key').emit('click');
+  await fresh.pick('key','sk-proj-override-fixture','input');
+  await fresh.get('test').emit('click');
+  assert.equal(fresh.calls.at(-1).api_key,'sk-proj-override-fixture');
+  await fresh.pick('provider','local');
+  await fresh.get('test').emit('click');
+  assert.deepEqual(fresh.calls.at(-1),{provider:'local',version:'1214'});
+  await fresh.pick('provider','openai');
+  fresh.window.confirm = () => true;
+  await fresh.get('remove-key').emit('click');
+  assert.deepEqual(fresh.calls.at(-1),{action:'remove'});
+  assert.equal(fresh.get('key').closest('label').hidden,false);
   const gpt = setup(true);
   await gpt.get('open').emit('click');
   await gpt.pick('provider','openai');

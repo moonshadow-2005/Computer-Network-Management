@@ -1137,7 +1137,7 @@ def _release(_future):
         _active -= 1
 
 
-def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="", stream=None) -> Future:
+def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="", stream=None, openai_local=None) -> Future:
     global _active
     if operation not in OPERATIONS or len(raw)>MAX_BODY:
         _bad("请求路径或请求大小无效。")
@@ -1161,10 +1161,21 @@ def submit(operation: str, raw: bytes, read, profile=None, *, admin_token="", st
                 _bad("请移除网页管理令牌，模型只能使用个人 API Key。")
     if operation == "status":
         result = Future()
+        metadata = {"local_profile":bool(profile),"models":{v:True for v in VERSIONS},"parallel":2}
+        if openai_local:
+            metadata["openai_key_source"] = openai_local()[0]
         with _lock:
-            result.set_result({"local_profile":bool(profile),"models":{v:True for v in VERSIONS},
-                               "busy":_active,"parallel":2})
+            metadata["busy"] = _active
+        result.set_result(metadata)
         return result
+    if "use_local_key" in obj:
+        if (obj["use_local_key"] is not True or obj.get("provider") != "openai"
+                or any(k in obj for k in ("api_key", "base_url", "version"))):
+            _bad("本机 OpenAI 密钥仅用于官方入口，不能同时提交地址、版本或密钥。")
+        key = openai_local()[1] if openai_local else None
+        if not key or key == admin_token:
+            _bad("本机 OpenAI 密钥不可用，请重新打开助手或手动输入密钥。")
+        obj["api_key"] = key
     with _lock:
         if _active >= 2:
             raise ProviderError(429,"两路模型请求都在处理中，请等待其中一路完成后再试。")
