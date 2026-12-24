@@ -12,6 +12,7 @@ from app.core.network_inventory import NODES
 from app.modules.alarm_status import AlarmSnapshot
 from app.modules.discovery import store_inventory, topology
 from app.modules.fault_config import acknowledge_event, diff_snapshots, record_ping, save_snapshot
+from tools.verify_snapshots import compare_router
 from tools.verify_topology import check_graph, historical_graph
 
 
@@ -51,6 +52,53 @@ class FaultAcceptance(unittest.TestCase):
         only["evidence_sample_ids"] = decode(only["evidence_sample_ids"])
         self.assertEqual(only["evidence_sample_ids"], [4, 5, 6])
         self.assertEqual(only, self.case["event"])
+
+    def test_dev_ping_timeout_and_recovery_do_not_raise_a_down_alarm(self):
+        case = json.loads(RECORD.with_name("dev_r5_20261224.json").read_text(encoding="utf-8"))
+        device = case["device_id"]
+        target = self.db.row("SELECT address FROM devices WHERE device_id=?", (device,))["address"]
+        self.assertEqual([r["ping"]["query_status"] for r in case["samples"]],
+                         ["ok", "timeout", "timeout", "ok", "ok"])
+        for row in case["samples"]:
+            ping, interface = row["ping"], row["interface"]
+            self.assertEqual((interface["query_status"], interface["admin_status"], interface["oper_status"]),
+                             ("ok", "up", "up"))
+            if ping["query_status"] == "timeout":
+                self.assertIsNone(ping["loss_pct"])
+                self.assertIsNone(ping["packets_sent"])
+            else:
+                self.assertEqual((ping["packets_sent"], ping["packets_received"]), (2, 2))
+            result = record_ping(self.db, device, target, ping["sampled_at"], dict(ping, error=None))
+            self.assertEqual(result["active_event_id"], row["active_event_id"])
+            self.assertEqual(result["failure_streak"], 0)
+        self.assertEqual(self.db.rows("SELECT * FROM events"), [])
+
+    def test_offline_comparison_requires_one_complete_round(self):
+        before, during, _ = self.case["snapshots"]
+        at, device = during["sampled_at"], during["device_id"]
+        run = dict(state="succeeded", data_source="live", started_at=before["sampled_at"], finished_at=at)
+        detail = dict(device_id=device, status="ok", interfaces=1, routes=1,
+                      network_discovery=dict(discovery_id=42, query_status="ok", address_count=1))
+        common = dict(device_id=device, sampled_at=at, data_source="live", query_status="ok", discovery_id=42)
+        tables = [[{**v, **common, key: k} for k, v in during["content"][section].items()]
+                  for section, key in [("interfaces", "interface_id"), ("routes", "route_id"),
+                                       ("addresses", "address_id")]]
+
+        def verify():
+            return compare_router(run, detail, [common], *tables, [before])
+
+        self.assertEqual(verify()["changes"], 4)
+        before["content"]["addresses"] = None
+        self.assertEqual(verify()["incomplete_sections"], ["addresses"])
+        tables[2][0]["discovery_id"] = 41
+        with self.assertRaisesRegex(ValueError, "地址来源"):
+            verify()
+        tables[0][0]["sampled_at"] = before["sampled_at"]
+        with self.assertRaisesRegex(ValueError, "其他时间"):
+            verify()
+        tables[1].clear()
+        with self.assertRaisesRegex(ValueError, "条数"):
+            verify()
 
     def test_measured_snapshot_changes_and_rollback(self):
         for row in self.case["snapshots"]:

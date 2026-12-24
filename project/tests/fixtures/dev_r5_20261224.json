@@ -1,0 +1,118 @@
+{
+  "environment": "course-dev",
+  "source": "live",
+  "device_id": "r-0-5",
+  "interface_id": "r-0-5:3",
+  "samples": [
+    {
+      "run_id": 89804,
+      "device_status": "ok",
+      "ping": {
+        "sample_id": 594556,
+        "sampled_at": "2026-12-24T14:49:27Z",
+        "query_status": "ok",
+        "packets_sent": 2,
+        "packets_received": 2,
+        "rtt_ms": 0.8585,
+        "loss_pct": 0.0
+      },
+      "active_event_id": null,
+      "discovery_id": 612043,
+      "interface": {
+        "sample_id": 6947474,
+        "sampled_at": "2026-12-24T14:49:28Z",
+        "query_status": "ok",
+        "admin_status": "up",
+        "oper_status": "up"
+      }
+    },
+    {
+      "run_id": 89805,
+      "device_status": "partial",
+      "ping": {
+        "sample_id": 594567,
+        "sampled_at": "2026-12-24T14:51:31Z",
+        "query_status": "timeout",
+        "packets_sent": null,
+        "packets_received": null,
+        "rtt_ms": null,
+        "loss_pct": null
+      },
+      "active_event_id": null,
+      "discovery_id": 612053,
+      "interface": {
+        "sample_id": 6947594,
+        "sampled_at": "2026-12-24T14:51:33Z",
+        "query_status": "ok",
+        "admin_status": "up",
+        "oper_status": "up"
+      }
+    },
+    {
+      "run_id": 89806,
+      "device_status": "partial",
+      "ping": {
+        "sample_id": 594579,
+        "sampled_at": "2026-12-24T14:54:05Z",
+        "query_status": "timeout",
+        "packets_sent": null,
+        "packets_received": null,
+        "rtt_ms": null,
+        "loss_pct": null
+      },
+      "active_event_id": null,
+      "discovery_id": 612064,
+      "interface": {
+        "sample_id": 6947715,
+        "sampled_at": "2026-12-24T14:54:06Z",
+        "query_status": "ok",
+        "admin_status": "up",
+        "oper_status": "up"
+      }
+    },
+    {
+      "run_id": 89807,
+      "device_status": "ok",
+      "ping": {
+        "sample_id": 594592,
+        "sampled_at": "2026-12-24T14:55:54Z",
+        "query_status": "ok",
+        "packets_sent": 2,
+        "packets_received": 2,
+        "rtt_ms": 1.124,
+        "loss_pct": 0.0
+      },
+      "active_event_id": null,
+      "discovery_id": 612076,
+      "interface": {
+        "sample_id": 6947837,
+        "sampled_at": "2026-12-24T14:55:54Z",
+        "query_status": "ok",
+        "admin_status": "up",
+        "oper_status": "up"
+      }
+    },
+    {
+      "run_id": 89808,
+      "device_status": "ok",
+      "ping": {
+        "sample_id": 594604,
+        "sampled_at": "2026-12-24T14:57:06Z",
+        "query_status": "ok",
+        "packets_sent": 2,
+        "packets_received": 2,
+        "rtt_ms": 1.0594999999999999,
+        "loss_pct": 0.0
+      },
+      "active_event_id": null,
+      "discovery_id": 612087,
+      "interface": {
+        "sample_id": 6947958,
+        "sampled_at": "2026-12-24T14:57:06Z",
+        "query_status": "ok",
+        "admin_status": "up",
+        "oper_status": "up"
+      }
+    }
+  ]
+}
