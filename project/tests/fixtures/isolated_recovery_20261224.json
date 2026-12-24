@@ -1,0 +1,377 @@
+{
+  "environment": "isolated-linux-netns",
+  "course_dev": false,
+  "probe": "192.0.2.1/30",
+  "peer_addresses": [
+    "192.0.2.2/30",
+    "198.51.100.2/30",
+    "192.0.2.2/30"
+  ],
+  "samples": [
+    {
+      "sample_id": 1,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:23:53Z",
+      "query_status": "ok",
+      "packets_sent": 2,
+      "packets_received": 2,
+      "rtt_ms": 0.0295,
+      "loss_pct": 0,
+      "error": null,
+      "data_source": "live",
+      "run_id": 1,
+      "event_state": null,
+      "event_id": null,
+      "acknowledged_at": null,
+      "confirmed": false
+    },
+    {
+      "sample_id": 2,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:23:57Z",
+      "query_status": "ok",
+      "packets_sent": 3,
+      "packets_received": 0,
+      "rtt_ms": null,
+      "loss_pct": 100,
+      "error": null,
+      "data_source": "live",
+      "run_id": 2,
+      "event_state": null,
+      "event_id": null,
+      "acknowledged_at": null,
+      "confirmed": false
+    },
+    {
+      "sample_id": 3,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:24:00Z",
+      "query_status": "ok",
+      "packets_sent": 3,
+      "packets_received": 0,
+      "rtt_ms": null,
+      "loss_pct": 100,
+      "error": null,
+      "data_source": "live",
+      "run_id": 3,
+      "event_state": null,
+      "event_id": null,
+      "acknowledged_at": null,
+      "confirmed": false
+    },
+    {
+      "sample_id": 4,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:24:03Z",
+      "query_status": "ok",
+      "packets_sent": 3,
+      "packets_received": 0,
+      "rtt_ms": null,
+      "loss_pct": 100,
+      "error": null,
+      "data_source": "live",
+      "run_id": 4,
+      "event_state": "active",
+      "event_id": 1,
+      "acknowledged_at": null,
+      "confirmed": true
+    },
+    {
+      "sample_id": 5,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:24:06Z",
+      "query_status": "ok",
+      "packets_sent": 3,
+      "packets_received": 0,
+      "rtt_ms": null,
+      "loss_pct": 100,
+      "error": null,
+      "data_source": "live",
+      "run_id": 5,
+      "event_state": "active",
+      "event_id": 1,
+      "acknowledged_at": "2026-12-24T07:24:03Z",
+      "confirmed": true
+    },
+    {
+      "sample_id": 6,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:24:07Z",
+      "query_status": "ok",
+      "packets_sent": 2,
+      "packets_received": 2,
+      "rtt_ms": 0.034,
+      "loss_pct": 0,
+      "error": null,
+      "data_source": "live",
+      "run_id": 6,
+      "event_state": "recovered",
+      "event_id": 1,
+      "acknowledged_at": "2026-12-24T07:24:03Z",
+      "confirmed": false
+    },
+    {
+      "sample_id": 7,
+      "device_id": "lab-peer",
+      "target": "192.0.2.2",
+      "sampled_at": "2026-12-24T07:24:08Z",
+      "query_status": "ok",
+      "packets_sent": 2,
+      "packets_received": 2,
+      "rtt_ms": 0.028499999999999998,
+      "loss_pct": 0,
+      "error": null,
+      "data_source": "live",
+      "run_id": 7,
+      "event_state": "recovered",
+      "event_id": 1,
+      "acknowledged_at": "2026-12-24T07:24:03Z",
+      "confirmed": false
+    }
+  ],
+  "event": {
+    "event_id": 1,
+    "device_id": "lab-peer",
+    "interface_id": null,
+    "type": "ping_unreachable",
+    "state": "recovered",
+    "first_seen": "2026-12-24T07:24:03Z",
+    "last_seen": "2026-12-24T07:24:07Z",
+    "recovered_at": "2026-12-24T07:24:07Z",
+    "evidence_sample_ids": [
+      4,
+      5,
+      6
+    ],
+    "data_source": "live",
+    "acknowledged_at": "2026-12-24T07:24:03Z"
+  },
+  "snapshots": [
+    {
+      "snapshot_id": 1,
+      "device_id": "lab-peer",
+      "sampled_at": "2026-12-24T07:23:52Z",
+      "content": {
+        "interfaces": {
+          "lab-peer:2": {
+            "description": "jh-peer",
+            "admin_status": "up",
+            "oper_status": "up",
+            "reference_speed_bps": null
+          }
+        },
+        "routes": {
+          "lab-peer:192.0.2.0/30": {
+            "destination": "192.0.2.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          }
+        },
+        "addresses": {
+          "lab-peer:2@192.0.2.2": {
+            "interface_id": "lab-peer:2",
+            "address": "192.0.2.2",
+            "mask": "255.255.255.252",
+            "network": "192.0.2.0/30"
+          }
+        }
+      },
+      "data_source": "live"
+    },
+    {
+      "snapshot_id": 2,
+      "device_id": "lab-peer",
+      "sampled_at": "2026-12-24T07:23:54Z",
+      "content": {
+        "interfaces": {
+          "lab-peer:2": {
+            "description": "jh-peer",
+            "admin_status": "up",
+            "oper_status": "up",
+            "reference_speed_bps": null
+          }
+        },
+        "routes": {
+          "lab-peer:198.51.100.0/30": {
+            "destination": "198.51.100.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          }
+        },
+        "addresses": {
+          "lab-peer:2@198.51.100.2": {
+            "interface_id": "lab-peer:2",
+            "address": "198.51.100.2",
+            "mask": "255.255.255.252",
+            "network": "198.51.100.0/30"
+          }
+        }
+      },
+      "data_source": "live"
+    },
+    {
+      "snapshot_id": 3,
+      "device_id": "lab-peer",
+      "sampled_at": "2026-12-24T07:24:06Z",
+      "content": {
+        "interfaces": {
+          "lab-peer:2": {
+            "description": "jh-peer",
+            "admin_status": "up",
+            "oper_status": "up",
+            "reference_speed_bps": null
+          }
+        },
+        "routes": {
+          "lab-peer:192.0.2.0/30": {
+            "destination": "192.0.2.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          }
+        },
+        "addresses": {
+          "lab-peer:2@192.0.2.2": {
+            "interface_id": "lab-peer:2",
+            "address": "192.0.2.2",
+            "mask": "255.255.255.252",
+            "network": "192.0.2.0/30"
+          }
+        }
+      },
+      "data_source": "live"
+    }
+  ],
+  "diffs": [
+    {
+      "device_id": "lab-peer",
+      "before_id": 1,
+      "after_id": 2,
+      "changes": [
+        {
+          "kind": "routes",
+          "id": "lab-peer:192.0.2.0/30",
+          "change": "removed",
+          "before": {
+            "destination": "192.0.2.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          },
+          "after": null
+        },
+        {
+          "kind": "routes",
+          "id": "lab-peer:198.51.100.0/30",
+          "change": "added",
+          "before": null,
+          "after": {
+            "destination": "198.51.100.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          }
+        },
+        {
+          "kind": "addresses",
+          "id": "lab-peer:2@192.0.2.2",
+          "change": "removed",
+          "before": {
+            "interface_id": "lab-peer:2",
+            "address": "192.0.2.2",
+            "mask": "255.255.255.252",
+            "network": "192.0.2.0/30"
+          },
+          "after": null
+        },
+        {
+          "kind": "addresses",
+          "id": "lab-peer:2@198.51.100.2",
+          "change": "added",
+          "before": null,
+          "after": {
+            "interface_id": "lab-peer:2",
+            "address": "198.51.100.2",
+            "mask": "255.255.255.252",
+            "network": "198.51.100.0/30"
+          }
+        }
+      ],
+      "data_source": "live",
+      "incomplete_sections": []
+    },
+    {
+      "device_id": "lab-peer",
+      "before_id": 2,
+      "after_id": 3,
+      "changes": [
+        {
+          "kind": "routes",
+          "id": "lab-peer:192.0.2.0/30",
+          "change": "added",
+          "before": null,
+          "after": {
+            "destination": "192.0.2.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          }
+        },
+        {
+          "kind": "routes",
+          "id": "lab-peer:198.51.100.0/30",
+          "change": "removed",
+          "before": {
+            "destination": "198.51.100.0",
+            "mask": "255.255.255.252",
+            "next_hop": "0.0.0.0",
+            "interface_id": "lab-peer:2"
+          },
+          "after": null
+        },
+        {
+          "kind": "addresses",
+          "id": "lab-peer:2@192.0.2.2",
+          "change": "added",
+          "before": null,
+          "after": {
+            "interface_id": "lab-peer:2",
+            "address": "192.0.2.2",
+            "mask": "255.255.255.252",
+            "network": "192.0.2.0/30"
+          }
+        },
+        {
+          "kind": "addresses",
+          "id": "lab-peer:2@198.51.100.2",
+          "change": "removed",
+          "before": {
+            "interface_id": "lab-peer:2",
+            "address": "198.51.100.2",
+            "mask": "255.255.255.252",
+            "network": "198.51.100.0/30"
+          },
+          "after": null
+        }
+      ],
+      "data_source": "live",
+      "incomplete_sections": []
+    },
+    {
+      "device_id": "lab-peer",
+      "before_id": 1,
+      "after_id": 3,
+      "changes": [],
+      "data_source": "live",
+      "incomplete_sections": []
+    }
+  ]
+}

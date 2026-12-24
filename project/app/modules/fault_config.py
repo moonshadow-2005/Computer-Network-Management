@@ -141,8 +141,9 @@ def save_snapshot(database: Database, device_id: str, sampled_at: str,
     } for x in addresses} if addresses is not None else None)
     with database.connect() as db:
         previous = db.execute(
-            "SELECT snapshot_id,content FROM config_snapshots WHERE device_id=? ORDER BY snapshot_id DESC LIMIT 1",
-            (device_id,),
+            """SELECT snapshot_id,content FROM config_snapshots WHERE device_id=? AND data_source=?
+               ORDER BY snapshot_id DESC LIMIT 1""",
+            (device_id, data_source),
         ).fetchone()
         if previous and decode(previous["content"]) == content:
             return previous["snapshot_id"]
