@@ -19,6 +19,11 @@ from deploy import local_gateway
 TOKEN = "test-token-for-local-gateway"
 
 
+@pytest.fixture(autouse=True)
+def isolated_localappdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+
+
 @pytest.mark.parametrize("failure", [None, FileNotFoundError("missing credential"),
                                     RuntimeError("credential belongs to another account")])
 def test_quiet_credential_check_returns_status_without_output(monkeypatch, capsys, failure):

@@ -74,7 +74,7 @@ journalctl -u nms-team2 -n 50 --no-pager
 
 `local_gateway.py` 使用 Windows 标准 DPAPI 的 CurrentUser 范围加密令牌，密文位于 `%LOCALAPPDATA%\NMS-Team2\admin-token.dpapi`，目录 ACL 只授予当前 Windows 用户访问。加密密钥由 Windows 管理；`store` 子命令只从标准输入接收令牌，`check` 仅报告可解密性，均不输出明文。DPAPI 用法参考 [Microsoft 文档](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata)。
 
-当前维护电脑的启动脚本按以下链路启动，并在就绪前验证授权：
+当前维护电脑的真实 DEV 入口按以下链路连接，并在就绪前验证授权：
 
 ```text
 浏览器 → 127.0.0.1:8000 本机授权代理
@@ -85,17 +85,31 @@ journalctl -u nms-team2 -n 50 --no-pager
 
 代理严格检查 Host、Origin、Fetch Metadata 和自定义请求头，拒绝跨站、嵌入页面和 CORS 预检；按方法和路径放行受保护的授权及限流读取、指定 POST 操作、PUT 限流设置和 DELETE 基线，限制请求体大小，不记录请求内容。代理和 SSH 均仅监听 `127.0.0.1`。此方式用于可信的个人维护电脑，本机进程仍属于信任范围。
 
-本机既有 `start_windows_loopback_tunnel.ps1 -UseCoursePassword -Detached` 现在会读取密文并启动代理和 SSH；`stop_windows_loopback_tunnel.ps1` 会识别本项目进程后关闭二者。两个脚本及课程认证材料仍属于本地配置，不包含在公开仓库。重启 Windows 后再次运行启动脚本即可；DEV 改变令牌时，需重新取得令牌并写入本机密文，再重启连接。直接 SSH 访问和未配置本机凭据的电脑继续使用手动令牌。
+旧入口曾使用不随仓库发布的 `start_windows_loopback_tunnel.ps1`、`stop_windows_loopback_tunnel.ps1`、`open_windows_dashboard.ps1` 以及 WARP 代理。这些文件和脚本仍可能存在于维护者本机，但当前 `.cmd` 已不再调用它们。手工 SSH 转发（见上文 18000 端口链路）和未配置本机网关的电脑继续使用手动令牌。
 
-## Windows 一键打开网页
+## Windows 双入口：本机演示与真实 DEV
 
-`open_windows_dashboard.ps1` 是已有本机连接的启动入口，`project/一键打开真实网页.cmd` 调用它并在失败时保留窗口。维护者外层的 `计网管/一键打开网络管理网页.cmd` 也调用同一脚本。入口不携带实际令牌或课程口令。
+`project/一键打开网络管理网页.cmd` 与兼容别名 `project/一键打开真实网页.cmd` 都调用 `deploy/open_dashboard.py`；入口不携带实际令牌或课程口令。默认 `--mode both`：
 
-启动流程：用互斥锁避免重复建立连接 → 核对本机 8000 的进程归属 → 已就绪则复用 → 校验加密凭据 → 确认现有 WarpProxy / 40000 模式并连接 WARP → 必要时重建本项目失效的通路 → 检查 health、自动授权和回环监听 → 打开默认浏览器。占用端口的其他进程不会被停止。模式不符时提示处理，不自动切换全局网络。
+```text
+浏览器 → http://127.0.0.1:8080/ 数据来源菜单
+       ├─ /demo → http://127.0.0.1:8001/  只读 sample，不连接 DEV
+       └─ /dev  → http://127.0.0.1:8000/  本机授权网关
+                       → 127.0.0.1:18080 OpenSSH 转发
+                       → DEV 127.0.0.1:8000
+```
 
-诊断时可运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy/open_windows_dashboard.ps1 -NoBrowser`，只启动和检查，不打开浏览器。仍需本机已有的 start/stop 脚本、固定主机密钥和课程资料；这些私有资料不随仓库提供。
+启动流程：核对端口 → `run.py --mode demo` 启动演示并检查 `live_enabled=false` → 读取 `DEV_TOKEN`（环境变量优先，否则仓库根目录 `.env`）→ `ssh -G` 核对 SSH 别名指向课程 DEV → 启动 OpenSSH 转发（`BatchMode=yes`、`ExitOnForwardFailure=yes`、`ServerAliveInterval=20`）→ 在本机 8000 启动 `Gateway` → 检查真实 DEV 的 health 与本地授权 → 打开浏览器。任一阶段失败会在当前窗口保留原因，并清理本次已启动的进程；不会停止占用端口的陌生进程，也不会停止 DEV 后台。
 
-2026-11-10 本机迁移修复：未安装 WARP 时，启动器检查 DEV 的 IPv6 SSH 直连，并向本机 start 脚本传入 `-Direct`；有 WARP 时继续沿用原代理模式。当前账户缺少或无法解密 DPAPI 凭据时，传入 `-InitializeAuthorization`，通过严格主机密钥校验的 SSH 读取 DEV 现有令牌，先验证只读授权接口，再加密保存到当前账户。过程不修改 DEV 配置，不显示令牌，也不生成明文凭据文件。公开启动器与私有 start 脚本须配套更新；旧版 start 脚本不支持这两个参数。
+本机演示是只读样例，不能当作真实采集。真实 DEV 仍取决于 DEV 当前部署版本、`DEV_TOKEN` 与功能开关。SSH 别名默认 `dev`，可用 `--ssh-target` 指定；`--mode demo`、`--mode dev` 可只启动一套。改端口用 `--demo-port`、`--dev-port`、`--tunnel-port`、`--menu-port`。关闭窗口或按 `Ctrl+C` 会清理本机演示、SSH 转发、网关和菜单。
+
+自检命令（在 `project` 目录执行）：
+
+```powershell
+.\.venv\Scripts\python.exe deploy\open_dashboard.py --check --mode both --no-browser
+```
+
+它启动并核对两套入口后立即清理退出；`--no-browser` 不打开浏览器。当前维护电脑已按此验证，并确认 Ctrl+C 后 8080/8001/8000/18080 全部释放。
 
 ## 组员网页管理权限
 

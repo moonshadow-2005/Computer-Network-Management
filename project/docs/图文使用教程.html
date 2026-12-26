@@ -76,12 +76,9 @@ dialog{width:min(96vw,1450px);max-width:96vw;height:94vh;border:0;border-radius:
 <p>“设备候选”不是物理设备数量。“活跃故障”不是业务中断数量。“待处理风险”只数未确认记录；概览另列出包含已确认记录的“未解除风险”。</p>
 <h2 id="section-2">2. 先选真实环境还是本地练习</h2>
 <h3>当前这台电脑访问真实 DEV</h3>
-<p><strong>推荐：在 Windows 文件资源管理器打开 <code>C:\Myfiles\Mycode\2026\计网管</code>，双击 <code>一键打开网络管理网页.cmd</code>。</strong> <code>大作业\project</code> 中的 <code>一键打开真实网页.cmd</code> 也可以使用。</p>
-<p>启动器会复用正常连接，或按现有 WARP 代理配置重新建立通路，检查管理员授权后自动打开浏览器。成功后可关闭启动窗口；重启电脑后再次双击即可，不需要另开 WSL 运行 Python。错误时窗口会保留提示，排障方法见 <a href="%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md#%E4%B8%80%E9%94%AE%E6%89%93%E5%BC%80%E7%9C%9F%E5%AE%9E%E7%BD%91%E9%A1%B5">使用说明的一键启动章节</a>。本机连接文件和加密凭据是前置条件，其他电脑先按第 12 节配置。</p>
-<p>也可以沿用原来的手动方式：打开已配置的 WARP，在 PowerShell 执行：</p>
-<pre><code class="language-powershell">powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;C:\Myfiles\Mycode\2026\计网管\大作业\project\deploy\start_windows_loopback_tunnel.ps1&quot; -UseCoursePassword -Detached
-</code></pre>
-<p>浏览器打开 <strong>http://127.0.0.1:8000/</strong>。这条脚本是维护者本机配置，不随公共仓库发布。它打开本机访问通路，Python 后台仍在 DEV 上运行。本机关闭网页或关机，不会停止 DEV 后台。其他电脑的方法见第 12 节。</p>
+<p><strong>推荐：在 Windows 文件资源管理器打开 <code>project</code> 目录，双击 <code>一键打开网络管理网页.cmd</code>。</strong> <code>一键打开真实网页.cmd</code> 是等效的兼容入口。</p>
+<p>启动器默认同时打开只读演示 <strong>http://127.0.0.1:8001/</strong> 和真实 DEV <strong>http://127.0.0.1:8000/</strong>，并在 <strong>http://127.0.0.1:8080/</strong> 提供切换菜单。本机演示使用 <code>sample</code> 数据，不连接 DEV；真实 DEV 经 <code>ssh dev</code> 的 18080 转发和本机授权网关访问。需要 <code>ssh dev</code> 可免密登录，并在仓库根目录 <code>.env</code> 或环境变量中提供 <code>DEV_TOKEN</code>。</p>
+<p>关闭入口窗口或按 <code>Ctrl+C</code> 会停止本机演示、SSH 转发、网关和菜单，不会停止 DEV 后台。自检命令和排障见 <a href="使用说明.md#一键打开本机演示与真实-dev">使用说明的一键启动章节</a>。其他电脑仍可先按第 12 节配置手动转发。</p>
 <h3>本地样例练习</h3>
 <p>在 Ubuntu WSL / Bash 中，从仓库根目录进入 <code>project</code>（已经在该目录就不必再 <code>cd</code>）：</p>
 <pre><code class="language-bash">cd project
@@ -304,7 +301,7 @@ NMS_ENABLE_IPERF3=0
 </tr>
 <tr>
 <td>本机 8000 打不开</td>
-<td>双击一键启动器，查看错误提示；检查 WARP、端口占用和 DEV 服务</td>
+<td>双击一键启动器，查看错误提示；检查 <code>ssh dev</code>、IPv6 接入、端口占用和 DEV 服务</td>
 </tr>
 <tr>
 <td>本机授权暂不可用</td>
