@@ -2,10 +2,20 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 
 from app.modules.fault_config import compare_snapshot_content, snapshot_content
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        raise ValueError("缺少采集时间")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("采集时间缺少时区")
+    return stamp
 
 
 def compare_router(run, detail, discoveries, interfaces, routes, addresses, snapshots):
@@ -21,7 +31,8 @@ def compare_router(run, detail, discoveries, interfaces, routes, addresses, snap
             or rows[0]["data_source"] != "live"):
         raise ValueError(f"{device} 地址发现与指定轮次不符")
     at = rows[0]["sampled_at"]
-    if not run["started_at"] <= at <= run["finished_at"]:
+    started = _instant(run["started_at"])
+    if not started <= _instant(at) <= _instant(run["finished_at"]):
         raise ValueError(f"{device} 观测时刻超出采集轮次")
     groups = [[x for x in table if x["device_id"] == device]
               for table in (interfaces, routes, addresses)]
@@ -36,11 +47,18 @@ def compare_router(run, detail, discoveries, interfaces, routes, addresses, snap
     current = snapshot_content(*groups)
     if [len(current[k]) for k in ("interfaces", "routes", "addresses")] != sizes:
         raise ValueError(f"{device} 记录标识重复")
-    prior = max((s for s in snapshots if s["device_id"] == device and s["data_source"] == "live"
-                 and s["sampled_at"] <= at), key=lambda s: (s["sampled_at"], s["snapshot_id"]),
-                default=None)
-    if prior is None:
-        raise ValueError(f"{device} 缺少可用的历史实测快照")
+    # The collector can save a changed configuration during this very run.
+    # Only a snapshot predating the run is independent evidence.
+    candidates = []
+    for snapshot in snapshots:
+        if snapshot["device_id"] != device or snapshot["data_source"] != "live":
+            continue
+        stamp = _instant(snapshot["sampled_at"])
+        if stamp < started:
+            candidates.append((stamp, snapshot))
+    if not candidates:
+        raise ValueError(f"{device} 缺少本轮开始前的历史实测快照")
+    _, prior = max(candidates, key=lambda item: (item[0], item[1]["snapshot_id"]))
     diff = compare_snapshot_content(prior["content"], current)
     return dict(device_id=device, snapshot_id=prior["snapshot_id"], sampled_at=at,
                 discovery_id=discovery["discovery_id"], counts=sizes,
@@ -70,7 +88,7 @@ def review(folder):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="用同一轮只读导出核对最近的实测快照")
+    parser = argparse.ArgumentParser(description="用同一轮只读导出核对本轮开始前的最近实测快照")
     parser.add_argument("folder", type=Path, help="存放本地验收 JSON 的目录")
     try:
         result = review(parser.parse_args().folder)

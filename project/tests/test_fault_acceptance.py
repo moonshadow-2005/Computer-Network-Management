@@ -1,5 +1,5 @@
 """Offline regression tests for the isolated measurements and the course graph."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 from pathlib import Path
@@ -73,19 +73,50 @@ class FaultAcceptance(unittest.TestCase):
             self.assertEqual(result["failure_streak"], 0)
         self.assertEqual(self.db.rows("SELECT * FROM events"), [])
 
-    def test_offline_comparison_requires_one_complete_round(self):
-        before, during, _ = self.case["snapshots"]
-        at, device = during["sampled_at"], during["device_id"]
-        run = dict(state="succeeded", data_source="live", started_at=before["sampled_at"], finished_at=at)
+    @staticmethod
+    def comparison_input(current):
+        at, device = current["sampled_at"], current["device_id"]
+        start = datetime.fromisoformat(at.replace("Z", "+00:00")) - timedelta(seconds=1)
+        run = dict(state="succeeded", data_source="live",
+                   started_at=start.isoformat().replace("+00:00", "Z"), finished_at=at)
         detail = dict(device_id=device, status="ok", interfaces=1, routes=1,
                       network_discovery=dict(discovery_id=42, query_status="ok", address_count=1))
         common = dict(device_id=device, sampled_at=at, data_source="live", query_status="ok", discovery_id=42)
-        tables = [[{**v, **common, key: k} for k, v in during["content"][section].items()]
+        tables = [[{**v, **common, key: k} for k, v in current["content"][section].items()]
                   for section, key in [("interfaces", "interface_id"), ("routes", "route_id"),
                                        ("addresses", "address_id")]]
+        return run, detail, [common], *tables
+
+    def test_full_snapshot_export_detects_change_and_rollback(self):
+        before, during, restored = self.case["snapshots"]
+        # A post-collection export can include the current snapshot and newer rows.
+        for current, expected in [(during, before), (restored, during)]:
+            with self.subTest(snapshot=current["snapshot_id"]):
+                args = self.comparison_input(current)
+                result = compare_router(*args, [restored, before, during])
+                self.assertEqual(result["snapshot_id"], expected["snapshot_id"])
+                self.assertEqual(result["changes"], 4)
+        # A genuinely unchanged collection may reuse the last stored snapshot.
+        unchanged = compare_router(*self.comparison_input(restored), [before])
+        self.assertEqual(unchanged["changes"], 0)
+
+    def test_snapshot_comparison_needs_a_pre_run_live_baseline(self):
+        before, during, restored = self.case["snapshots"]
+        args = self.comparison_input(during)
+        same_start = dict(before, sampled_at=args[0]["started_at"])
+        local = datetime.fromisoformat(during["sampled_at"].replace("Z", "+00:00"))
+        same_instant = dict(during, sampled_at=local.astimezone(timezone(timedelta(hours=-5))).isoformat())
+        for candidates in ([during], [same_start], [same_instant], [restored],
+                           [dict(before, data_source="sample")], [dict(before, device_id="other")]):
+            with self.subTest(candidates=candidates), self.assertRaisesRegex(ValueError, "历史实测快照"):
+                compare_router(*args, candidates)
+
+    def test_offline_comparison_requires_one_complete_round(self):
+        before, during, _ = self.case["snapshots"]
+        run, detail, discoveries, *tables = self.comparison_input(during)
 
         def verify():
-            return compare_router(run, detail, [common], *tables, [before])
+            return compare_router(run, detail, discoveries, *tables, [before])
 
         self.assertEqual(verify()["changes"], 4)
         before["content"]["addresses"] = None
