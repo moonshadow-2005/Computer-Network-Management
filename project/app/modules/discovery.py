@@ -133,6 +133,12 @@ def topology(database: Database) -> dict:
         # A failed new attempt must not silently resurrect an older successful table.
         if discovery["query_status"] != "ok":
             continue
+        if discovery["data_source"] == "sample":
+            basis = "构造样例的接口/IP/掩码"
+        elif discovery["device_id"] == "dev":
+            basis = "DEV 本机 ip address 的接口/IP/掩码"
+        else:
+            basis = "SNMP ipAddrTable 的接口/IP/掩码"
         addresses = database.rows("SELECT * FROM interface_addresses WHERE discovery_id=?",
                                   (discovery["discovery_id"],))
         observed_addresses.extend(addresses)
@@ -146,7 +152,7 @@ def topology(database: Database) -> dict:
                           "physical_link_confirmed": False, "interface_id": item["interface_id"],
                           "address": item["address"], "mask": item["mask"],
                           "sampled_at": item["sampled_at"], "address_id": item["address_id"],
-                          "discovery_id": item["discovery_id"], "basis": "SNMP ipAddrTable 的接口/IP/掩码",
+                          "discovery_id": item["discovery_id"], "basis": basis,
                           "data_source": item["data_source"]})
     observed_pairs = {(e["source"], e["target"]) for e in edges if e["kind"] == "ip_subnet"}
     edges = [e for e in edges if e["kind"] != "document" or (e["source"], e["target"]) not in observed_pairs]

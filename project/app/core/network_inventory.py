@@ -120,7 +120,9 @@ def registered_nodes(devices):
             row = by_id.get(alias)
             if row and row["address"] in {a["address"] for a in spec["addresses"]}:
                 members.append(alias)
-        result.append({**spec, "member_ids": members, "identity_basis": INVENTORY_BASIS})
+        basis = ("课程 DEV 登记与 2026-11-17 管理地址核对（非 SNMP 身份核实）"
+                 if spec["node_id"] == "DEV" else INVENTORY_BASIS)
+        result.append({**spec, "member_ids": members, "identity_basis": basis})
         used.update(members)
     for row in devices:
         if row["device_id"] not in used:

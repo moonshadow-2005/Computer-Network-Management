@@ -123,9 +123,8 @@ def record_interface_status(database: Database, interface_id: str, device_id: st
                 "active_event_id": event_id}
 
 
-def save_snapshot(database: Database, device_id: str, sampled_at: str,
-                  interfaces: list[dict], routes: list[dict],
-                  data_source: str = "live", addresses: list[dict] | None = None) -> int:
+def snapshot_content(interfaces: list[dict], routes: list[dict], addresses: list[dict] | None) -> dict:
+    """Use the same fields for collector snapshots and read-only export comparisons."""
     content = {
         "interfaces": {x["interface_id"]: {
             "description": x.get("description"), "admin_status": x.get("admin_status"),
@@ -139,10 +138,18 @@ def save_snapshot(database: Database, device_id: str, sampled_at: str,
     content["addresses"] = ({f"{x['interface_id']}@{x['address']}": {
         k: x[k] for k in ("interface_id", "address", "mask", "network")
     } for x in addresses} if addresses is not None else None)
+    return content
+
+
+def save_snapshot(database: Database, device_id: str, sampled_at: str,
+                  interfaces: list[dict], routes: list[dict],
+                  data_source: str = "live", addresses: list[dict] | None = None) -> int:
+    content = snapshot_content(interfaces, routes, addresses)
     with database.connect() as db:
         previous = db.execute(
-            "SELECT snapshot_id,content FROM config_snapshots WHERE device_id=? ORDER BY snapshot_id DESC LIMIT 1",
-            (device_id,),
+            """SELECT snapshot_id,content FROM config_snapshots WHERE device_id=? AND data_source=?
+               ORDER BY snapshot_id DESC LIMIT 1""",
+            (device_id, data_source),
         ).fetchone()
         if previous and decode(previous["content"]) == content:
             return previous["snapshot_id"]
@@ -161,6 +168,13 @@ def diff_snapshots(database: Database, before_id: int, after_id: int) -> dict:
         raise ValueError("snapshots belong to different devices")
     before = decode(by_id[before_id]["content"])
     after = decode(by_id[after_id]["content"])
+    sources = {by_id[before_id]["data_source"], by_id[after_id]["data_source"]}
+    return {"device_id": by_id[before_id]["device_id"], "before_id": before_id,
+            "after_id": after_id, "data_source": next(iter(sources)) if len(sources) == 1 else "mixed",
+            **compare_snapshot_content(before, after)}
+
+
+def compare_snapshot_content(before: dict, after: dict) -> dict:
     changes = []
     incomplete_sections = []
     for kind in ("interfaces", "routes", "addresses"):
@@ -175,8 +189,4 @@ def diff_snapshots(database: Database, before_id: int, after_id: int) -> dict:
                 changes.append({"kind": kind, "id": key, "change": "removed", "before": old[key], "after": None})
             elif old[key] != new[key]:
                 changes.append({"kind": kind, "id": key, "change": "changed", "before": old[key], "after": new[key]})
-    sources = {by_id[before_id]["data_source"], by_id[after_id]["data_source"]}
-    return {"device_id": by_id[before_id]["device_id"], "before_id": before_id,
-            "after_id": after_id, "changes": changes,
-            "data_source": next(iter(sources)) if len(sources) == 1 else "mixed",
-            "incomplete_sections": incomplete_sections}
+    return {"changes": changes, "incomplete_sections": incomplete_sections}
