@@ -2,7 +2,7 @@
 (() => {
   const NS = 'http://www.w3.org/2000/svg';
   const COLORS = {healthy:'#0aa57d', warning:'#d58914', critical:'#dc4755', unknown:'#8493a9'};
-  const LABELS = {healthy:'正常', warning:'接口异常', critical:'故障', unknown:'未知'};
+  const LABELS = {healthy:'正常', warning:'接口异常', critical:'不可达', unknown:'未知'};
   const SYMBOLS = {healthy:'✓', warning:'!', critical:'×', unknown:'?'};
   let graph = null, selected = null, zoom = 1, fitted = false;
   let view = 'map';
@@ -143,6 +143,10 @@
       const config=el('a','查看接口与地址明细 →');config.href='#config/addresses';info.append(config);
       box.append(info);
       if(h.state!=='healthy')box.append(el('p',h.reasons[0]||reach.reason,'topology-reason'));
+      if(h.state==='critical'){
+        const group=el('a','核对共同路径和第二观测点 →','evidence-link');
+        group.href='#fault/reliability';box.append(group);
+      }
       for(const event of h.events||[]){
         const isAlarm=event.alarm_state==='confirmed';
         const link=el('a',(isAlarm?'故障告警':'观察记录')+' · '+(event.interface_id||'连通性')+' ↗','evidence-link'+(isAlarm?' alarm':''));
@@ -320,14 +324,16 @@
   function paint(container, detailId, snapshot=null) {
     const history=!!snapshot,layout=snapshot||graph,root=$(container);
     if(!root)return;
-    const portrait=compactScreen?.matches&&zoom<=1;
+    const portrait=compactScreen?.matches&&(history||zoom<=1);
     const left=root.scrollLeft, top=root.scrollTop;
     const coords=portrait?{DEV:[247,50],R1:[160,205],R2:[160,341],R3:[366,205],R4:[366,341],
       R5:[160,571],R6:[366,503],R7:[366,639],R8:[160,878],R9:[376,810],R10:[376,946]}:
       {DEV:[564,51],R1:[96,285],R2:[292,285],R3:[96,470],R4:[292,470],R5:[564,285],
        R6:[466,470],R7:[662,470],R8:[934,285],R9:[836,470],R10:[1032,470]};
+    if(layout.sample)Object.assign(coords,{'sample-router':[portrait?236:564,60],
+      'sample-host-1':[portrait?120:292,340],'sample-host-2':[portrait?352:836,340]});
     const extras=layout.nodes.filter(n=>!Object.hasOwn(coords,n.node_id));
-    const cols=portrait?2:4,base=portrait?1038:557,W=portrait?472:1128;
+    const cols=portrait?2:4,base=layout.sample?420:portrait?1038:557,W=portrait?472:1128;
     extras.forEach((n,i)=>{coords[n.node_id]=[(i%cols+.5)*W/cols,base+66+Math.floor(i/cols)*118];});
     const drawing=svg('svg',{viewBox:'0 0 '+W+' '+(base+Math.ceil(extras.length/cols)*118),
       role:'group','aria-label':history?'历史分段观测图':'机器与接口子网状态图',class:'network-art'});
@@ -335,7 +341,7 @@
     const gradient=svg('linearGradient',{id:container+'-server',x1:0,y1:0,x2:1,y2:1});
     gradient.append(svg('stop',{offset:0,'stop-color':'#495be0'}),svg('stop',{offset:1,'stop-color':'#303c9e'}));
     const defs=svg('defs');defs.append(gradient);drawing.append(defs);
-    for(const [i,color] of ['#4e68d2','#037e85','#8056c6'].entries()){
+    if(!layout.sample)for(const [i,color] of ['#4e68d2','#037e85','#8056c6'].entries()){
       const x=portrait?62:11+i*370,y=portrait?109+i*307:192,width=portrait?400:366,h=portrait?298:350;
       drawing.append(svg('rect',{x,y,width,height:h,rx:22,fill:color,'fill-opacity':.042,stroke:color,'stroke-opacity':.2,'stroke-width':1.1}));
       const cx=portrait?x+22:x+18;
@@ -346,8 +352,8 @@
     const buses=new Map(), labels=svg('g',{'pointer-events':'none'});
     for(const [i,bus] of layout.buses.entries()){
       const main=bus.label==='192.168.0.0/24', third=bus.label==='192.168.3.0/29';
-      const cx=portrait?(main?32:third?268:252+i*6):(main?564:third?934:170+i*174);
-      const cy=portrait?(main?456:third?878:517+i*38):(main?147:third?378:125);
+      const cx=layout.sample?(portrait?236:564):portrait?(main?32:third?268:252+i*6):(main?564:third?934:170+i*174);
+      const cy=layout.sample?192:portrait?(main?456:third?878:517+i*38):(main?147:third?378:125);
       const start=portrait?110:140,end=portrait?834:890;
       buses.set(bus.bus_id,{cx,cy,main,start,end});
       if(main){
@@ -360,7 +366,7 @@
         svg('text',{x:0,y:5,'text-anchor':'middle',class:'topology-network'},(main?'管理子网  ':'')+bus.label));
       labels.append(badge);
     }
-    const matchIds=new Set(layout.nodes.filter(matches).map(n=>n.node_id));
+    const matchIds=new Set(layout.nodes.filter(n=>history||matches(n)).map(n=>n.node_id));
     const only=$('topology-alerts-only')?.checked;
     for(const edge of layout.edges){
       const a=coords[edge.source],bus=buses.get(edge.target);
@@ -395,14 +401,16 @@
       const stats=(valid?'RTT '+(p?.rtt_ms?.toFixed(2)??'—')+' ms · 丢包 '+(p?.loss_pct?.toFixed(2)??'—')+'%':'缺少有效 Ping')+
         (history?'':' · 管理代理运行 '+duration(node.agent_uptime_s))+'\n'+traffic.map(e=>flowText(e,history)).join('\n');
       g.append(svg('title',{},node.label+' '+node.address+' · '+(history?'历史观测':LABELS[h.state])+' · '+h.reasons.join(' ')+'\n'+stats));
+      if(history&&layout.focus.includes(node.node_id))g.append(svg('rect',{x:start-6,y:y-42,width:w+12,height:84,rx:20,
+        fill:'#f6ae3940',stroke:'#b96609','stroke-width':2,'stroke-dasharray':'6 3'}));
       if(chosen)g.append(svg('rect',{x:start-5,y:y-40,width:w+10,height:80,rx:21,fill:'#5266ed','fill-opacity':.13,stroke:'#98a7f6'}));
       g.append(svg('rect',{x:start,y:y-35,width:w,height:70,rx:16,fill:server?'url(#'+container+'-server)':'white',
         stroke:chosen?'#5261dc':h.state==='critical'||h.state==='warning'?COLORS[h.state]:server?'#3c49af':'#d2def1',
         'stroke-width':chosen?2:1.25,class:'node-shell'}));
       const compact=/^[A-Za-z0-9]{1,3}$/.test(node.label);
-      if(!compact)g.append(svg('text',{x,y:y-44,'text-anchor':'middle',class:'topology-node-name'},node.label.length>13?node.label.slice(0,12)+'…':node.label));
+      if(!compact&&!layout.sample)g.append(svg('text',{x,y:y-44,'text-anchor':'middle',class:'topology-node-name'},node.label.length>13?node.label.slice(0,12)+'…':node.label));
       g.append(deviceIcon(start+(server?31:29),y-(server?1:10),server,h.state,server?1.12:.92));
-      g.append(svg('text',{x:start+(server?59:53),y:y-(server?2:3),class:'node-name'},compact?node.label:'N'+(index+1)));
+      g.append(svg('text',{x:start+(server?59:53),y:y-(server?2:3),class:'node-name'},(compact||layout.sample)?node.label:'N'+(index+1)));
       if(server)g.append(svg('text',{x:start+107,y:y-4,class:'dev-label'},'管理端'));
       g.append(svg('text',{x:server?start+59:x,y:y+20,'text-anchor':server?'start':'middle',class:'topology-address'},node.address));
       const sx=x+w/2-16,sy=y-18;
@@ -448,23 +456,43 @@
       selected={type:'node',id:match.node_id};view='map';renderAll();
     },
     replay(container,data,i){
-      if(!graph)return false;
-      const nodes=graph.nodes.map(n=>{
-        const point=data.pings.find(s=>s.id===n.device_id)?.points[i];
-        const state=!point?.good?'unknown':point.loss===0?'healthy':'warning';
-        return {...n,health:{state,ping:{rtt_ms:point?.rtt,loss_pct:point?.loss},
-          reasons:[point?.good?'该段有 '+point.good+' 次有效测量':'该段缺少测量']}};
+      const history=data.replay, frame=history?.frames[i];
+      if(!frame)return false;
+      const nodes=history.nodes.map(n=>{
+        const point=data.pings.find(s=>s.id===n.device)?.points[i];
+        const partial=point?.good&&point.good<point.n;
+        const state=!point?.good?'unknown':point.loss>0?'warning':partial?'unknown':'healthy';
+        const reasons=[point?.good?'有效测量 '+point.good+' / '+point.n:'该段缺少有效测量'];
+        if(frame.observed[n.node])reasons.push('地址表 '+clock(frame.observed[n.node]));
+        return {node_id:n.node,device_id:n.device,label:n.label,member_ids:[n.device],test_roles:[],addresses:[],
+          address:!point?.good?'缺测':partial?'部分缺测':point.loss?'丢包 '+Number(point.loss.toFixed(1))+'%':'有响应',
+          health:{state,ping:{rtt_ms:point?.rtt,loss_pct:point?.loss},reasons}};
       });
-      const edges=graph.edges.map(e=>{
-        const endpoints=e.endpoints.map(end=>{
-          const series=data.rates.find(s=>s.id===end.interface_id&&s.networks.length===1&&s.networks[0]===e.network);
-          const p=series?.points[i];
-          return {...end,flow:p?.good?{in_rate_bps:p.rx,out_rate_bps:p.tx}:null};
-        });
-        const known=endpoints.some(end=>end.flow);
-        return {...e,endpoints,health:{state:known?'healthy':'unknown',label:known?'该段有接口速率':'缺少速率'}};
-      });
-      paint(container,null,{...graph,nodes,edges});return true;
+      const networks=new Map(),edges=[],buses=[],links=history.layouts[frame.layout];
+      for(const l of links){
+        if(!networks.has(l.network))networks.set(l.network,[]);
+        const p=l.interface&&links.filter(a=>a.interface===l.interface).length===1
+          ?data.rates.find(s=>s.id===l.interface)?.points[i]:null;
+        networks.get(l.network).push({node_id:l.node,interface_id:l.interface,
+          flow:p?.good?{in_rate_bps:p.rx,out_rate_bps:p.tx}:null});
+      }
+      for(const [network,ends] of networks){
+        const members=[...new Set(ends.map(e=>e.node_id))].sort();
+        const branch=(source,target,endpoints)=>{
+          const known=endpoints.some(e=>e.flow);
+          edges.push({edge_id:network+':'+source,source,target,endpoints,network,
+            health:{state:known?'healthy':'unknown',label:known?'该段有接口速率':'缺少速率'}});
+        };
+        if(members.length<2)continue;
+        if(members.length===2)branch(...members,ends);
+        else{
+          const bus_id='subnet:'+network;
+          buses.push({bus_id,label:network,members});
+          members.forEach(m=>branch(m,bus_id,ends.filter(e=>e.node_id===m)));
+        }
+      }
+      paint(container,null,{nodes,edges,buses,sample:data.source==='sample',focus:frame.diagnosis?.candidates.map(c=>c.node)||[]});
+      return true;
     },
     clear(){
       graph=null;

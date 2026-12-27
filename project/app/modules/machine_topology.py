@@ -110,8 +110,9 @@ def machine_topology(database, discoveries, now=None):
                 if iface["admin_status"] == "up" and iface["oper_status"] == "up":
                     link_state, why = "healthy", ["对应接口管理开启、运行开启；仅证明接口与子网观测正常"]
                 elif iface["admin_status"] == "up" and iface["oper_status"] == "down":
-                    if any(e["alarm_state"] == "confirmed" for e in related):
-                        link_state, why = "critical", ["实验网段接口连续 3 次运行关闭，已核实接口故障。"]
+                    confirmed_reasons = [e["alarm_reason"] for e in related if e["alarm_state"] == "confirmed"]
+                    if confirmed_reasons:
+                        link_state, why = "critical", confirmed_reasons
                     else:
                         why = ["接口运行关闭，持续异常证据不足，暂列为待核实。"]
                 else:

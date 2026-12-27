@@ -14,6 +14,8 @@ class ElementStub {
   }
 
   append(...children) { this.children.push(...children); }
+  before(node) { this.previousElementSibling = node; }
+  get selectedIndex() { return this.children.findIndex(option => option.value === this.value); }
   replaceChildren(...children) { this.children = [...children]; this._text = ''; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, handler) { this.handlers[name] = handler; }
@@ -101,6 +103,10 @@ async function checkTrendFilters(context, state, pings, metrics) {
   assert.equal(countNodes(rtt, 'polyline'), 0);
   assert.equal(points(loss).length, 2);
   assert.match(loss.textContent, /100(?:\.0+)?\s*%/);
+  assert.doesNotMatch(loss.textContent, /108(?:\.0+)?\s*%/);
+  state.pingRows = [{...pings[0],data_source:'live',sampled_at:'2020-01-01T00:00:00Z'}];
+  await ping();
+  assert.match(get('ping-trend-summary').textContent, /超过 5 分钟.*历史值/);
   state.pingRows = [pings[2], {...pings[3], sampled_at:'bad-timestamp'}];
   await ping();
   assert.equal(countNodes(rtt, 'svg') + countNodes(loss, 'svg'), 0);
@@ -172,7 +178,7 @@ async function main() {
     createTextNode(text) { const node = new ElementStub('#text'); node.textContent = text; return node; },
   };
   const devices = [
-    {device_id:'r-0-1', address:'192.168.0.1', role:'router-candidate', data_source:'document'},
+    {device_id:'r-0-1', node_id:'R1', address:'192.168.0.1', role:'router-candidate', data_source:'document'},
     {device_id:'host-1', address:'192.168.1.1', role:'test-host', data_source:'document'},
     {device_id:'sample-router', address:'192.0.2.10', role:'sample', data_source:'sample'},
     {device_id:'sample-host-1', address:'192.0.2.11', role:'sample', data_source:'sample'},
@@ -261,7 +267,7 @@ async function main() {
       return reply({deleted:true, note:'只删除期望配置；历史检查和风险记录保留。'});
     }
     if (path.endsWith('/overview')) return reply({
-      counts:{devices:2, machines:2, interfaces:1, active_events:2, confirmed_alarms:1, observation_events:1, open_risks:1, unresolved_risks:1},
+      counts:{devices:2, machines:2, interfaces:1, active_events:2, confirmed_alarms:1, observation_events:1, open_risks:1, unresolved_risks:1, sample_unresolved_risks:1},
       recent_alarms:[faultEvent],
       recent_unresolved_risks:[{risk_id:5,device_id:'host-1',rule_id:'sample-rule',level:'warning',
         state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample'}]});
@@ -290,9 +296,15 @@ async function main() {
       identity_candidates:[],note:'sample'});
     if (path.endsWith('/interface-addresses')) return reply({items:[{interface_id:'r-0-1:2',
       address:'192.168.1.254',mask:'255.255.255.0',network:'192.168.1.0/24',sampled_at:'2026-10-13T10:00:00Z',data_source:'sample'}]});
-    if (path.endsWith('/diagnostics')) return reply({items:[{device_id:'host-1',stale:true,data_source:'sample',
-      findings:[{summary:'本次收到 ICMP 响应',next_steps:['检查历史与来源'],data_source:'sample'}]},
+    if (path.endsWith('/diagnostics')) return reply({items:[{device_id:'host-1',stale:false,data_source:'sample',
+      findings:[{summary:'本次收到 ICMP 响应',next_steps:['检查历史与来源'],data_source:'sample',sampled_at:'2020-01-01T00:00:00Z'},
+        {summary:'异常接口',alarm_state:'confirmed',next_steps:['核对对端'],data_source:'live',
+          related_down_interfaces:[{interface_id:'host-1:3',address_id:91}]}]},
       {device_id:'host-2',stale:false,data_source:'sample',findings:[]}]});
+    if (path.endsWith('/collector-runs')) return reply({items:[{
+      run_id:882, started_at:'2026-12-22T00:00:00Z', finished_at:'2026-12-22T00:01:13Z', state:'partial',
+      details:[{device_id:'host-1',status:'ok'}, {device_id:'host-2',status:'error',reason:'fixture timeout'}]
+    }],total:1});
     if (path.endsWith('/traffic/pairs')) return reply({items:[{client_device_id:'host-1',server_device_id:'host-2',
       received_bytes:'2300000',task_count:1,task_ids:['sample-task'],data_source:'sample'}],note:'仅统计成功 iperf3 测试'});
     if (path.endsWith('/config-snapshots')) {
@@ -314,6 +326,9 @@ async function main() {
       const query = new URL(url, 'http://local').searchParams;
       const request = {before_id:query.get('before_id'), after_id:query.get('after_id')};
       state.configDiffRequests.push(request);
+      if (state.deferDiff) await new Promise(resolve => {state.releaseDiff = resolve;});
+      if (state.partialDiff) return reply({device_id:'r-0-1',before_id:1,after_id:2,data_source:'live',
+        incomplete_sections:['addresses'],changes:[]});
       if (state.failConfigDiff) {
         return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture diff failure'}})};
       }
@@ -349,6 +364,7 @@ async function main() {
     }
     if (path.endsWith('/collect')) {
       state.collectRequests.push({path, method:options.method, token:options.headers?.['X-Admin-Token'], body:options.body});
+      if (state.deferCollect) await new Promise(resolve => {state.releaseCollect = resolve;});
       if (state.failCollect) {
         state.failCollect = false;
         return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture collect failure'}})};
@@ -462,6 +478,9 @@ async function main() {
   assert.match(elements.get('event-observations').textContent,/不属于课程网络/);
   assert.doesNotMatch(elements.get('events').textContent,/不属于课程网络/);
   assert.match(elements.get('dash-risks').textContent,/待处理/);
+  assert.match(elements.get('risk-summary').textContent,/1 条演示/);
+  assert.match(elements.get('risk-groups').textContent,/其他待核实 · 0/);
+  assert.match(elements.get('runs').textContent,/#882.*73 秒.*1 \/ 2 项正常.*host-2.*fixture timeout.*host-1/);
   assert.match(elements.get('scan-windows').textContent,/198\.51\.100\.20.*配置网段外.*演示样例/);
   assert.match(elements.get('write-limit-note').textContent,/7 类写操作.*尚未保存过修改/);
   assert.equal(findNodes(elements.get('write-limit-rows'), 'tr').length, 8);
@@ -473,11 +492,12 @@ async function main() {
     config:{target_addresses:['192.168.0.100'],internal_networks:[],fast_port_threshold:8,slow_port_threshold:20,slow_active_minutes:3},
     counters:{syn_packets:8,kernel_drops:0,capacity_drops:0,clock_gaps:0},updated_at:'2026-11-15T01:00:06Z',last_packet_at:null}];
   await elements.get('refresh').handlers.click();
-  assert.match(elements.get('scan-summary').textContent,/真实监听 0\/0.*演示样例不代表现场观测/);
+  assert.match(elements.get('scan-summary').textContent,/尚未接入.*无法判断.*演示样例不代表现场观测/);
   state.scanSensors[0].data_source='live';state.scanSensors[0].effective_state='stale';
   await elements.get('refresh').handlers.click();
   assert.match(elements.get('scan-sensors').textContent,/心跳过期/);
   assert.match(elements.get('scan-summary').textContent,/真实监听 0\/1/);
+  assert.match(elements.get('scan-summary').textContent,/无法排除外部扫描/);
   state.failScan=true;
   await elements.get('refresh').handlers.click();
   assert.match(elements.get('scan-summary').textContent,/状态未知.*不能据此判断没有扫描/);
@@ -517,10 +537,28 @@ async function main() {
   assert.equal(countNodes(elements.get('topology-diagram'),'svg'),1);
   assert.match(elements.get('topology-summary').textContent,/1 条采样子网关系/);
   assert.match(elements.get('diagnostics').textContent,/历史样本.*ICMP/);
+  assert.match(elements.get('diagnostics').textContent,/已核实 · 异常接口.*host-1:3（地址记录 #91）.*历史样本/);
+  assert.doesNotMatch(elements.get('diagnostics').textContent,/\[object Object\]/);
   assert.ok(!elements.get('diagnostics').textContent.includes('未取得诊断样本'));
   assert.equal(elements.get('diagnostics-no-sample').hidden,false);
   assert.match(elements.get('diagnostics-no-sample-summary').textContent,/其余 1 台未取得诊断样本/);
   assert.match(elements.get('diagnostics-no-sample-list').textContent,/host-2/);
+
+  const filterBar = elements.get('interfaces').previousElementSibling;
+  const interfaceFilter = findNodes(filterBar,'select')[0];
+  assert.match(interfaceFilter.textContent,/R1 · r-0-1/);
+  assert.equal(filterBar.hidden, false);
+  interfaceFilter.value = 'r-0-1';
+  interfaceFilter.handlers.change();
+  assert.match(filterBar.textContent,/1 \/ 2/);
+  assert.doesNotMatch(elements.get('interfaces').textContent,/ens4/);
+  assert.match(elements.get('interfaces').textContent,/eth0/);
+  await context.refresh(true);
+  assert.equal(interfaceFilter.value,'r-0-1','local filter survives background refresh');
+  assert.equal(elements.get('metric-trend-interface').children.length,2);
+  interfaceFilter.value = '';
+  interfaceFilter.handlers.change();
+  assert.match(elements.get('interfaces').textContent,/ens4/);
 
   document.getElementById('config-diff-summary').textContent = '保留比较结果';
   await context.refresh(true);
@@ -536,6 +574,11 @@ async function main() {
   assert.deepEqual(state.configDiffRequests, [{before_id:'1', after_id:'2'}]);
   assert.match(elements.get('config-diff-summary').textContent, /r-0-1：快照 #1 → #2，1 处变化；来源 演示样例/);
   assert.match(elements.get('config-diff-changes').textContent, /接口[\s\S]*变化[\s\S]*eth0-old[\s\S]*eth0/);
+  const portChange = {change:'changed',
+    before:{description:'eth2',oper_status:'up',reference_speed_bps:10000000},
+    after:{description:'eth2',oper_status:'down',reference_speed_bps:100000000}};
+  assert.equal(context.describeSnapshotFields(portChange,'before'),'运行状态 开启 · 参考速率 10 Mbps');
+  assert.equal(context.describeSnapshotFields(portChange,'after'),'运行状态 关闭 · 参考速率 100 Mbps');
 
   const configDevice = elements.get('config-diff-device');
   assert.ok(configDevice.children.some(option => option.value === 'sample-router'));
@@ -572,6 +615,26 @@ async function main() {
   assert.match(elements.get('config-diff-summary').textContent, /比较失败：fixture diff failure/);
   assert.match(elements.get('config-diff-changes').textContent, /暂无记录/);
   assert.equal(diffSubmit.disabled, false);
+  state.failConfigDiff = false;
+  state.partialDiff = true;
+  await elements.get('config-diff-form').handlers.submit({preventDefault() {}});
+  assert.match(elements.get('config-diff-summary').textContent,/已比较项目未发现变化.*IP\/掩码.*未比较/);
+  state.partialDiff = false;
+  state.deferDiff = true;
+  const staleDiff = elements.get('config-diff-form').handlers.submit({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  configDevice.value = 'sample-router';
+  await configDevice.handlers.change({target:configDevice});
+  state.deferDiff = false;
+  await elements.get('config-diff-form').handlers.submit({preventDefault() {}});
+  state.releaseDiff();
+  await staleDiff;
+  assert.match(elements.get('config-diff-summary').textContent,/sample-router：快照 #3 → #4/);
+  beforeSnapshot.value='4'; afterSnapshot.value='3';
+  beforeSnapshot.handlers.change();
+  assert.equal(diffSubmit.disabled,true);
+  assert.equal(elements.get('config-diff-summary').textContent,'');
+  assert.match(elements.get('config-diff-note').textContent,/时间先后/);
 
   document.getElementById('fault-device').value = 'host-1';
   elements.get('fault-device').handlers.change({target:{value:'host-1'}});
@@ -597,6 +660,11 @@ async function main() {
   assert.ok(acknowledgedButton && acknowledgedButton.disabled);
 
   const limitInputs = findNodes(elements.get('write-limit-rows'), 'input');
+  limitInputs[0].value = '1.5';
+  await elements.get('save-write-limits').handlers.click();
+  assert.match(elements.get('write-limit-note').textContent,/未保存.*整数/);
+  assert.equal(state.writeLimitRequests.length,0);
+  limitInputs[0].value='30';
   state.deferLimitRead = true;
   const pendingRead = context.refresh(true);
   for (let i=0; i<50 && !state.finishLimitRead; i++) await new Promise(resolve => setTimeout(resolve,2));
@@ -672,6 +740,9 @@ async function main() {
   elements.get('baseline-port').handlers.change();
   assert.equal(elements.get('baseline-allowed').value, 'false');
   assert.equal(elements.get('baseline-note').value, '');
+  await elements.get('probe-service').handlers.click();
+  assert.equal(state.securityRequests.length,0);
+  assert.match(elements.get('security-result').textContent,/请先核对并保存/);
   document.getElementById('baseline-note').value = 'planned test service';
   document.getElementById('baseline-allowed').value = 'false';
   await elements.get('baseline-form').handlers.submit({preventDefault() {}});
@@ -696,6 +767,11 @@ async function main() {
   assert.match(elements.get('security-result').textContent, /不可达不表示端口已关闭/);
 
   const filter = elements.get('risk-filter-apply');
+  document.getElementById('risk-filter-device').value = 'host-1';
+  await context.refresh(true);
+  assert.equal(elements.get('risk-filter-device').value,'host-1');
+  assert.equal(state.riskQueries.at(-1),'','do not apply filter drafts during refresh');
+  elements.get('risk-filter-device').value = '';
   document.getElementById('risk-filter-state').value = 'resolved';
   await filter.handlers.click();
   assert.match(elements.get('dash-risks').textContent, /待处理/);
@@ -733,8 +809,13 @@ async function main() {
   assert.match(elements.get('risk-ack-result').textContent, /风险 #5：已确认/);
 
   document.getElementById('iperf-client').value = 'host-1';
-  document.getElementById('iperf-server').value = 'host-2';
+  document.getElementById('iperf-server').value = 'host-1';
   await elements.get('iperf-form').handlers.submit({preventDefault() {}});
+  assert.equal(state.performanceRequests.length,0);
+  assert.match(elements.get('iperf-result').textContent,/两台不同/);
+  document.getElementById('iperf-server').value = 'host-2';
+  const submitIperf = () => elements.get('iperf-form').handlers.submit({preventDefault() {}});
+  await Promise.all([submitIperf(), submitIperf()]);
   assert.deepEqual(state.performanceRequests, [{path:'/api/v1/tasks/iperf3', method:'POST', token:'test-token',
     body:{client_device_id:'host-1', server_device_id:'host-2', duration_s:2, target_bps:10000000}}]);
   assert.match(elements.get('iperf-result').textContent, /任务 task-sample：queued/);
@@ -762,6 +843,16 @@ async function main() {
   assert.deepEqual(state.collectRequests[1], {path:'/api/v1/collect', method:'POST', token:'test-token', body:'{}'});
   assert.match(elements.get('operation-result').textContent, /采集 #7：completed/);
   assert.equal(collectButton.disabled, false);
+  state.deferCollect = true;
+  const ongoing = collectButton.handlers.click();
+  await context.refresh(true);
+  assert.equal(collectButton.disabled,true);
+  await collectButton.handlers.click();
+  assert.equal(state.collectRequests.length,3);
+  state.deferCollect = false;
+  state.releaseCollect();
+  await ongoing;
+  assert.equal(collectButton.disabled,false);
 
   state.failPing = true;
   state.failMetrics = true;
@@ -802,6 +893,15 @@ async function main() {
   state.failAuth = false;
 
   // Each feature follows its own server-side switch.
+  state.health = {live_enabled:true,service_probe_enabled:true,iperf3_enabled:true,
+    iperf3_allowed_devices:['host-2','host-3']};
+  await context.refresh(true);
+  assert.equal(elements.get('iperf-client').value,'host-2');
+  assert.equal(elements.get('iperf-server').value,'host-3');
+  state.health.iperf3_allowed_devices=['host-2'];
+  await context.refresh(true);
+  assert.equal(elements.get('iperf-start').disabled,true);
+  assert.match(elements.get('iperf-availability').textContent,/至少需要两台/);
   state.health = {live_enabled:true,service_probe_enabled:false,iperf3_enabled:false};
   await elements.get('refresh').handlers.click();
   assert.equal(elements.get('collect').disabled, false);

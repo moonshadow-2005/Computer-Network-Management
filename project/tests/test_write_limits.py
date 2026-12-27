@@ -44,7 +44,7 @@ def test_write_limits_require_token_and_expose_defaults(database, monkeypatch):
                 assert data["global_enabled"] is True
                 assert data["updated_at"] is None
                 scopes = {item["scope"]: item for item in data["scopes"]}
-                assert set(scopes) == {"events_ack", "risks_ack", "baselines", "probe",
+                assert set(scopes) == {"remediation", "events_ack", "risks_ack", "baselines", "probe",
                                        "iperf", "collect", "settings"}
                 assert scopes["events_ack"]["limit"] == scopes["events_ack"]["default_limit"] == 30
                 assert scopes["events_ack"]["window_s"] == 60

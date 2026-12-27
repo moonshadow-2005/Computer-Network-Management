@@ -26,6 +26,9 @@ from urllib.parse import urlsplit
 # direct_dashboard runs this gateway from deploy/ with Windows Python.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import local_terminal
+else:
+    from . import local_terminal
 
 from app.modules import assistant
 from app.modules.assistant_provider import ProviderError, normalize_endpoint
@@ -36,6 +39,7 @@ ADMIN_READS = {AUTH_PATH, LIMITS_PATH}
 WRITE_PATHS = {
     "POST": re.compile(
         r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"
+        r"|remediation/(?:preview|inject|[0-9a-f]{32}/(?:confirm|cancel|rollback|verify))"
         r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel"
         r"|assistant/(?:status|test|ask|openai-key))"
     ),
@@ -255,12 +259,20 @@ class Gateway(ThreadingHTTPServer):
     def __init__(self, port: int, upstream_port: int, token: str):
         self.upstream_port = upstream_port
         self.token = token
+        self.terminal = None
         super().__init__(("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # A browser can navigate away while a failed upstream read is reported.
+            self.close_connection = True
 
     def log_message(self, *_args):
         pass  # Do not record request headers, credentials or payloads.
@@ -294,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reject(403, "Cross-origin access is not enabled.")
 
     def assistant_read(self, path):
-        history = path.startswith("/api/v1/analysis?")
+        history = path.startswith(("/api/v1/analysis?", "/api/v1/traffic/matrix?"))
         connection = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port, timeout=65 if history else 20)
         try:
             # Only the authorization check needs the dashboard credential.
@@ -405,6 +417,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject(400, "Invalid body size.")
         if size < 0 or size > 65536 or (self.command == "GET" and size):
             return self.reject(413, "Request body is too large or unexpected.")
+        if parsed.path.startswith(local_terminal.URL):
+            if server.terminal is None:
+                return self.reject(404, "This gateway has no terminal.")
+            return local_terminal.serve(self, size)
         mutation = self.command != "GET"
         authorize = mutation or parsed.path in ADMIN_READS
         if authorize:
@@ -427,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
         # Forward only an explicit header allowlist. Never forward arbitrary credentials or cookies.
         headers = {name: self.headers[name] for name in ("Accept", "Content-Type")
                    if name in self.headers}
-        if parsed.path == "/api/v1/analysis" and "gzip" in self.headers.get("Accept-Encoding",""):
+        if parsed.path in ("/api/v1/analysis", "/api/v1/traffic/matrix") and "gzip" in self.headers.get("Accept-Encoding",""):
             headers["Accept-Encoding"] = "gzip"
         if authorize:
             headers["X-Admin-Token"] = server.token
@@ -437,8 +453,15 @@ class Handler(BaseHTTPRequestHandler):
             upstream.request(self.command, self.path, body=body, headers=headers)
             response = upstream.getresponse()
             data = response.read()
+            decorated = (server.terminal is not None and self.command == "GET" and parsed.path == "/"
+                         and response.status == 200 and not response.getheader("Content-Encoding")
+                         and response.headers.get_content_type() == "text/html")
+            if decorated:
+                data = local_terminal.decorate(data)
             self.send_response(response.status)
             for key, value in response.getheaders():
+                if decorated and key.lower() in ("etag", "last-modified", "content-md5", "digest"):
+                    continue
                 if key.lower() not in HOP_HEADERS | {"content-length", "server", "date", "set-cookie",
                                                      "cache-control", "x-nms-local-gateway"}:
                     self.send_header(key, value)

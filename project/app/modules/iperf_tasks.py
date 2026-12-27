@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ipaddress
 import json
 import re
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from app.core.config import Settings
+from app.core.network_inventory import NODES
 from app.core.db import Database, decode, encode, utc_now
 
 
@@ -190,12 +192,30 @@ class IperfTaskManager:
                 if line.strip() == "NMS_IPERF_READY":
                     return
 
+    @contextmanager
+    def reserve_exercise(self, devices):
+        with self._lock:
+            if self._endpoints.intersection(devices):
+                raise TaskConflict("测速端点正在使用中。")
+            self._endpoints.update(devices)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._endpoints.difference_update(devices)
+
+    @staticmethod
+    def client_command(server: dict, params: dict, port: int) -> str:
+        return (f"iperf3 -c {server['address']} -J -t {params['duration_s']} "
+                f"-b {params['target_bps']} -p {port}")
+
     def _execute(self, client: dict, server: dict, params: dict,
-                 cancellation: threading.Event) -> dict:
-        port = 52000 + secrets.randbelow(1000)
+                 cancellation: threading.Event, *, exercise_port: int | None = None) -> dict:
+        port = exercise_port if exercise_port is not None else 52000 + secrets.randbelow(1000)
+        if type(port) is not int or not 52000 <= port < 53000:
+            raise ValueError("invalid test port")
         server_command = self._server_command(port)
-        client_command = (f"iperf3 -c {server['address']} -J -t {params['duration_s']} "
-                          f"-b {params['target_bps']} -p {port}")
+        client_command = self.client_command(server, params, port)
         server_proc = subprocess.Popen(self._ssh(server["address"], server_command),
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         client_proc = None
@@ -217,10 +237,17 @@ class IperfTaskManager:
             if client_proc.returncode != 0:
                 raise RuntimeError("iperf3 client exited unsuccessfully: " + stderr.strip()[:140])
             parsed = json.loads(stdout)
-            if parsed.get("error"):
+            if not isinstance(parsed, dict) or parsed.get("error"):
                 raise RuntimeError("iperf3 reported a client error")
             end = parsed.get("end", {})
+            verified = {}
+            if exercise_port is not None:
+                output, _ = server_proc.communicate(timeout=5)
+                if server_proc.returncode != 0:
+                    raise RuntimeError("test server did not exit cleanly")
+                verified = self.verify_receiver(parsed, json.loads(output), client, server, port)
             return {
+                **verified,
                 "client_device_id": client["device_id"],
                 "server_device_id": server["device_id"],
                 "duration_s": params["duration_s"], "target_bps": params["target_bps"],
@@ -242,3 +269,38 @@ class IperfTaskManager:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.communicate()
+
+    @staticmethod
+    def verify_receiver(report, receiver, client, server, port):
+        if not isinstance(receiver, dict) or receiver.get("error"):
+            raise ValueError("invalid receiver report")
+        try:
+            peer, = receiver["start"]["connected"]
+            remote, = report["start"]["connected"]
+            sent = report["end"]["sum_sent"]["bytes"]
+            received = report["end"]["sum_received"]["bytes"]
+            measured = receiver["end"]["sum_received"]["bytes"]
+            bps = report["end"]["sum_received"]["bits_per_second"]
+            # The router can select a different egress address from its SSH alias.
+            # Both reports must still describe the very same TCP data connection.
+            def host(value):
+                return str(ipaddress.IPv4Address(value.removeprefix("::ffff:")))
+
+            allowed = {client["address"]}
+            for node in NODES:
+                if client.get("device_id") in node["test_roles"]:
+                    allowed.update(item["address"] for item in node["addresses"])
+            source = host(remote["local_host"])
+            # iperf 3.1 can queue more bytes than the receiver counted by the
+            # test deadline. Compare the two reports of received bytes.
+            if (source not in allowed or host(peer["remote_host"]) != source
+                    or host(peer["local_host"]) != server["address"]
+                    or peer["local_port"] != port or host(remote["remote_host"]) != server["address"]
+                    or remote["remote_port"] != port or peer["remote_port"] != remote["local_port"]
+                    or any(type(x) is not int or x <= 0 for x in (sent, received, measured))
+                    or not sent >= received == measured or type(bps) not in (int, float)
+                    or not 0 < bps < float("inf")):
+                raise ValueError("transfer not verified")
+            return {"server_bytes": measured}
+        except (AttributeError, TypeError, KeyError) as exc:
+            raise ValueError("incomplete transfer report") from exc

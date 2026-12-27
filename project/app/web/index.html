@@ -6,15 +6,21 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.8.3">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.8.3">
-  <script defer src="/static/auth.js?v=0.8.3"></script>
-  <script defer src="/static/topology.js?v=0.8.3"></script>
-  <script defer src="/static/app.js?v=0.8.3"></script>
-  <script defer src="/static/views.js?v=0.8.3"></script>
-  <link rel="stylesheet" href="/static/analytics.css?v=0.8.3">
-  <script defer src="/static/analytics.js?v=0.8.3"></script>
-  <script defer src="/static/assistant.js?v=0.8.3"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.13.0">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.13.0">
+  <script defer src="/static/auth.js?v=0.13.0"></script>
+  <script defer src="/static/topology.js?v=0.13.0"></script>
+  <script defer src="/static/app.js?v=0.13.0"></script>
+  <script defer src="/static/views.js?v=0.13.0"></script>
+  <link rel="stylesheet" href="/static/analytics.css?v=0.13.0">
+  <script defer src="/static/analytics.js?v=0.13.0"></script>
+  <link rel="stylesheet" href="/static/accounting.css?v=0.13.0">
+  <script defer src="/static/accounting.js?v=0.13.0"></script>
+  <link rel="stylesheet" href="/static/remediation.css?v=0.13.0">
+  <script defer src="/static/iperf-drill.js?v=0.13.0"></script>
+  <script defer src="/static/remediation.js?v=0.13.0"></script>
+  <script defer src="/static/reliability.js?v=0.13.0"></script>
+  <script defer src="/static/assistant.js?v=0.13.0"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -38,6 +44,7 @@
       </div>
     </div>
     <div id="notice" class="notice" role="status">正在读取设备与接口…</div>
+    <a id="pulse-notice" href="#fault/reliability" role="status" hidden></a>
     <section id="view-overview" class="panel">
       <section class="summary" aria-label="网络概览" id="network-pulse">
         <a class="metric nodes" href="#config/devices">
@@ -64,7 +71,8 @@
       <section class="machine-map" aria-label="网络状态图">
         <div class="topology-controls">
           <h3>网络状态图</h3>
-          <button id="map-rewind" type="button" class="map-rewind"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>回放近 1 小时</button>
+          <button id="map-rewind" type="button" class="map-rewind"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>拓扑回放 · 近 1 小时</button>
+          <button type="button" id="drill-toggle" class="map-rewind" aria-controls="drill-panel" aria-expanded="false" hidden>实网服务演练</button>
           <span id="machine-summary" class="sr-only" role="status">正在读取状态…</span>
           <div class="search-box"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg><input id="topology-search" type="search" aria-label="查找机器" placeholder="搜索节点或 IP" autocomplete="off"><button id="topology-search-clear" type="button" aria-label="清除搜索" hidden>×</button></div>
           <label class="highlight"><input id="topology-alerts-only" type="checkbox">突出异常与未知</label>
@@ -94,19 +102,20 @@
             </div>
             <div class="canvas-caption"><span>线宽随速率变化 · 箭头只表示本端收发 · 点击连线查看依据</span><span id="latest-collection">正在读取采集记录…</span></div>
           </div>
+          <aside id="drill-panel" aria-label="实网服务演练" aria-live="polite" hidden></aside>
           <aside id="machine-detail" class="machine-detail" aria-live="polite"></aside>
         </div>
       </section>
       <p id="network-next-step" class="next-step" role="status" hidden></p>
       <div class="dash-grid">
-        <article class="dash-card"><h3>当前故障 <a class="dash-more" href="#fault">全部记录 →</a></h3><div class="dash-list" id="dash-events"><p class="dash-empty">正在核对告警…</p></div></article>
+        <article class="dash-card"><h3>当前故障 <a href="#operations/remediation" class="dash-more">处置 →</a> <a class="dash-more" href="#fault">全部记录 →</a></h3><div class="dash-list" id="dash-events"><p class="dash-empty">正在核对告警…</p></div></article>
         <article class="dash-card"><h3>安全跟进 <a class="dash-more" href="#security">安全管理 →</a></h3><div class="dash-list" id="dash-risks"><p class="dash-empty">正在读取风险…</p></div><p id="risk-count-note" class="footer-note"></p></article>
         <article class="dash-card dash-status"><h3>运行状态 <a class="dash-more" href="#operations/runs">运行记录 →</a></h3><dl class="dash-facts" id="dash-status"></dl></article>
       </div>
       <details class="getting-started"><summary>如何理解网络状态？</summary>
         <div class="quick-guide">
           <div><strong>节点与连线</strong><p>一个节点代表一台逻辑机器。共享子网用横线连接，接口状态不能说明是否有流量。</p></div>
-          <div><strong>故障判定</strong><p>持续不可达或在用接口连续异常才告警。未核实的接口记录保留在故障页。超过 180 秒的样本不作为当前依据。</p></div>
+          <div><strong>故障判定</strong><p>持续不可达或在用接口连续异常才告警。未核实的接口记录保留在故障页。最近一次异常超过 180 秒转为待复核，收到恢复证据才解除。</p></div>
           <div><strong>安全与可用性</strong><p>配置风险或探测记录由安全页单独跟进。确认知悉仅记录已阅读，系统根据后续采样判断是否恢复。</p></div>
         </div>
       </details>
@@ -114,18 +123,25 @@
     <section id="view-fault" class="panel" hidden>
       <nav class="subnav" aria-label="故障分区">
         <a href="#fault/current" aria-controls="fault-tab-current"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 15V9a7 7 0 0 1 14 0v6l2 3H3l2-3M10 21h4"/></svg>当前故障</a>
+        <a href="#fault/reliability" aria-controls="fault-tab-reliability"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>监控可靠性</a>
         <a href="#fault/observations" aria-controls="fault-tab-observations"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -4 22 12Q12 28 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0"/></svg>观察记录</a>
         <a href="#fault/history" aria-controls="fault-tab-history"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>恢复历史</a>
         <a href="#fault/diagnostics" aria-controls="fault-tab-diagnostics"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>故障诊断</a>
         <a href="#fault/ping" aria-controls="fault-tab-ping"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 15l4-5 3 3 6-8"/></svg>连通样本</a>
         <a href="#fault/replay" aria-controls="fault-tab-replay"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>故障回放</a>
       </nav>
+      <div id="fault-tab-reliability" class="subpage" hidden>
+        <div class="pulse-heading"><h3>监控可靠性</h3><a href="#operations/remediation">智能处置 →</a></div>
+        <div id="pulse-summary" role="status">正在核对采样时间…</div>
+        <div id="pulse-detail"></div>
+      </div>
       <div id="fault-tab-replay" class="subpage analytics" hidden></div>
-      <div class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
+      <div id="fault-filter-row" class="form-row"><label>设备筛选 <select id="fault-device"></select></label></div>
       <p id="fault-filter-summary" class="footer-note" role="status">正在读取故障与连通性历史…</p>
       <div id="fault-tab-current" class="subpage">
-        <h3>当前故障 <span id="confirmed-total" class="total"></span></h3>
-        <p class="footer-note">只列有近期连续样本支持的故障。确认知悉后，系统仍会根据后续观测判断是否恢复。</p>
+        <h3>当前故障 <a class="dash-more" href="#fault/reliability">查看监控可靠性 →</a> <span id="confirmed-total" class="total"></span></h3>
+        <p class="footer-note">最新异常须在 180 秒内。通常需要 180 秒内连续 3 次异常，采集较慢时需连续 4 次，跨度至多 360 秒且单次间隔不超过 150 秒。确认知悉后，系统仍会根据后续观测判断是否恢复。</p>
+        <div id="current-incidents" hidden></div>
         <div id="events" class="table-wrap"></div>
       </div>
       <div id="fault-tab-observations" class="subpage" hidden>
@@ -281,9 +297,13 @@
     <section id="view-accounting" class="panel" hidden>
       <nav class="subnav" aria-label="计费分区">
         <a href="#accounting/interfaces" aria-controls="accounting-tab-interfaces"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19V9M12 19V4M19 19v-6"/></svg>接口流量</a>
+        <a href="#accounting/matrix" aria-controls="accounting-tab-matrix"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>流量矩阵</a>
         <a href="#accounting/pairs" aria-controls="accounting-tab-pairs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h7v6H2zM15 14h7v6h-7zM9 7h9v4M15 17H6v-4"/></svg>网元对流量</a>
         <a href="#accounting/analysis" aria-controls="accounting-tab-analysis"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>流量排行</a>
+        <a href="#accounting/bills" aria-controls="accounting-tab-bills"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16v18l-4-2-4 2-4-2-4 2z M8 9h8 M8 13h5"/></svg>模拟账单</a>
       </nav>
+      <div id="accounting-tab-matrix" class="subpage analytics acct" hidden></div>
+      <div id="accounting-tab-bills" class="subpage analytics acct" hidden></div>
       <div id="accounting-tab-analysis" class="subpage analytics" hidden></div>
       <div class="form-row"><button id="traffic-15m" class="secondary" type="button">最近 15 分钟</button><button id="traffic-1h" class="secondary" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
       <form id="traffic-form" class="form-row">
@@ -295,12 +315,13 @@
       </form>
       <div id="accounting-tab-interfaces" class="subpage">
         <h3>接口方向流量</h3>
+        <p class="footer-note">核对单个接口的收发字节和覆盖率。比较设备之间的流量请看<a href="#accounting/matrix">流量矩阵</a>，按天、周、月估算费用请看<a href="#accounting/bills">模拟账单</a>。</p>
         <div id="traffic-result" class="result">请选择接口和时间范围。</div>
         <a id="traffic-csv" hidden>下载相同窗口的 CSV</a>
       </div>
       <div id="accounting-tab-pairs" class="subpage" hidden>
         <h3>受控测试的网元对传输量</h3>
-        <p class="footer-note">仅汇总所选时段内成功的 iperf3 测试传输。此项与接口和方向无关。</p>
+        <p class="footer-note">仅汇总所选时段内成功的 iperf3 测试传输。日常链路和授权流记录在<a href="#accounting/matrix">流量矩阵</a>中查看。此项与接口和方向无关。</p>
         <p id="pair-traffic-note" class="footer-note">点击“统计流量”后，按同一时间窗统计成功 iperf3 任务；只包含测试传输量。</p>
         <div id="pair-traffic" class="table-wrap"></div>
         <a id="pair-traffic-csv" hidden>下载网元对测试传输 CSV</a>
@@ -348,10 +369,11 @@
           <label>对象 <select id="baseline-device"><option value="host-1">子网 1 主机</option><option value="host-2">子网 2 主机</option><option value="host-3">子网 3 主机</option></select></label>
           <label>TCP 端口 <input id="baseline-port" type="number" min="1" max="65535" value="5201" required></label>
           <label>预期开放 <select id="baseline-allowed"><option value="false">否</option><option value="true">是</option></select></label>
+          <label><input type="checkbox" id="baseline-required"> 关键服务 · 必须开放</label>
           <label>说明 <input id="baseline-note" type="text" maxlength="200" placeholder="此基线的依据"></label>
           <button type="submit">保存基线</button><button id="probe-service" type="button" disabled>检查此端口</button>
         </form>
-        <p class="footer-note">仅检查已登记的 TCP 端口。每次检查都会保留<a href="#security/checks">检查记录</a>，状态改变时可在<a href="#security/changes">服务变化</a>中查看。</p>
+        <p class="footer-note">勾选关键服务后，复查明确拒绝连接会产生服务中断提醒，超时只标为未知。仅检查已登记的 TCP 端口。每次检查都会保留<a href="#security/checks">检查记录</a>，状态改变时可在<a href="#security/changes">服务变化</a>中查看。</p>
         <p id="probe-availability" class="footer-note" role="status">正在检查真实端口探测是否已启用…</p>
         <p id="baseline-current" class="footer-note" role="status">正在读取所选端口的已保存基线…</p>
         <p id="security-result" role="status"></p>
@@ -378,6 +400,7 @@
     <section id="view-operations" class="panel" hidden>
       <nav class="subnav" aria-label="运行分区">
         <a href="#operations/collect" aria-controls="operations-tab-collect"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5v5h5M20 19v-5h-5M4 10a8 8 0 0 1 15-2M20 14a8 8 0 0 1-15 2"/></svg>采集管理</a>
+        <a href="#operations/remediation" aria-controls="operations-tab-remediation"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 12 4 4L19 4M6 21h15V9"/></svg>智能处置</a>
         <a href="#operations/runs" aria-controls="operations-tab-runs"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5"/></svg>采集记录</a>
         <a href="#operations/limits" aria-controls="operations-tab-limits"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M12 6v1M18 12h1"/></svg>写操作限流</a>
         <a href="#operations/health" aria-controls="operations-tab-health"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 4 6-9"/></svg>系统健康</a>
@@ -386,6 +409,10 @@
       <div id="admin-access">
         <p id="auth-help" class="footer-note">正在检查本机管理授权…</p>
         <label>管理令牌 <input id="admin-token" type="password" autocomplete="off" placeholder="在此填写本人的管理令牌"></label>
+      </div>
+      <div id="operations-tab-remediation" class="subpage" hidden>
+        <div id="rm-message" role="status" aria-live="polite"></div>
+        <div id="rm-center"></div>
       </div>
       <div id="operations-tab-collect" class="subpage">
         <h3>手动采集</h3>

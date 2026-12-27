@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   run_id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,
   finished_at TEXT, state TEXT NOT NULL, details TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inventory_traffic (
+  run_id INTEGER NOT NULL REFERENCES collector_runs(run_id) ON DELETE CASCADE,
+  node TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL,
+  requests INTEGER NOT NULL CHECK(requests > 0),
+  replies INTEGER NOT NULL CHECK(replies BETWEEN 0 AND requests),
+  sent INTEGER NOT NULL CHECK(sent > 0), received INTEGER NOT NULL CHECK(received >= 0),
+  PRIMARY KEY(run_id, node)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS inventory_traffic_time ON inventory_traffic(started_at);
 CREATE TABLE IF NOT EXISTS service_baselines (
   device_id TEXT NOT NULL REFERENCES devices(device_id), port INTEGER NOT NULL,
   protocol TEXT NOT NULL DEFAULT 'tcp',

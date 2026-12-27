@@ -10,6 +10,7 @@ import threading
 import time
 
 from app.modules.fault_config import diff_snapshots
+from app.modules.topology_history import build_replay
 
 
 def epoch(value):
@@ -150,7 +151,7 @@ def _changes(database, db, device, params):
     return dict(device=device, diffs=diffs, truncated=len(rows)>20)
 
 
-def _query(database, params):
+def _query(database, params, replay=False):
     with database.connect(read_only=True) as db:
         db.create_aggregate("byte_sum", 1, ByteSum)
         # Keep each interface's working set bounded, even on multi-million row archives.
@@ -176,9 +177,12 @@ def _query(database, params):
             AND first_seen<:end AND (recovered_at IS NULL OR recovered_at>=:start)
             ORDER BY first_seen DESC LIMIT 101""", params)]
         configs = [_changes(database, db, d["id"], params) for d in devices]
-        return {**params, "pings": pings, "rates": rates, "events": events[:100],
+        result = {**params, "pings": pings, "rates": rates, "events": events[:100],
                 "truncated": len(events)>100 or len(devices)==128 or len(interfaces)==256,
                 "configs": configs, "network_total_available": False}
+        if replay:
+            result["replay"] = build_replay(db, result)
+        return result
 
 
 class Analysis:
@@ -188,20 +192,20 @@ class Analysis:
         self.lock = threading.Lock()
         self.cache = {}
 
-    def read(self, start, end, source, slots):
+    def read(self, start, end, source, slots, *, replay=False):
         origin = epoch(start)
         duration = epoch(end)-origin
         if not 0 < duration <= 31*86400 or source not in ("live", "sample"):
             raise ValueError("请选择不超过 31 天的时间段和有效数据来源。")
         step = ceil(duration/slots)
-        key = (start, end, source, slots)
+        key = (start, end, source, slots, replay)
         if not self.lock.acquire(timeout=5):
             raise TimeoutError("历史分析正在运行，请稍后重试。")
         try:
             if key in self.cache and time.monotonic()-self.cache[key][0] < 45:
                 return self.cache[key][1]
             result = _query(self.database, dict(start=start, end=end, prior=stamp(origin-duration),
-                            origin=origin, source=source, slots=ceil(duration/step), step=step))
+                            origin=origin, source=source, slots=ceil(duration/step), step=step), replay)
             if len(self.cache) >= 4:
                 self.cache.pop(next(iter(self.cache)))
             self.cache[key] = (time.monotonic(), result)

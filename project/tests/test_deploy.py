@@ -175,9 +175,10 @@ def test_deploy_rollback_preserves_state_when_service_stop_is_unconfirmed():
     assert "无法确认服务已停止" in rollback
 
 
-@pytest.mark.parametrize("rollback_stop_unconfirmed", [False, True])
+@pytest.mark.parametrize("rollback_stop_unconfirmed,with_sensor",
+                         [(False, False), (True, False), (False, True), (True, True)])
 def test_upgrade_health_failure_restores_previous_release_and_database(
-    tmp_path, rollback_stop_unconfirmed,
+    tmp_path, rollback_stop_unconfirmed, with_sensor,
 ):
     root = Path(__file__).resolve().parents[1]
     deploy_source = root / "deploy"
@@ -197,6 +198,8 @@ def test_upgrade_health_failure_restores_previous_release_and_database(
     environment_file.write_text("unchanged\n", encoding="utf-8")
     systemd_unit.parent.mkdir(parents=True)
     systemd_unit.write_bytes(b"old-systemd-unit")
+    if with_sensor:
+        (systemd_unit.parent / "nms-scan-sensor.service").write_text("[Unit]\nPartOf=nms-team2.service\n")
     database_path.parent.mkdir(parents=True)
     _make_database(database_path, 1, ["before-upgrade"])
 
@@ -243,6 +246,7 @@ def test_upgrade_health_failure_restores_previous_release_and_database(
             "  is-active) state=$(cat \"$state_file\"); if [[ \"${2:-}\" == --quiet ]]; then [[ \"$state\" == active ]]; else printf '%s\\n' \"$state\"; [[ \"$state\" == active ]]; fi ;;\n"
             "  stop) count=$(cat \"$MOCK_STOP_COUNT_FILE\"); count=$((count + 1)); printf '%s\\n' \"$count\" > \"$MOCK_STOP_COUNT_FILE\"; if [[ \"$MOCK_UNCONFIRMED_ROLLBACK_STOP\" == 1 && \"$count\" -ge 2 ]]; then printf 'active\\n' > \"$state_file\"; else printf 'inactive\\n' > \"$state_file\"; fi ;;\n"
             "  start)\n"
+            "    echo \"$*\" >> \"$MOCK_STARTS\"\n"
             f"    if grep -q new-version {shlex.quote(str(install_root / 'app' / 'main.py'))}; then\n"
             "      python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"INSERT INTO records(value) VALUES (?)\", (\"written-during-failed-upgrade\",)); c.execute(\"PRAGMA user_version=2\"); c.commit(); c.close()' \"$MOCK_DATABASE_PATH\"\n"
             "    fi\n"
@@ -253,6 +257,9 @@ def test_upgrade_health_failure_restores_previous_release_and_database(
         ),
         "curl": (
             "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *scan-status* ]]; then\n"
+            "  echo '{\"data\":{\"items\":[{\"effective_state\":\"running\"}]}}'\n"
+            "  exit 0\nfi\n"
             f"if grep -q new-version {shlex.quote(str(install_root / 'app' / 'main.py'))}; then exit 22; fi\n"
             "printf '%s\\n' '{\"status\":\"ok\",\"data\":{\"database\":\"ok\"}}'\n"
         ),
@@ -265,6 +272,8 @@ def test_upgrade_health_failure_restores_previous_release_and_database(
     environment = dict(os.environ)
     environment["PATH"] = f"{fake_bin}:{environment.get('PATH', '')}"
     environment["MOCK_SYSTEMD_STATE_FILE"] = str(state_file)
+    starts = tmp_path / "service-starts"
+    environment["MOCK_STARTS"] = str(starts)
     environment["MOCK_STOP_COUNT_FILE"] = str(stop_count_file)
     environment["MOCK_UNCONFIRMED_ROLLBACK_STOP"] = "1" if rollback_stop_unconfirmed else "0"
     environment["MOCK_DATABASE_PATH"] = str(database_path)
@@ -274,6 +283,8 @@ def test_upgrade_health_failure_restores_previous_release_and_database(
         text=True, capture_output=True, check=False, env=environment, timeout=15,
     )
 
+    expected = "start nms-team2" + (" nms-scan-sensor.service" if with_sensor else "")
+    assert starts.read_text().splitlines() == [expected] * (1 if rollback_stop_unconfirmed else 2)
     assert environment_file.read_text(encoding="utf-8") == "unchanged\n"
     backups = list(backup_base.iterdir())
     assert len(backups) == 1

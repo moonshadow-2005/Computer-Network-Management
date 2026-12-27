@@ -77,6 +77,7 @@
   }
   function suggest(text){
     if(!$('assistant-dialog').open)$('assistant-open').click();
+    $('assistant-scope').value='auto';
     const q=$('assistant-question');q.value=text;q.focus();
   }
   function range(page){
@@ -214,7 +215,7 @@
       }
       const list=[...by.values()].filter(g=>g.good).sort((a,b)=>Number(b.rx+b.tx-a.rx-a.tx));
       const total=list.reduce((n,r)=>n+r.rx+r.tx,0n);
-      const cost=v=>price.value&&price.validity.valid?'¥'+(Number(v)/1e9*price.valueAsNumber).toFixed(4):'未计价';
+      const cost=v=>window.NmsAccounting.estimate(v,price.value);
       body.replaceChildren(stats([['有效分组',list.length+' / '+by.size],['接口收发合计',list.length?bytes(total):'—'],['模拟费用',list.length?cost(total):'—']]),
         note('全网业务总量未知。同一传输可能经过多个接口。子网按窗口结束前最近的地址发现归类，多归属单列。只计窗口内完整有效区间，缺测会影响环比。'));
       if(!list.length){body.append(note('当前时段没有有效接口增量。'));return;}
@@ -230,38 +231,19 @@
     group.onchange=draw;price.oninput=draw;draw();flowImport(box,d);
   }
   function flowImport(box,d){
-    const wrap=el('details'),file=input('file',''),output=div('an-body');file.accept='.csv';
-    wrap.append(el('summary','本地分析授权的 NetFlow / IPFIX 导出记录'),note('限 5 MB 的简化 CSV。每行一条记录，首行 start,end,src,dst,bytes，时间带时区，标识不含逗号。仅汇总完整落在所选时段的记录，请在导出时去重。本地解析，不上传或计入接口统计。'),file,output);
-    file.onchange=async()=>{
-      output.replaceChildren();const f=file.files[0];if(!f)return;
-      if(f.size>5242880){output.append(note('文件超过 5 MB。'));return;}
-      try{
-        const [header,...lines]=(await f.text()).trim().split(/\r?\n/);
-        const fields=header.split(',').map(t=>t.trim().toLowerCase());
-        const indices=[['start','flowstartmilliseconds'],['end','flowendmilliseconds'],['src','sourceipv4address','sourceipv6address'],
-          ['dst','destinationipv4address','destinationipv6address'],['bytes','octetdeltacount']].map(names=>fields.findIndex(k=>names.includes(k)));
-        if(indices.includes(-1))throw Error();
-        const parse=v=>/^\d{13}$/.test(v)?Number(v):/(?:Z|[+-]\d\d:\d\d)$/.test(v)?Date.parse(v):NaN;
-        const pairs=new Map();let invalid=0,skipped=0,used=0;
-        for(const line of lines){
-          const cells=line.split(',').map(v=>v.trim());
-          const [start,end,src,dst,n]=indices.map(i=>cells[i]||'');
-          const a=parse(start),b=parse(end);
-          if(cells.length!==fields.length||!(a<=b)||!/^\d{1,24}$/.test(n)||![src,dst].every(v=>/^[a-z0-9_:.-]{1,80}$/i.test(v))){invalid++;continue;}
-          if(a<Date.parse(d.start)||b>=Date.parse(d.end)){skipped++;continue;}
-          const key=src+' → '+dst;pairs.set(key,(pairs.get(key)||0n)+BigInt(n));used++;
-        }
-        const rows=[...pairs].sort((a,b)=>Number(b[1]-a[1]));
-        output.append(note('纳入 '+used+' 条，窗口外或跨界 '+skipped+' 条，格式无效 '+invalid+' 条。共 '+rows.length+' 个方向，显示前 100 个。'),
-          table(['源 → 目的','导出记录合计'],rows.slice(0,100).map(([k,v])=>[k,bytes(v)])));
-      }catch{output.append(note('无法读取，请核对 CSV 表头和编码。'));}
-    };
-    box.append(wrap);
+    const links=div('an-tools');
+    links.append(btn('按本期生成模拟账单',()=>window.NmsAccounting.open('bills',d)),
+      btn('本地分析 NetFlow / IPFIX 文件',()=>window.NmsAccounting.open('matrix',d,'file')));
+    box.append(links);
   }
-  function timeline(box,d,eventId){
+  function timeline(box,d,eventId,exercise){
+    const target=d.events.find(e=>e.event_id===eventId);
+    const first=d.replay?.markers.find(m=>exercise?m.kind==='exercise'&&m.status==='gap':m.kind==='event'||m.kind==='exercise');
+    const start=target?Math.max(0,Math.floor((Date.parse(target.first_seen)/1000-d.origin)/d.step)):first?.slot??d.slots-1;
+    playback(box,d,start,'event-map');
     const filter=$('fault-device').value;
     const events=d.events.filter(e=>eventId?e.event_id===eventId:!filter||e.device_id===filter);
-    if(!events.length){box.append(note('当前时段和设备没有关联事件，可调整时间范围或设备筛选。'));return;}
+    if(!events.length){box.append(note('此时段和设备筛选下没有连续丢包或接口关闭事件。'));return;}
     const choices=select(events.map(e=>[e.event_id,'#'+e.event_id+' · '+(e.interface_id||e.device_id)+' · '+time(e.first_seen)]));
     const content=div('an-body');box.append(field('事件',choices),content);
     let generation=0;
@@ -273,8 +255,8 @@
       const link=el('a','查看事件 #'+e.event_id+' 的原始证据 ↗');link.href='/events/'+e.event_id;
       content.append(link,note('橙色竖线为首次记录。历史事件包括待复核记录，是否为当前故障请看当前故障页。'));
       try{
-        const near=await read('analysis',query);if(count!==generation||!content.isConnected)return;
-        ranges.set('#fault/replay',query);
+        const near=d.start===query.from&&d.end===query.to?d:await read('analysis',query);if(count!==generation||!content.isConnected)return;
+
         const mark=Math.floor(duration/1000/near.step);
         content.append(note(period(near)));
         chart(content,near,{marker:mark,targets:[e.interface_id||e.device_id],metric:e.interface_id?'rate':'loss'});
@@ -292,34 +274,121 @@
           };content.append(row);
         }
         if(cfg?.truncated)content.append(note('仅核对前 20 份快照。'));
-        content.append(btn('让助手复盘',()=>suggest('复盘 '+(e.interface_id||e.device_id)+' 事件 #'+e.event_id+'，请结合当前时段的曲线和配置变化区分事实与可能原因。')));
-        if(d.source==='live')playback(content,near,mark,'event-map');
+        content.append(btn('让助手复盘事件',()=>suggest('复盘 '+(e.interface_id||e.device_id)+' 事件 #'+e.event_id+'，北京时间 '+time(query.from)+' 至 '+time(query.to)+'，结合曲线和配置变化区分事实与可能原因。')));
+        if(d.source==='live'&&!eventId)content.append(btn('定位到事件前后 30 分钟',()=>openEvent({...e,data_source:d.source})));
       }catch{content.append(note('未能读取事件前后数据，可重新选择。'));}
     }
     choices.onchange=showEvent;showEvent();
   }
+  const signalLabels={snmp_uptime_reset:'代理运行时间回退',snmp_unreachable:'SNMP 持续失联',service_closed:'关键服务中断',
+    address_conflict:'地址冲突',route_change:'路由变化',sustained_latency:'持续高延迟',sustained_jitter:'持续抖动'};
+  const stages={risk_created:'独立风险',risk_resolved:'风险解除',risk_acknowledged:'风险知悉',loss:'首次异常',event:'记录事件',confirmed:'核实失联',ack:'确认知悉',recovery:'观测恢复',
+    config:'配置快照变化',gap:'采样心跳恢复',collector:'采集线程处置',exercise:'R1 → R6 测速演练'};
+  const states={starting:'建立接收端',baseline:'初测成功',retrying:'再次传输',gap:'未建立传输',restoring:'重建接收端',
+    restored:'重建后复测通过',detected:'发现异常',preview:'预览',applying:'执行中',verifying:'复测中',succeeded:'复测通过',
+    cancelled:'已取消',expired:'已过期',superseded:'对象已变化',inconclusive:'证据不足',interrupted:'中断',failed:'失败',
+    rolling_back:'回滚中',rolled_back:'已回滚',rollback_failed:'回滚失败'};
+  function describeMark(m){
+    return (m.kind==='exercise'?'':(m.device||'')+' ')+(stages[m.kind]||'记录')+
+      (m.number?' #'+m.number:'')+(m.kind==='gap'?' · 间隔 '+m.status+' 秒':(states[m.status]||signalLabels[m.status])?' · '+(states[m.status]||signalLabels[m.status]):'');
+  }
+  function openExercise(job){
+    const a=Date.parse(job.history[0].at),b=Date.parse(job.history.at(-1).at);
+    if(!Number.isFinite(a+b))return;
+    next={query:{from:utc(local(a-300000)),to:utc(local(b+300000)),source:'live'},exercise:true};
+    if(location.hash==='#fault/replay')navigate();else location.hash='#fault/replay';
+  }
+  function openEvent(event){
+    const start=Date.parse(event.first_seen),sample=event.data_source==='sample';
+    if(!Number.isFinite(start))return;
+    const radius=sample?30000:1800000;
+    next={query:{from:utc(local(start-radius)),to:utc(local(start+radius)),source:sample?'sample':'live'},event:event.event_id};
+    if(location.hash==='#fault/replay')navigate();else location.hash='#fault/replay';
+  }
   function playback(box,d,start,id){
-    const root=div('an-replay'),bar=div('an-tools'),map=div('machine-diagram'),label=el('strong');
+    const track=d.replay;
+    if(!track){box.append(note('此版本没有分段拓扑证据，请检查服务端版本。'));return;}
+    if(!track.nodes.length){box.append(note('所选来源没有登记对象，构造样例可在本机 demo 模式查看。'));return;}
+    const root=div('an-replay'),bar=div('an-tools rewind-tools'),map=div('machine-diagram'),label=el('strong');
     map.id=id;
-    const slider=input('range','0');slider.min=0;slider.max=d.slots-1;slider.value=start;slider.setAttribute('aria-label','历史时间分段');
-    const play=btn('播放',()=>{
-      if(timer){stop();return;}
+    const slider=input('range','0'),speed=select([[1600,'0.5 ×'],[800,'1 ×'],[400,'2 ×'],[200,'4 ×']],800);
+    slider.min=0;slider.max=d.slots-1;slider.value=start;slider.setAttribute('aria-label','历史时间分段');
+    speed.setAttribute('aria-label','播放速度');
+    const summary=div('rewind-summary'),caption=div('rewind-caption'),rail=div('rewind-rail'),ticks=div('rewind-ticks');
+    const play=btn('播放',()=>timer?stop():begin(),'an-primary');
+    const back=btn('上一段',()=>seek(+slider.value-1)),forward=btn('下一段',()=>seek(+slider.value+1));
+    const marks=track.markers;
+    const jump=select([['','定位关键时刻'],...marks.map((m,k)=>[String(k),time(m.at).slice(5)+' · '+describeMark(m)])]);
+    jump.setAttribute('aria-label','定位关键时刻');jump.disabled=!marks.length;
+    jump.onchange=()=>{if(jump.value!=='')seek(marks[+jump.value].slot);};
+    let timer;
+    function stop(){clearInterval(timer);timer=null;play.textContent='播放';}
+    function seek(index){stop();slider.value=Math.min(Math.max(index,0),d.slots-1);draw();}
+    function begin(){
+      stop();
       if(+slider.value===d.slots-1)slider.value=0;
       draw();play.textContent='暂停';
       timer=setInterval(()=>{
         if(!root.isConnected||root.closest('[hidden]')||document.hidden||+slider.value===d.slots-1){stop();return;}
         slider.value=+slider.value+1;draw();
-      },850);
-    });
-    let timer;
-    function stop(){clearInterval(timer);timer=null;play.textContent='播放';}
-    function draw(){
-      const i=+slider.value;label.textContent=time(at(d,i))+' 起';
-      if(!window.NmsTopology.replay(id,d,i))map.replaceChildren(note('拓扑尚未就绪，请稍后拖动重试。'));
+      },+speed.value);
     }
-    slider.oninput=()=>{stop();draw();};
-    bar.append(play,slider,label,btn('关闭回放',()=>{stop();root.remove();}));
-    root.append(el('h3','历史观测 · 每段 '+d.step+' 秒'),bar,note('在当前逻辑布局上叠加历史分段。绿色节点有响应且无丢包，橙色表示测得丢包，绿色线表示取得接口速率，灰色表示缺测。蓝箭头发送，橙箭头接收。仅供对照，不判定设备故障。'),map);
+    speed.onchange=()=>{if(timer)begin();};
+    const cells=track.frames.map((f,i)=>{
+      const m=marks.filter(x=>x.slot===i);
+      const type=m.some(v=>v.kind==='recovery'||v.status==='restored')?'recovery':m.length?'mark':f.lost.length?'loss':'';
+      const tick=el('span','',type);ticks.append(tick);return tick;
+    });
+    function draw(){
+      const i=+slider.value,frame=track.frames[i],current=marks.filter(m=>m.slot===i);
+      label.textContent=time(at(d,i))+' 至 '+time(frame.stop).slice(time(at(d,i)).slice(0,10)===time(frame.stop).slice(0,10)?11:0)+' · '+(i+1)+' / '+d.slots;
+      slider.setAttribute('aria-valuetext',label.textContent);
+      back.disabled=!i;forward.disabled=i===d.slots-1;
+      cells.forEach((cell,n)=>cell.classList.toggle('now',n===i));
+      if(marks[+jump.value]?.slot!==i||jump.value==='')jump.value=current.length?String(marks.indexOf(current[0])):'';
+      const valid=d.pings.filter(p=>p.points[i].good).length;
+      const loss=frame.lost.join('、'),candidates=frame.diagnosis?.candidates||[];
+      const missing=frame.missing.length;
+      summary.replaceChildren(el('b',valid+' / '+d.pings.length+' 个登记对象有有效 Ping'),
+        el('span',d.source==='sample'?'构造样例 · 示意连接':missing?missing+' 台缺少完整地址表':'分段末地址表齐全'));
+      if(loss)summary.append(el('strong',loss+' 本段全丢包','rewind-loss'));
+      for(const c of candidates)summary.append(el('span',c.node+' 是 '+c.affected.join('、')+' 的共同路径候选，需核对实际路由。'));
+      for(const c of frame.diagnosis?.conflicts||[])summary.append(el('span',c.responding.join('、')+' 仍响应，削弱 '+c.node+' 整体中断的推断。'));
+      if(frame.diagnosis?.kind==='observer')summary.append(el('span','先检查观测端及其出口。'));
+      if(missing)summary.title='缺少地址表 · '+frame.missing.join('、');else summary.title='';
+      caption.replaceChildren();
+      const batches=new Map();
+      for(const m of current){
+        const key=m.at+' '+m.kind+' '+m.status;
+        if(!batches.has(key))batches.set(key,[]);
+        batches.get(key).push(m);
+      }
+      for(const batch of batches.values()){
+        const m=batch[0],label=batch.length===1?describeMark(m):stages[m.kind]+' · '+batch.map(x=>'#'+x.number).join('、');
+        const tag=el('span',time(m.at).slice(11)+'  '+label,m.kind);
+        tag.title=batch.map(describeMark).join(' / ');caption.append(tag);
+      }
+      if(!current.length)caption.append(el('span','本段无关键记录'));
+      if(!window.NmsTopology.replay(id,d,i))map.replaceChildren(note('拓扑证据不可用。'));
+    }
+    slider.oninput=()=>seek(+slider.value);
+    bar.append(play,back,forward,speed,jump);
+    if(id==='history-map')bar.append(btn('关闭回放',()=>{stop();root.remove();}));
+    const header=div('rewind-heading');
+    header.append(el('h3','拓扑回放 · 每段 '+d.step+' 秒'),label);
+    rail.append(ticks,slider);
+    root.append(header,bar,rail,caption,summary,map);
+    root.append(note('绿色节点表示测得无丢包，橙色表示测得丢包，灰色表示缺测或证据不全。绿线有接口速率，灰线缺少速率。'+
+      (d.source==='sample'?'样例只展示教学关系。':'按每段结束前 180 秒内最新完整地址表连线，DEV 使用登记子网。线条变化也可能源于缺测。')+
+      ' 回放不改变告警状态。'));
+    if(track.truncated)root.append(note('部分时间点已截断，请缩短时段。'));
+    const review=btn('让助手复盘这一段',()=>{
+      stop();
+      const i=+slider.value;
+      const prompt='复盘'+(d.source==='sample'?'构造样例':'全网')+'所选分段，北京时间 '+time(at(d,i))+' 至 '+time(track.frames[i].stop)+'，结合故障、配置变化和处置记录说明可能原因与反证。';
+      suggest(prompt);
+    });
+    root.append(review);
     box.append(root);draw();
   }
   function report(box,d){
@@ -342,8 +411,9 @@
     start.step=end.step=1;
     const quick=select([['24','近 24 小时'],['168','近 7 天'],['720','近 30 天'],['today','今天'],['week','本周'],['month','本月'],['1','近 1 小时'],['custom','自选时段'],['sample','构造样例']]);
     const source=select([['live','实网'],['sample','构造样例']]);
+    let selected=initial;
     const run=btn('分析',load,'an-primary');
-    const title=billing?'流量排行与模拟计费':replay?'故障回放':'历史分析';
+    const title=billing?'流量排行与模拟计费':replay?'故障回放 · 拓扑与事件':'历史分析';
     root.replaceChildren(el('h3',title),control,out);
     control.append(field('时间范围',quick),field('来源',source),field('开始 · 北京时间',start),field('结束 · 北京时间',end),run);
     let generation=0;
@@ -364,12 +434,12 @@
       const query={from:utc(start.value),to:utc(end.value),source:source.value};
       out.replaceChildren(note('正在读取本期与上期记录…'));run.disabled=true;
       try{
-        const d=await read('analysis',query);if(token!==generation)return;
+        const d=await read('analysis',replay?{...query,replay:true}:query);if(token!==generation||!out.isConnected)return;
         ranges.set(hash,query);
         out.replaceChildren(note(period(d)+' · 每段 '+d.step+' 秒 · 对照期从 '+time(d.prior)+' 开始'));
         if(d.truncated)out.append(note('数据较多，部分对象或事件已截断。'));
         if(billing)ranking(out,d);
-        else if(replay)timeline(out,d,initial?.event);
+        else if(replay){timeline(out,d,selected?.event,selected?.exercise);selected=null;}
         else{
           const valid=d.pings.filter(r=>r.now.good).length;
           out.append(stats([['有 Ping 数据',valid+' / '+d.pings.length],['有接口速率',d.rates.filter(r=>r.now.good).length+' / '+d.rates.length],
@@ -383,7 +453,7 @@
     quick.onchange=preset;
     start.oninput=end.oninput=source.onchange=()=>{quick.value='custom';};
     if(initial){quick.value='custom';source.value=initial.query.source;start.value=local(initial.query.from);end.value=local(initial.query.to);load();}
-    else preset();
+    else {if(replay)quick.value='1';preset();}
   }
   function usage(data,reply){
     if(!data?.usage)return;
@@ -456,7 +526,9 @@
     else if(!root.children.length||next)historyPage(hash,root,next);
     next=null;
   }
-  window.NmsAnalytics={range,usage,inline};
+  window.NmsAnalytics={range,usage,inline,suggest,openEvent,openExercise,signalLabels,ui:{
+    btn,field,select,input,el,div,stats,table,note,csv,save,local,time,utc,now,bytes,day,offset
+  }};
   window.addEventListener('hashchange',navigate);
   $('fault-device').addEventListener('change',()=>{
     if(location.hash==='#fault/replay')$('fault-tab-replay').querySelector('button.an-primary')?.click();
@@ -467,7 +539,7 @@
     loadMap.disabled=true;const t=now();
     playbackBox.append(note('正在读取历史分段…'));
     try{
-      const d=await read('analysis',{from:utc(local(t-3600000)),to:utc(local(t))});
+      const d=await read('analysis',{from:utc(local(t-3600000)),to:utc(local(t)),replay:true});
       playbackBox.replaceChildren();playback(playbackBox,d,d.slots-1,'history-map');
     }catch{playbackBox.replaceChildren(note('回放数据暂不可用。'),btn('关闭',()=>playbackBox.replaceChildren()));}
     finally{loadMap.disabled=false;}

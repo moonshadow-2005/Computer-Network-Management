@@ -53,3 +53,21 @@ known_hosts*
 ~$*
 .DS_Store
 Thumbs.db
+
+# 现场验收的截图、原始样本和演示资料只留本地。
+/演示视频/
+/中期汇报/中期汇报_讲解稿.pdf
+/project/tests/fixtures/dev_*.json
+/project/tests/fixtures/*_20??????.json
+/project/docs/DEV*.md
+/project/docs/images/accounting-090/
+/project/docs/images/diagnosis-0130/
+/project/docs/images/reliability-0110/
+/project/docs/images/response-0100/
+/project/docs/images/terminal-1227/
+/project/docs/images/traffic-0120/
+/project/docs/实网流量与可靠性验收_0.12.0.md
+/project/docs/整机故障可靠性验证_2026-12-26.md
+/project/docs/监控可靠性与实测记录_0.11.0.md
+/project/docs/计费与功能验收_0.9.0.md
+/project/docs/非丢包故障与安全告警演练_2026-12-26.md

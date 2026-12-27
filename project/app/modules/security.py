@@ -46,8 +46,9 @@ def _policy_risk(db, device_id: str, rule: str, observed_at: str, present: bool,
                  evidence: dict, data_source: str, *, actor: str = "system",
                  note: str = "") -> int | None:
     previous = db.execute(
-        "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
-        (device_id, rule),
+        """SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=?
+           AND data_source=? AND state IN ('open','acknowledged')""",
+        (device_id, rule, data_source),
     ).fetchone()
     if present:
         if previous:
@@ -80,7 +81,8 @@ def record_snmp_access_risk(database: Database, device_id: str, sampled_at: str,
     with database.connect() as db:
         if not common_default:
             previous = db.execute("""SELECT risk_id FROM risks WHERE device_id=? AND
-                rule_id='snmp_common_default_read_access' AND state IN ('open','acknowledged')""",
+                rule_id='snmp_common_default_read_access' AND data_source='live'
+                AND state IN ('open','acknowledged')""",
                 (device_id,)).fetchone()
             return previous["risk_id"] if previous else None
         return _policy_risk(db, device_id, "snmp_common_default_read_access", sampled_at,
@@ -139,9 +141,9 @@ def record_service_check(database: Database, device_id: str, port: int,
         if baseline is None or (expected_baseline is not None and dict(baseline) != expected_baseline):
             raise BaselineChanged("service baseline missing or changed")
         previous = db.execute(
-            """SELECT state FROM service_checks WHERE device_id=? AND port=? AND protocol=?
+            """SELECT state FROM service_checks WHERE device_id=? AND port=? AND protocol=? AND data_source=?
                ORDER BY check_id DESC LIMIT 1""",
-            (device_id, port, protocol),
+            (device_id, port, protocol, data_source),
         ).fetchone()
         check_id = db.execute(
             """INSERT INTO service_checks(device_id,port,protocol,observed_at,state,error,data_source)
@@ -153,8 +155,9 @@ def record_service_check(database: Database, device_id: str, port: int,
                                            state, observed_at, data_source)
         rule = f"unexpected_open_tcp_{port}"
         open_risk = db.execute(
-            "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
-            (device_id, rule),
+            """SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=?
+               AND data_source=? AND state IN ('open','acknowledged')""",
+            (device_id, rule, data_source),
         ).fetchone()
         evidence = {"check_id": check_id, "port": port, "protocol": protocol,
                     "observed_state": state, "basis": "configured service baseline"}
@@ -182,12 +185,15 @@ def record_service_check(database: Database, device_id: str, port: int,
                 f"端口 {port}/{protocol} 检查结果为 {state}，基线 allowed={int(baseline['allowed'])}；"
                 "风险状态解除不代表漏洞已修复",
             )
+        from app.modules.independent_alerts import check_service
+        critical_id = check_service(db, baseline, check_id, observed_at, state, data_source, actor)
         if port == 23 and state in {"open", "closed"}:
             _policy_risk(db, device_id, "possible_telnet_service_tcp_23", observed_at, state == "open",
-                         {**evidence, "summary":"TCP/23 开放，需核实是否提供明文 Telnet 管理服务",
+                         {**evidence, "summary": ("TCP/23 开放，需核实是否提供明文 Telnet 管理服务"
+                                                  if state == "open" else "复查时 TCP/23 已关闭。"),
                           "basis":"端口号和连接结果的启发式线索，未识别实际协议或验证漏洞",
                           "vulnerability_confirmed":False}, data_source, actor=actor)
-        return {"check_id": check_id, "state": state, "risk_id": risk_id,
+        return {"check_id": check_id, "state": state, "risk_id": critical_id or risk_id,
                 "protocol": protocol, "change_id": change_id,
                 "change_type": _change_type(previous["state"] if previous else None, state)
                 if previous is None or previous["state"] != state else None}
@@ -206,7 +212,8 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
         if current is None:
             raise LookupError("metric not found")
         opened = db.execute(
-            "SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=? AND state IN ('open','acknowledged')",
+            """SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=?
+               AND data_source='live' AND state IN ('open','acknowledged')""",
             (device_id, rule),
         ).fetchone()
         if not current["valid"] or current["data_source"] != "live" or (

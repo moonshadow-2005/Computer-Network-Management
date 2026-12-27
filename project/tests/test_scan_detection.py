@@ -234,3 +234,21 @@ def test_scan_api_filters_sources_keeps_sample_label_and_acknowledges(database, 
                 detail = (await client.get(f"/api/v1/risks/{risk_id}")).json()["data"]
                 assert detail["data_source"] == "sample" and detail["evidence"]["source_ip"] == SOURCE
     asyncio.run(verify())
+
+
+def test_contention_retries_early_and_does_not_forge_heartbeat(database):
+    from app.collectors.scan_sensor import flush_delay
+
+    sensor = detector(database)
+    assert flush_delay(sensor, BASE + 1) == 5
+    with database.connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        for t in [6, 7, 8]:
+            assert flush_delay(sensor, BASE + t) == 1
+        status = scan_status(database, BASE + 33)["items"][0]
+        assert status["effective_state"] == "stale" and status["heartbeat_age_s"] == 32
+    assert flush_delay(sensor, BASE + 34) == 5
+    recovered = scan_status(database, BASE + 35)["items"][0]
+    assert recovered["counters"]["persistence_retries"] == 3
+    assert recovered["heartbeat_age_s"] == 1
+    assert recovered["effective_state"] == "degraded"  # long capture gap remains visible

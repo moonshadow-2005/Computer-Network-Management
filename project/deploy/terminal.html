@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DEV 排障终端 · 第 2 组</title>
+<link rel="stylesheet" href="/local/terminal.css">
+<script src="/local/terminal.js" defer></script>
+</head>
+<body>
+<header><nav><a href="/#operations/remediation">← 返回智能处置</a><strong>实验网络管理　/　第 2 组</strong></nav></header>
+<main>
+  <div class="title"><div><h1>DEV 排障终端</h1>
+    <p>通过本机 SSH 通路读取 DEV 状态。网管应用停止时，已启动的本机入口仍能独立检查。</p></div>
+    <button id="open" type="button">在 Windows 打开 SSH ↗</button>
+  </div>
+  <p role="status" id="message" hidden></p>
+  <section class="work">
+    <div class="console">
+      <div class="bar"><b>›_　DEV</b><span>只读诊断</span><span id="state">等待检查</span></div>
+      <pre id="screen" role="log" aria-label="诊断结果" tabindex="0"></pre>
+      <form><label for="cmd">DEV ›</label><input id="cmd" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="20" placeholder="输入 help 查看指令，请勿输入口令"><button>执行</button></form>
+    </div>
+    <aside><h2>常用检查</h2>
+      <button data-action="status">综合状态<code>status</code></button>
+      <button data-action="services">网管与安全监听<code>services</code></button>
+      <button data-action="disk">磁盘与数据库<code>disk</code></button>
+      <button data-action="runs">最近五轮采集<code>runs</code></button>
+      <button data-action="clear">清屏<code>clear</code></button>
+      <p>仅执行列表内的检查。需要手动处理时，在 Windows 确认并单独登录 SSH。</p>
+    </aside>
+  </section>
+  <section class="access">
+    <h2>进入其他设备</h2>
+    <p>先在本机 SSH 窗口登录 DEV，再将下方登录指令粘贴到 DEV 终端。测试账号没有 root 权限。结束时输入 <code>exit</code> 逐层退出。</p>
+    <div class="nodes">
+      <article><strong>R1　<span>host-1</span></strong><p>192.168.1.1　·　test-user</p><button data-host="1">复制登录指令</button></article>
+      <article><strong>R6　<span>host-2</span></strong><p>192.168.2.1　·　test-user</p><button data-host="2">复制登录指令</button></article>
+      <article><strong>R9　<span>host-3</span></strong><p>192.168.3.1　·　test-user</p><small>主机密钥待核验</small></article>
+    </div>
+    <p id="copy-note" role="status"></p>
+    <p>其余节点仅有监测依据。网页管理令牌不能用于 SSH，登录口令只在本机 SSH 窗口输入。</p>
+  </section>
+</main>
+</body>
+</html>

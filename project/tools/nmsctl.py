@@ -420,6 +420,20 @@ COMMANDS: tuple[Command, ...] = (
         raw_csv=True,
     ),
     _c(
+        "traffic-matrix",
+        "计费管理 → 流量矩阵与模拟账单用量",
+        "按口径查询发送方向、已授权流记录、测速传输或接口用量。费用只在网页模拟",
+        path="/api/v1/traffic/matrix",
+        flags=(
+            Flag("--kind", "kind", "choice", choices=("links", "flows", "replay", "tests", "interfaces"),
+                 default="links", help="统计口径，默认相邻链路。协议回放使用 --kind replay --source sample"),
+            Flag("--source", "source", "choice", choices=("live", "sample"),
+                 default="live", help="数据来源，默认实网"),
+        ),
+        time_window=True,
+        time_required=True,
+    ),
+    _c(
         "traffic-pairs",
         "计费管理 → 受控测试的网元对传输量",
         "汇总窗口内成功 iperf3 任务的接收字节",

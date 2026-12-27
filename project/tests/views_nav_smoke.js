@@ -6,12 +6,12 @@ const vm = require('node:vm');
 
 const routes = {
   overview: [],
-  fault: ['current', 'observations', 'history', 'diagnostics', 'ping', 'replay'],
+  fault: ['current', 'reliability', 'observations', 'history', 'diagnostics', 'ping', 'replay'],
   config: ['devices', 'interfaces', 'addresses', 'discovery', 'routes', 'topology', 'snapshots'],
   performance: ['latency', 'rates', 'iperf', 'history'],
-  accounting: ['interfaces', 'pairs', 'analysis'],
+  accounting: ['interfaces', 'matrix', 'pairs', 'analysis', 'bills'],
   security: ['risks', 'scans', 'baselines', 'checks', 'changes', 'rules'],
-  operations: ['collect', 'runs', 'limits', 'health'],
+  operations: ['collect', 'remediation', 'runs', 'limits', 'health'],
 };
 const read = file => fs.readFileSync(path.join(__dirname, '../app/web', file), 'utf8');
 const html = read('index.html');

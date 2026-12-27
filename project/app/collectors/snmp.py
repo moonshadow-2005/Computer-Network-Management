@@ -21,6 +21,19 @@ class SnmpEndOfMib(SnmpError):
     pass
 
 
+@dataclass
+class InventoryMeter:
+    """Counts for a single target's inventory client. Never retain a PDU."""
+    sent: int = 0
+    received: int = 0
+    requests: int = 0
+    replies: int = 0
+
+    def accepted(self, size: int) -> None:
+        self.replies += 1
+        self.received += size
+
+
 def _length(n: int) -> bytes:
     if n < 128:
         return bytes((n,))
@@ -217,13 +230,17 @@ class SnmpClient:
         self._community = community
         self.timeout_s = timeout_s
         self._bulk_disabled: set[str] = set()
+        self.meter: InventoryMeter | None = None
 
     def _exchange(self, address: str, packet: bytes, request_id: int) -> bytes:
         ipaddress.IPv4Address(address)
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(self.timeout_s)
-                sock.sendto(packet, (address, 161))
+                size = sock.sendto(packet, (address, 161))
+                if self.meter is not None and size == len(packet):
+                    self.meter.requests += 1
+                    self.meter.sent += size
                 response, sender = sock.recvfrom(65535)
         except socket.timeout as exc:
             raise SnmpError("SNMP query timed out") from exc
@@ -240,14 +257,19 @@ class SnmpClient:
         result = _response(response, request_id, self._community)
         if not next_item and result.oid != oid:
             raise SnmpError("SNMP object ID mismatch")
+        if self.meter is not None:
+            self.meter.accepted(len(response))
         return result
 
     def _call_bulk(self, address: str, oid: tuple[int, ...],
                    max_repetitions: int) -> list[SnmpValue]:
         request_id = secrets.randbelow(2**31 - 1) + 1
         packet = _request_bulk(self._community, request_id, oid, max_repetitions)
-        return _response_values(self._exchange(address, packet, request_id),
-                                request_id, self._community)
+        response = self._exchange(address, packet, request_id)
+        values = _response_values(response, request_id, self._community)
+        if self.meter is not None:
+            self.meter.accepted(len(response))
+        return values
 
     def get(self, address: str, oid: str | tuple[int, ...]) -> SnmpValue:
         return self._call(address, parse_oid(oid) if isinstance(oid, str) else oid, False)
@@ -261,9 +283,12 @@ class SnmpClient:
         request_id = secrets.randbelow(2**31 - 1) + 1
         pdu = _tlv(0xA0, _integer(request_id) + _integer(0) + _integer(0) + _tlv(0x30, bindings))
         packet = _tlv(0x30, _integer(1) + _tlv(0x04, self._community.encode("utf-8")) + pdu)
-        values = _response_values(self._exchange(address, packet, request_id), request_id, self._community)
+        response = self._exchange(address, packet, request_id)
+        values = _response_values(response, request_id, self._community)
         if [v.oid for v in values] != keys or any(v.value is None for v in values):
             raise SnmpError("incomplete or out-of-order GET response")
+        if self.meter is not None:
+            self.meter.accepted(len(response))
         return values
 
     def get_next(self, address: str, oid: str | tuple[int, ...]) -> SnmpValue:

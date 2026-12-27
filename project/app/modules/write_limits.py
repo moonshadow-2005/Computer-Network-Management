@@ -31,6 +31,7 @@ from app.core.db import Database, utc_now
 # Scope identifiers are part of the API contract: changing them breaks saved
 # configurations. Add new scopes instead of renaming the existing ones.
 SCOPES: dict[str, dict[str, Any]] = {
+    "remediation": {"label": "处置确认与演练", "note": "处置计划、执行、验证与回滚", "limit": 30, "window_s": 60},
     "events_ack": {"label": "故障告警确认", "note": "确认故障告警（POST /events/{id}/acknowledge）",
                    "limit": 30, "window_s": 60},
     "risks_ack": {"label": "风险确认", "note": "确认风险记录（POST /risks/{id}/acknowledge）",

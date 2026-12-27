@@ -522,6 +522,25 @@ async function verifyOperations() {
   assert.equal(state.calls.at(-1).action_ref,undefined);
 }
 
+async function verifyMatrixWindow() {
+  const s = setup(true), {get,ask} = s;
+  const range = {from:'2026-12-25T16:00:00Z',to:'2026-12-26T16:00:00Z',source:'live',kind:'flows'};
+  s.location.hash = '#accounting/matrix';
+  s.window.NmsAccounting = {range:() => ({...range, rates:'private-price', rows:['private-label']})};
+  await get('open').emit('click');
+  await ask('分析当前时段的流量矩阵');
+  assert.deepEqual(s.calls.at(-1).history_window,range);
+  assert.ok(!JSON.stringify(s.calls).includes('private-'));
+  s.window.NmsAccounting.range = () => null;
+  await ask('分析浏览器本地文件');
+  assert.equal(s.calls.at(-1).history_window,undefined);
+  s.location.hash = '#accounting/bills';
+  s.window.NmsAccounting.range = () => { throw Error('Bill settings must stay local'); };
+  await ask('核对模拟账单');
+  assert.equal(s.calls.at(-1).history_window,undefined);
+  assert.equal(s.calls.at(-1).page,'#accounting/bills');
+}
+
 async function verifyNavigation() {
   const s = setup(true);
   const {get,ask,find,ids} = s;
@@ -755,6 +774,7 @@ async function main() {
   await verifyProgress();
   await verifySamples();
   await verifyOperations();
+  await verifyMatrixWindow();
   await verifyNavigation();
   console.log('助手 DOM 检查通过，覆盖授权、连接、历史、样本追溯、导航、测速、采集等待、受控确认、分片流、计时、断连与 JSON 兼容。');
 }

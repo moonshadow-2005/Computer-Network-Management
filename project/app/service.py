@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from app.collectors import ping
-from app.collectors.snmp import SnmpClient, SnmpError
+from app.collectors.snmp import InventoryMeter, SnmpClient, SnmpError
 from app.core.config import Settings
 from app.core.db import Database, utc_now
 from app.modules.alarm_status import AlarmSnapshot, course_network, fresh
@@ -19,7 +19,12 @@ from app.modules.fault_config import record_interface_status, record_ping, save_
 from app.modules.perf_accounting import record_counter
 from app.modules.security import record_snmp_access_risk, record_utilization_risk
 from app.modules.discovery import read_inventory, store_inventory
-from app.core.network_inventory import router_capable
+from app.modules import independent_alerts
+from app.modules.reliability import Pulse
+from app.core.network_inventory import NODES, router_capable
+
+
+_ENDPOINTS = {(n["device_id"], n["address"]): n["node_id"] for n in NODES}
 
 
 IF_INDEX = "1.3.6.1.2.1.2.2.1.1"
@@ -45,16 +50,20 @@ class CollectorService:
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending_finish: tuple[str, str, str, int] | None = None
+        self._pending_finish: tuple[tuple, list] | None = None
         self._stop = threading.Event()
+        self._poll_stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._scheduled_success: tuple[threading.Thread, int] | None = None
         self._rate_thread: threading.Thread | None = None
         self._rate_period = max(25.0, self.settings.poll_interval_s)
         # Only accessed inside a database write transaction.
         self._last_fast: dict[str, float] = {}
+        self.pulse = Pulse(self.database, self.settings, self._stop)
 
     def start(self) -> None:
         if self.settings.enable_live and self.settings.poll_interval_s > 0:
+            self.pulse.start()
             self._thread = threading.Thread(target=self._loop, name="nms-collector", daemon=True)
             self._thread.start()
             if self.settings.snmp_community and self._rate_period < 60:
@@ -63,6 +72,8 @@ class CollectorService:
 
     def stop(self) -> None:
         self._stop.set()
+        self._poll_stop.set()
+        self.pulse.join()
         if self._rate_thread:
             self._rate_thread.join(timeout=10)
         if self._thread:
@@ -149,9 +160,17 @@ class CollectorService:
             self._last_fast[iid] = time.monotonic()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.settings.poll_interval_s):
+        poll_stop = self._poll_stop
+        while not self._stop.is_set() and not poll_stop.wait(self.settings.poll_interval_s):
+            if self._stop.is_set():
+                return
             try:
-                self.run_once()
+                result = self.run_once()
+                if result:
+                    self.pulse.inventory_finished(result["run_id"], result["state"])
+                if result and result.get("state") == "succeeded":
+                    # Manual, single-device requests cannot prove the poll loop recovered.
+                    self._scheduled_success = (threading.current_thread(), result["run_id"])
             except Exception as exc:
                 # A failed run-record write may leave no evidence in the DB.
                 logging.getLogger(__name__).warning("Collection cycle failed (%s)", type(exc).__name__)
@@ -170,11 +189,16 @@ class CollectorService:
 
     def _finish_pending_run(self) -> None:
         if self._pending_finish is not None:
+            status, traffic = self._pending_finish
             with self.database.connect() as db:
-                db.execute(
+                updated = db.execute(
                     "UPDATE collector_runs SET finished_at=?,state=?,details=? WHERE run_id=? AND state='running'",
-                    self._pending_finish,
+                    status,
                 )
+                if updated.rowcount and traffic:
+                    db.executemany("""INSERT INTO inventory_traffic
+                        (run_id,node,started_at,finished_at,requests,replies,sent,received)
+                        VALUES (?,?,?,?,?,?,?,?)""", traffic)
             self._pending_finish = None
 
     def _run_locked(self, device_id: str | None) -> dict:
@@ -182,6 +206,7 @@ class CollectorService:
         self._finish_pending_run()
         started = utc_now()
         details: list[dict] = []
+        traffic = []
         with self.database.connect() as db:
             run_id = db.execute(
                 "INSERT INTO collector_runs(started_at,state,details) VALUES (?,'running','[]')",
@@ -194,10 +219,27 @@ class CollectorService:
             )
             if not rows:
                 raise ValueError("no matching managed device")
+            if device_id is None:
+                for row in rows:
+                    if row["data_source"] != "sample":
+                        row["_inventory_node"] = _ENDPOINTS.get((row["device_id"], row["address"]))
+            # Scheduled inventory only consumes the latest committed pulse. Manual
+            # collection retains its own explicit measurement and result.
+            if self.pulse.enabled and threading.current_thread() is self._thread:
+                for row in rows:
+                    row["_pulse"] = self.pulse.latest(row)
             # Separate clients and short DB transactions; one slow target does not
             # serialize all ten routers or stop reachability observations.
             with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nms-target") as pool:
                 details.extend(pool.map(self._collect_device, rows))
+            # Only a full inventory can prove this collector is on the registered
+            # DEV. Do not infer that from a demo, a single-device run or an alias.
+            local = any(d.pop("_dev_observed", False) for d in details if d.get("device_id") == "dev")
+            for detail in details:
+                sample = detail.pop("_traffic", None)
+                if sample and local:
+                    traffic.append((run_id, *sample))
+            independent_alerts.check_address_conflicts(self.database)
             state = "succeeded" if all(x["status"] == "ok" for x in details) else "partial"
             return {"run_id": run_id, "started_at": started, "state": state, "details": details}
         except BaseException as exc:
@@ -205,32 +247,49 @@ class CollectorService:
             details.append({"status": "error", "reason": str(exc)[:180]})
             raise
         finally:
-            self._pending_finish = (utc_now(), state, json.dumps(details, ensure_ascii=False), run_id)
+            self._pending_finish = ((utc_now(), state, json.dumps(details, ensure_ascii=False), run_id), traffic)
             self._finish_pending_run()
 
     def _collect_device(self, device: dict) -> dict:
         result = {"device_id": device["device_id"]}
+        node = device.get("_inventory_node")
         try:
-            reachability = self._host(device)
+            reachability = device.get("_pulse") or self._host(device)
             result["ping"] = reachability
             if router_capable(device):
                 if not self.settings.snmp_community:
                     return {**result, "status": "unavailable", "reason": "NMS_SNMP_COMMUNITY is not configured"}
                 client = SnmpClient(self.settings.snmp_community, self.settings.snmp_timeout_s)
-                outcome = self._router(client, device)
+                if node and node != "DEV":
+                    client.meter = meter = InventoryMeter()
+                    begin = utc_now()
+                    try:
+                        outcome = self._router(client, device)
+                    finally:
+                        finish = utc_now()
+                        if meter.requests and begin <= finish:
+                            result["_traffic"] = (node, begin, finish, meter.requests, meter.replies,
+                                                  meter.sent, meter.received)
+                else:
+                    outcome = self._router(client, device)
                 if outcome["status"] == "ok" and reachability["status"] != "ok":
                     outcome["status"] = "partial"
                 return {**result, **outcome}
             if device["role"] == "dev":
-                self._local_interfaces(device)
+                observed = self._local_interfaces(device)
+                if node == "DEV":
+                    result["_dev_observed"] = observed
             return {**result, **reachability}
         except (SnmpError, OSError, ValueError, subprocess.SubprocessError) as exc:
             # Persist a failed inventory attempt so stale successes cannot look current.
             if router_capable(device):
-                store_inventory(self.database, device["device_id"], utc_now(), [], "unavailable", issues=[str(exc)[:180]])
+                failed_at = utc_now()
+                store_inventory(self.database, device["device_id"], failed_at, [], "unavailable", issues=[str(exc)[:180]])
+                with self.database.connect() as db:
+                    independent_alerts.check_routes(db, device["device_id"], failed_at, None)
             return {**result, "status": "error", "reason": str(exc)[:180]}
 
-    def _local_interfaces(self, device: dict) -> None:
+    def _local_interfaces(self, device: dict) -> bool:
         # The DEV interface is inspected locally, without requiring SNMP or root.
         raw = subprocess.run(["ip", "-j", "address", "show"], capture_output=True, text=True,
                              timeout=3, check=True)
@@ -244,7 +303,9 @@ class CollectorService:
             index = iface["ifindex"]
             iid = f"{device['device_id']}:{index}"
             admin = "up" if "UP" in iface.get("flags", []) else "down"
-            oper = {"UP": "up", "DOWN": "down"}.get(iface.get("operstate"))
+            # A stacked interface can be administratively up but lose its
+            # underlying link. Keep UNKNOWN / DORMANT out of the down streak.
+            oper = {"UP": "up", "DOWN": "down", "LOWERLAYERDOWN": "down"}.get(iface.get("operstate"))
             with self.database.connect() as db:
                 db.execute("""INSERT INTO interfaces(interface_id,device_id,if_index,description,
                     admin_status,oper_status,query_status,sampled_at,data_source) VALUES (?,?,?,?,?,?,?,?, 'live')
@@ -261,18 +322,27 @@ class CollectorService:
         store_inventory(self.database,device["device_id"],sampled_at,addresses,
                         "ok" if addresses else "unavailable",sys_name="DEV",
                         issues=[] if addresses else ["DEV management address not present on local interfaces"])
+        return bool(addresses)
 
     def _host(self, device: dict) -> dict:
         result = ping.probe(device["address"], self.settings.ping_timeout_s)
         saved = record_ping(self.database, device["device_id"], device["address"],
                             utc_now(), result, self.settings.fault_threshold)
+        independent_alerts.check_latency(self.database, device["device_id"], saved["sample_id"])
         return {"status": result["query_status"], "ping_sample_id": saved["sample_id"],
                 "active_event_id": saved["active_event_id"], "loss_pct": result["loss_pct"]}
 
     def _router(self, snmp: SnmpClient, device: dict) -> dict:
         device_id, address = device["device_id"], device["address"]
         sampled_at = utc_now()
-        uptime = snmp.get(address, SYS_UPTIME).value
+        try:
+            uptime = snmp.get(address, SYS_UPTIME).value
+        except (SnmpError, OSError) as exc:
+            # An invalid response or a later table-walk failure isn't an outage.
+            timeout = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError) or str(exc) == "SNMP query timed out"
+            independent_alerts.check_snmp(self.database, device_id, sampled_at, "timeout" if timeout else "unknown")
+            raise
+        independent_alerts.check_snmp(self.database, device_id, sampled_at, "ok", uptime)
         record_snmp_access_risk(self.database, device_id, sampled_at,
                                 self.settings.snmp_community in {"public", "private"})
         index_values = snmp.walk(address, IF_INDEX, self.settings.max_interfaces)
@@ -318,7 +388,8 @@ class CollectorService:
                 "interface_id": interface_id, "device_id": device_id, "if_index": if_index,
                 "description": fields["description"],
                 "admin_status": _status(fields["admin_status"]),
-                "oper_status": _status(fields["oper_status"]),
+                # IF-MIB lowerLayerDown(7) applies only to ifOperStatus.
+                "oper_status": "down" if fields["oper_status"] == 7 else _status(fields["oper_status"]),
                 "reference_speed_bps": speed,
                 "query_status": "ok" if fields["admin_status"] is not None and fields["oper_status"] is not None else "error",
                 "sampled_at": sampled_at, "data_source": "live",
@@ -394,6 +465,7 @@ class CollectorService:
         with self.database.connect() as db:
             db.execute("UPDATE devices SET data_source='live',note=? WHERE device_id=?",
                        ("地址有实时 SNMP 响应；节点归属见设备身份清单，非物理机数量", device_id))
+            independent_alerts.check_routes(db, device_id, sampled_at, routes if route_complete else None)
             if route_complete:
                 for route in routes:
                     db.execute(

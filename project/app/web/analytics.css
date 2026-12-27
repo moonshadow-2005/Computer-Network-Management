@@ -37,7 +37,7 @@ dialog.an-enlarge{width:min(1050px,94vw);max-width:95vw;max-height:90dvh;overflo
 .an-enlarge::backdrop{background:#14244277}
 #map-playback .an-tools{align-items:center;margin:6px 0}
 #map-playback .an-note{font-size:12px;margin:0}
-.an-replay .machine-diagram{height:auto;max-height:55vh;overflow:auto}
+.an-replay .machine-diagram{height:auto;max-height:none;overflow:auto}
 .an-replay .machine-diagram svg{min-width:680px}
 @media(prefers-reduced-motion:reduce){.flow-dot{display:none}}
 @media(max-width:650px){
@@ -54,3 +54,34 @@ dialog.an-enlarge{width:min(1050px,94vw);max-width:95vw;max-height:90dvh;overflo
   .analytics .an-stat,.analytics svg,.analytics tr{break-inside:avoid}
   body:has(.subpage.analytics:not([hidden])),body:has(.subpage.analytics:not([hidden])) main{display:block;margin:0;padding:0;width:100%;max-width:none;overflow:visible}
 }
+
+/* Historical evidence is always visually separate from the live map. */
+.an-replay{padding:clamp(10px,1.5vw,22px);border-color:#cfdcf0;background:linear-gradient(168deg,#f5f8ff,#fff 56%);min-width:0}
+.rewind-heading,.incident-title{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.analytics .rewind-heading h3{margin:0;font-size:17px}
+.rewind-heading strong{font-size:13px;color:#4c5685;font-variant-numeric:tabular-nums}
+.rewind-tools select:last-of-type{flex:1 1 220px;max-width:100%;text-overflow:ellipsis}
+.rewind-rail{display:grid;gap:0;padding-top:7px}
+.rewind-ticks{display:flex;height:14px;gap:2px;margin:0 7px;align-items:end}
+.rewind-ticks span{flex:1;height:6px;background:#ccd7e8;border-radius:2px}
+.rewind-ticks .loss,.rewind-ticks .mark,.rewind-ticks .recovery{height:12px;background:#db8a25}
+.rewind-ticks .recovery{background:#0b9974}
+.rewind-ticks .now{height:14px;background:#5048c4}
+.analytics .rewind-rail input[type=range]{width:100%;min-height:25px;margin:0;cursor:pointer}
+.rewind-summary,.rewind-caption{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13px;color:#475d7e;padding:6px 0}
+.rewind-summary{border-top:1px solid #dce4ef;margin:4px 0 10px}
+.rewind-loss{color:#ae5800}
+.rewind-caption span{padding:3px 9px;border-radius:6px;background:#e7edff;color:#344e86}
+.rewind-caption .recovery{color:#006451;background:#d9f5ee}
+.rewind-caption .event,.rewind-caption .confirmed{background:#fff0d4;color:#904910}
+.an-replay .machine-diagram{min-width:0;max-width:100%;border:1px solid #e1e9f4;border-radius:12px;background:#fff}
+.an-replay .machine-diagram svg.network-art{display:block;min-width:0}
+.incident-card{padding:16px 18px;border:1px solid #d9e3f1;border-left:4px solid #5865cf;border-radius:12px;background:linear-gradient(115deg,#f5f7ff,#fff);margin:12px 0;line-height:1.6;font-size:14px}
+.incident-title b{font-size:17px;color:#3444a6}
+.incident-title span{font-size:13px;font-weight:600;color:#4a5881}
+.incident-card p{margin:6px 0}
+.incident-card small{color:#506584}
+.incident-card details{margin:10px 0;border-top:1px solid #e1e7f1;padding-top:10px}
+.incident-card summary{cursor:pointer;color:#42547c}
+.incident-tools{display:flex;flex-wrap:wrap;gap:8px}
+.incident-tools button{min-height:34px;font-size:13px}

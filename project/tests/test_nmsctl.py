@@ -513,3 +513,20 @@ def test_unknown_shared_flag_and_help_do_not_network():
     code, out, _err, _transport = run(["traffic", "--help"], handler)
     assert code == 0
     assert "计费管理" in out and "--from" in out
+
+
+def test_traffic_matrix_is_read_only_and_retains_scope_metadata():
+    def handler(method, url, headers):
+        assert method == "GET" and "/api/v1/traffic/matrix?" in url
+        return response(200, envelope({"configured": False, "items": [], "kind": "flows",
+                                       "network_total_available": False}))
+
+    code, out, _, transport = run(["traffic-matrix", "--kind", "flows", "--since", "1h"], handler)
+    assert code == 0
+    assert json.loads(out)["data"]["configured"] is False
+    query = query_of(transport.calls[0]["url"])
+    assert query["kind"] == ["flows"] and query["source"] == ["live"]
+    assert "from" in query and "to" in query
+    for args in ([], ["--kind", "other", "--since", "1h"]):
+        code, _, _, transport = run(["traffic-matrix", *args], handler)
+        assert code == 2 and not transport.calls

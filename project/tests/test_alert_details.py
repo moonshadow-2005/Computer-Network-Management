@@ -64,6 +64,7 @@ def test_alert_details_preserve_and_page_evidence(tmp_path, monkeypatch, kind):
                 assert detail["state"] == "active" and detail["acknowledged_at"] is None
                 pages = [(await client.get(f"/api/v1/events/{event_id}/evidence?offset={offset}")).json()["data"]
                          for offset in (0, 20, 40)]
+                assert all(page["first_evidence_at"] == now for page in pages)
                 assert [len(page["items"]) for page in pages] == [20, 20, 5]
                 assert [item["sample_id"] for page in pages for item in page["items"]] == list(reversed(ids))
                 assert all(page["total"] == 45 and page["kind"] == kind for page in pages)

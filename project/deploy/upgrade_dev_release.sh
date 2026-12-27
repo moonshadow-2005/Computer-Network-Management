@@ -89,6 +89,31 @@ finally:
 os.chmod(backup_path, 0o600)
 PY
 
+# Requires= and PartOf= stop the passive sensor when the application stops.
+# Preserve the active set. Never enable a previously disabled capture service.
+sensor_name=nms-scan-sensor.service
+sensor_running=0
+if [[ -f "$(dirname -- "$systemd_unit")/$sensor_name" ]] && systemctl is-active --quiet "$sensor_name"; then
+  sensor_running=1
+fi
+
+start_project() {
+  if [[ "$sensor_running" -eq 1 ]]; then
+    systemctl start "$service_name" "$sensor_name"
+  else
+    systemctl start "$service_name"
+  fi
+}
+
+sensor_ready() {
+  [[ "$sensor_running" -eq 1 ]] || return 0
+  systemctl is-active --quiet "$sensor_name" || return 1
+  curl --silent --fail --max-time 4 http://127.0.0.1:8000/api/v1/security/scan-status |
+    python3 -c 'import json, sys
+rows = json.load(sys.stdin).get("data", {}).get("items", [])
+sys.exit(0 if rows and all(r.get("effective_state") == "running" for r in rows) else 1)' 2>/dev/null
+}
+
 upgrade_started=0
 upgrade_succeeded=0
 rollback_ok=0
@@ -100,7 +125,7 @@ wait_health() {
       sleep 1
       continue
     }
-    if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("data",{}).get("database")=="ok" else 1)' <<<"$body"; then
+    if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("data",{}).get("database")=="ok" else 1)' <<<"$body" && sensor_ready; then
       return 0
     fi
     sleep 1
@@ -116,6 +141,10 @@ rollback_code() {
     echo "无法确认服务已停止（状态：$service_state）；保留当前数据库、代码和备份目录 $backup_dir，请人工检查。" >&2
     return
   fi
+  if [[ "$sensor_running" -eq 1 ]] && ! nms_systemd_is_stopped "$sensor_name"; then
+    echo "传感器仍可能写入，保留数据库和备份，停止自动回退。" >&2
+    return
+  fi
   if ! python3 "$restore_helper" "$database_path" "$backup_dir/nms.sqlite3" \
       "$backup_dir/nms-failed-upgrade.sqlite3"; then
     echo "数据库自动回退失败；服务保持停止，备份保留在 $backup_dir" >&2
@@ -125,7 +154,7 @@ rollback_code() {
   cp -a "$backup_dir/code" "$install_root"
   install -o root -g root -m 0644 "$backup_dir/nms-team2.service" "$systemd_unit"
   systemctl daemon-reload >/dev/null 2>&1
-  systemctl start "$service_name" >/dev/null 2>&1
+  start_project >/dev/null 2>&1
   if [[ $? -eq 0 ]] && wait_health; then
     rollback_ok=1
     echo "新版本健康检查失败，已恢复旧代码；备份保留在 $backup_dir" >&2
@@ -151,11 +180,17 @@ trap cleanup EXIT
 
 upgrade_started=1
 systemctl stop "$service_name"
+if [[ "$sensor_running" -eq 1 ]] && ! nms_systemd_is_stopped "$sensor_name"; then
+  upgrade_started=0
+  start_project
+  echo '传感器未随主服务停止，未切换代码。' >&2
+  exit 1
+fi
 mv -- "$install_root" "$stage/previous-code"
 mv -- "$staged_release" "$install_root"
 install -o root -g root -m 0644 "$install_root/nms-team2.service" "$systemd_unit"
 systemctl daemon-reload
-systemctl start "$service_name"
+start_project
 if ! wait_health; then
   echo '新版本未在 30 秒内通过 health 检查。' >&2
   exit 1

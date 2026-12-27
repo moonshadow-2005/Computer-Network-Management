@@ -2,25 +2,36 @@ const $ = (id) => document.getElementById(id);
 const base = '/api/v1';
 let cachedSnapshots = [];
 let snapshotRequestId = 0;
+let diffRequestId = 0;
 let snapshotLoadError = '';
 let refreshRequestId = 0;
 let faultHistoryRequestId = 0;
 let cachedBaselines = [];
+let baselineCatalogComplete = false;
 let baselineInitialized = false;
 let riskFilters = {state:'', device_id:'', from:'', to:''};
 const changeTypeNames = {first_observed:'首次观测', opened:'由关闭转为开放', closed:'由开放转为关闭', unavailable:'检查未能确认'};
 let currentHealth = null;
 let currentInterfaces = [];
+let deviceNames = new Map();
+function deviceName(id) {
+  const node = deviceNames.get(id);
+  return node && node !== id ? node + ' · ' + id : id;
+}
 const tablePages = new Map();
 const labels = {live:'真实采集',sample:'演示样例',document:'课程文档',configured:'手动配置',mixed:'混合来源',none:'无来源',
   review:'跟进', active:'持续中',recovered:'已恢复',open:'待处理',acknowledged:'已确认',resolved:'已解除',ok:'正常',partial:'不完整',
   failed:'失败',error:'错误',timeout:'超时',unavailable:'未知',pending:'等待中',running:'执行中',succeeded:'成功',cancelled:'已取消',
-  candidate:'候选身份','router-candidate':'路由器候选','test-host':'测试主机',development:'开发主机',up:'开启',down:'关闭',testing:'测试中',warning:'警告',
+  candidate:'候选身份','router-candidate':'路由器候选','test-host':'测试主机',development:'开发主机',dev:'开发主机',up:'开启',down:'关闭',testing:'测试中',warning:'警告',
   snmp_common_default_read_access:'默认 SNMP 凭据可读',possible_telnet_service_tcp_23:'TCP/23 潜在明文管理入口',
+  route_change:'路由持续变化',snmp_uptime_reset:'设备或 SNMP 代理疑似重启',snmp_unreachable:'SNMP 持续失联',
+  sustained_latency:'持续高时延',sustained_jitter:'持续时延抖动',
   unexpected_service_open:'预期关闭的服务开放',expected_service_closed:'预期开放的服务关闭',sustained_high_utilization:'连续高利用率',observed:'地址表观测',unknown:'未知',ambiguous:'归属不唯一',
   first_or_previous_invalid_sample:'首次或前值无效',sample_gap:'采样间隔过长',query_failed:'查询失败',source_changed:'来源改变',
   non_increasing_time:'采样时间未递增',agent_restarted:'采集代理重启',counter_discontinuity:'计数器不连续',counter_reset_or_wrap:'计数器复位或回绕'};
 function named(value) {
+  if (String(value).startsWith('critical_service_closed_tcp_')) return '关键服务中断 · TCP/' + value.slice('critical_service_closed_tcp_'.length);
+  if (String(value).startsWith('ip_address_conflict_')) return '疑似地址冲突 · ' + value.slice('ip_address_conflict_'.length);
   if (String(value).startsWith('tcp_port_scan_')) return '入站 TCP 端口扫描线索';
   if (String(value).startsWith('unexpected_open_tcp_')) return `预期关闭的 TCP/${String(value).slice(20)} 开放`;
   if (String(value).startsWith('high_utilization_')) return `接口持续高利用率：${String(value).slice(17)}`;
@@ -40,6 +51,15 @@ const networkActions = {
   iperf: {button:'iperf-start', note:'iperf-availability', label:'真实 iperf3 测试', flag:'iperf3_enabled',
     help:'本地模式只展示预置样例结果；真实测试需要实验网连接和两端 SSH 配置。'},
 };
+const pendingNetworkActions = new Set();
+
+function setNetworkPending(name, pending) {
+  if (pending) pendingNetworkActions.add(name);
+  else pendingNetworkActions.delete(name);
+  const button = $(networkActions[name].button);
+  button.disabled = pending || Boolean(networkActionReason(name));
+  button.setAttribute('aria-busy',String(pending));
+}
 
 function networkActionReason(name) {
   const action = networkActions[name];
@@ -47,23 +67,30 @@ function networkActionReason(name) {
   if (!currentHealth.live_enabled || (action.flag && !currentHealth[action.flag])) {
     return `当前未启用${action.label}。${action.help}`;
   }
+  if (name === 'iperf' && currentHealth.iperf3_allowed_devices &&
+      new Set(currentHealth.iperf3_allowed_devices).size < 2) return '至少需要两台获准测速的主机。';
   return '';
 }
 
 function updateNetworkControls(health) {
   currentHealth = health;
   if (health?.iperf3_allowed_devices) {
+    let adjusted = false;
     for (const id of ['iperf-client','iperf-server']) {
       const select = $(id);
       for (const option of select.children) option.disabled = !health.iperf3_allowed_devices.includes(option.value);
       if (!health.iperf3_allowed_devices.includes(select.value)) {
+        adjusted = true;
         select.value = health.iperf3_allowed_devices[id === 'iperf-client' ? 0 : 1] || '';
       }
+    }
+    if (adjusted && $('iperf-client').value === $('iperf-server').value) {
+      $('iperf-server').value = health.iperf3_allowed_devices.find(id => id !== $('iperf-client').value) || '';
     }
   }
   for (const [name, action] of Object.entries(networkActions)) {
     const reason = networkActionReason(name);
-    $(action.button).disabled = Boolean(reason);
+    $(action.button).disabled = Boolean(reason) || pendingNetworkActions.has(name);
     $(action.button).setAttribute('title', reason);
     $(action.note).textContent = reason || `${action.label}已启用；${globalThis.NmsAuth?.local ? '本机管理授权已就绪。' : '操作前请填写管理令牌。'}`;
   }
@@ -121,9 +148,11 @@ function renderScanStatus(data) {
   const states = {starting:'启动中',running:'监听中',degraded:'采集有丢失或中断',stale:'心跳过期',stopped:'已停止',error:'监听失败'};
   const live = data.items.filter(item => item.data_source === 'live');
   const healthy = live.filter(item => item.effective_state === 'running');
-  $('scan-summary').textContent = !data.items.length
-    ? '尚未接入扫描监听，无法判断是否存在外部扫描。'
-    : `真实监听 ${healthy.length}/${live.length} 个在线且无近期已知采集缺口。${data.note}演示样例不代表现场观测。`;
+  const summary = !live.length ? '尚未接入扫描监听，无法判断是否存在外部扫描。'
+    : `真实监听 ${healthy.length}/${live.length} 个在线且无近期已知采集缺口。` +
+      (healthy.length < live.length ? '部分或全部监听异常，无法排除外部扫描。' : '');
+  $('scan-summary').textContent = summary + (data.note || '') +
+    (live.length < data.items.length ? '演示样例不代表现场观测。' : '');
   table('scan-sensors', ['监听点 / 来源','状态','覆盖地址','内部网段','阈值','最近心跳','最近 SYN','观测 / 丢失'], data.items.map(item => {
     const c = item.config || {}, counts = item.counters || {};
     return [`${item.device_id} · ${item.sensor_id} · ${named(item.data_source)}`,
@@ -179,7 +208,7 @@ function scanStatusLine(scan) {
   const healthy = liveSensors.filter(item => item.effective_state === 'running').length;
   return `真实监听 ${healthy}/${liveSensors.length} 个在线`;
 }
-function renderDashboard({health, overview, scan, devices, events, risks}) {
+function renderDashboard({health, overview, scan, devices, events, risks, unknownMachines}) {
   const status = $('dash-status');
   status.replaceChildren();
   const sources = [...new Set((devices || []).map(item => item.data_source).filter(Boolean))].map(named);
@@ -187,14 +216,14 @@ function renderDashboard({health, overview, scan, devices, events, risks}) {
   const mode = health ? (health.live_enabled ? '实时采集已启用' : '只读历史；实时采集未启用') : '运行状态读取失败';
   status.append(
     dashFact('采集模式', mode),
-    dashFact('最近采集', run ? `${localTime(run.started_at)} · ${named(run.state)}` : overview ? '尚无采集轮次' : '概览读取失败'),
+    dashFact('最近采集', run ? `第 ${run.run_id} 轮 · ${localTime(run.finished_at || run.started_at)} · ${named(run.state)}` : overview ? '尚无采集轮次' : '概览读取失败'),
     dashFact('被动监听', scanStatusLine(scan)),
     dashFact('数据来源', sources.length ? sources.join('、') : '未知'),
   );
 
   if (events === null) dashEmpty('dash-events', '告警读取失败，请刷新重试');
   else if (!events.length) {
-    dashEmpty('dash-events', '暂无已证实的故障');
+    dashEmpty('dash-events', '暂无已证实的故障' + (unknownMachines ? `，${unknownMachines} 台机器仍缺少有效观测` : ''));
     const count = overview?.counts.observation_events;
     if (count) {
       const link = document.createElement('a'); link.className = 'review-link'; link.href = '#fault/observations';
@@ -250,7 +279,7 @@ function scrollHint(root) {
 // A hidden subpage has zero width until the user opens it.
 const tableObserver = typeof ResizeObserver === 'function'
   ? new ResizeObserver(entries => entries.forEach(entry => scrollHint(entry.target))) : null;
-function table(id, headers, rows) {
+function table(id, headers, rows, note = '') {
   tableObserver?.observe($(id));
   const root = $(id); root.replaceChildren();
   if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = '暂无记录'; root.append(p); scrollHint(root); return; }
@@ -278,9 +307,13 @@ function table(id, headers, rows) {
     prev.disabled = page === 0; next.disabled = (page + 1) * size >= rows.length;
     info.textContent = `第 ${page * size + 1}–${Math.min((page + 1) * size, rows.length)} 条 · 共 ${rows.length} 条`;
     for (const [button, step] of [[prev,-1],[next,1]]) button.addEventListener('click', () => {
-      tablePages.set(id, page + step); table(id, headers, rows);
+      tablePages.set(id, page + step); table(id, headers, rows, note);
     });
     pager.append(prev,info,next); root.append(pager);
+  }
+  if (note) {
+    const hint = document.createElement('p'); hint.className = 'footer-note';
+    hint.textContent = note; root.append(hint);
   }
   scrollHint(root);
 }
@@ -296,6 +329,10 @@ function renderPolicy(data) {
   const scan = data.scan;
   const duration = seconds => seconds % 60 === 0 && seconds > 60 ? (seconds / 60) + ' 分钟' : seconds + ' 秒';
   const cards = [
+    ['关键服务中断', '在服务基线勾选“关键服务”并保存。单次检查明确拒绝连接才提示，超时保留原状态。重新开放并复查后解除。不会额外探测。'],
+    ['路由与地址', '连续两次完整路由表均出现相同变化，或两个逻辑节点的完整地址表连续两次记录同一实验地址时提醒。需排除维护变更和共享地址。'],
+    ['SNMP 持续失联与重启', '连续 3 次运行时间查询超时才提示失联。运行时间异常回退提示疑似重启，恢复连续递增后解除。不能据此认定整机断电。'],
+    ['持续高时延与抖动', '连续 3 轮往返时延 ≥100 ms 或连续 3 次相邻轮均值变化 ≥50 ms 时提醒。连续 2 次低于对应阈值后解除。无效回包打断计数。'],
     ['风险级别', data.risk_level_note || '所有线索固定为警告级；只表示需要核实，不代表已验证漏洞。'],
     ['被动扫描阈值', `${scan.source_note || ''}${duration(scan.fast_window_seconds)}内 ≥${scan.fast_port_threshold} 个 TCP 端口，或 ${duration(scan.slow_window_seconds)}内 ≥${scan.slow_port_threshold} 个端口且跨至少 ${scan.slow_active_minutes} 个分钟。连续正常监听且 ${duration(scan.quiet_seconds)}未再命中才解除。${scan.limitations || ''}`],
     ['主动端口检查', `协议 ${data.service_probe.protocols.join('、')}；超时 ${data.service_probe.timeout_s} 秒；先保存基线才能检查；每次检查写入 ${data.service_probe.writes_history.join('、')}。`],
@@ -326,29 +363,69 @@ function renderServiceChanges(result, failures) {
       serviceChangeLabel(x),
       `${serviceState(x.from_state)} → ${serviceState(x.to_state)}`, localTime(x.observed_at), badge(x.data_source)]), failures);
 }
+const requiredMarker = '[NMS:REQUIRED]';
+function requiresService(item) {
+  return Boolean(item?.allowed && item.note?.trim().split(/\s+/,1)[0] === requiredMarker);
+}
+function baselineNote(item) {
+  return requiresService(item) ? item.note.trim().slice(requiredMarker.length).trim() : item?.note || '';
+}
 function syncBaselineForm() {
   const deviceId = $('baseline-device').value;
   const port = Number($('baseline-port').value);
   const saved = cachedBaselines.find(item => item.device_id === deviceId && item.port === port);
   $('baseline-allowed').value = saved ? String(Boolean(saved.allowed)) : 'false';
-  $('baseline-note').value = saved?.note || '';
+  $('baseline-note').value = baselineNote(saved);
+  if ($('baseline-required')) $('baseline-required').checked = requiresService(saved);
   $('baseline-current').textContent = saved
-    ? `已载入 ${deviceId}:${port} 的基线：预期${saved.allowed ? '开放' : '关闭'}。`
-    : `${deviceId}:${port || '未选端口'} 尚无已保存基线；请核对预期状态后保存。`;
+    ? `已载入 ${deviceId}:${port} 的基线。${requiresService(saved) ? '关键服务，明确拒绝连接时提醒。' : saved.allowed ? '允许开放，关闭时不告警。' : '预期关闭。'}`
+    : baselineCatalogComplete
+      ? `${deviceId}:${port || '未选端口'} 尚无已保存基线；请核对预期状态后保存。`
+      : '当前列表不完整，未能核对所选端口的基线。保存前请先核实已有配置。';
 }
 function renderResource(result, name, id, headers, rows, failures) {
   if (result.status === 'rejected') {
+    if (configFilters.has(id)) configFilters.get(id).bar.hidden = true;
     failures.push(name);
     failed(id, result.reason);
     return {items:[]};
   }
-  table(id, headers, rows(result.value.items));
-  if (result.value.total > result.value.items.length) {
-    const note = document.createElement('p'); note.className = 'footer-note';
-    note.textContent = `本次载入 ${result.value.items.length} / ${result.value.total} 条；完整记录可通过分页 API 查询。`;
-    $(id).append(note);
-  }
+  const {items, total} = result.value;
+  const note = total > items.length ? `本次载入 ${items.length} / ${total} 条；完整记录可通过分页 API 查询。` : '';
+  if (['interfaces','routes','interface-addresses','network-discoveries'].includes(id))
+    renderConfigTable(id, headers, rows, items, note);
+  else table(id, headers, rows(items), note);
   return result.value;
+}
+
+// Scope each tab locally. Performance selectors still need the complete interface list.
+const configFilters = new Map();
+function renderConfigTable(id, headers, rows, items, note) {
+  let filter = configFilters.get(id);
+  if (!filter) {
+    const bar = document.createElement('div'), label = document.createElement('label');
+    const select = document.createElement('select'), count = document.createElement('span');
+    bar.className = 'config-filter';
+    label.textContent = '设备';
+    count.setAttribute('role','status');
+    label.append(select); bar.append(label, count);
+    $(id).before(bar);
+    filter = {bar, select, count};
+    select.addEventListener('change', () => { tablePages.set(id,0); filter.render(); });
+    configFilters.set(id, filter);
+  }
+  const devices = [...new Set(items.map(x => x.device_id).filter(Boolean))].sort();
+  const previous = filter.select.value;
+  setOptions(filter.select, ['',...devices].map(value => ({value})), previous, x => deviceName(x.value) || '所有设备');
+  if (previous !== filter.select.value) tablePages.set(id,0);
+  filter.bar.hidden = devices.length < 2;
+  filter.render = () => {
+    const selected = filter.select.value;
+    const subset = selected ? items.filter(x => x.device_id === selected) : items;
+    filter.count.textContent = `显示 ${subset.length} / ${items.length} 条已载入记录`;
+    table(id, headers, rows(subset), note);
+  };
+  filter.render();
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -482,7 +559,7 @@ function renderLineChart(containerId, samples, series) {
   const left = series[0].unit === 'bit/s' ? 98 : 75, right = 14, top = 15, bottom = 35;
   const plotWidth = width - left - right, plotHeight = height - top - bottom;
   const maxValue = Math.max(...valid.flatMap(point => point.values).filter(value => value !== null));
-  const scaleMax = maxValue > 0 ? maxValue * 1.08 : 1;
+  const scaleMax = maxValue > 0 ? Math.min(series[0].field === 'loss_pct' ? 100 : Infinity, maxValue * 1.08) : 1;
   const firstTime = valid[0].time, lastTime = valid[valid.length - 1].time;
   const timeSpan = lastTime - firstTime;
   const xAt = time => left + plotWidth * (timeSpan ? (time - firstTime) / timeSpan : .5);
@@ -685,6 +762,8 @@ function createTrend(prefix) {
         notes.push(`本段时延 ${counts[0]} 条，丢包率 ${counts[1]} 条`);
       } else notes.push(`本段有效 ${current.count} 条`);
       if (current.end < Date.parse(samples[loaded - 1].sampled_at)) notes.push('最新样本无效，图中为历史值');
+      else if (!applied && Date.now() - current.end > trendGapMs && current.samples.at(-1).data_source === 'live')
+        notes.push('最新有效观测已超过 5 分钟，图中为历史值');
       if (current.count === 1) notes.push('仅有一个有效点');
       notes.push('来源 ' + sourceSummary(current.samples));
     } else notes.push(loaded ? '没有有效样本，请展开明细查看原因' : '没有采样记录，请调整时段或监测对象');
@@ -813,6 +892,12 @@ async function loadFaultHistory(deviceId, allDiagnostics) {
       const link = alertLink('events', item.event_id);
       link.setAttribute('aria-label', `查看${label} #${item.event_id} 详情`);
       actions.append(link, acknowledge);
+      if (globalThis.NmsAnalytics?.openEvent && item.first_seen) {
+        const replay = document.createElement('button');
+        replay.type = 'button'; replay.className = 'secondary'; replay.textContent = '回放';
+        replay.addEventListener('click', () => window.NmsAnalytics.openEvent(item));
+        actions.append(replay);
+      }
       const ids = item.evidence_sample_ids || [];
       const count = item.evidence_count ?? ids.length;
       const preview = count ? `共 ${count} 条；编号 ${ids.slice(0, 3).join('、')}${count > 3 ? '…' : ''}` : '暂无关联样本';
@@ -862,14 +947,22 @@ async function loadFaultHistory(deviceId, allDiagnostics) {
     const devices = diagnosticResult.value.items.filter(item => !deviceId || item.device_id === deviceId);
     const sampled = devices.filter(device => device.findings?.length);
     const noSample = devices.filter(device => !device.findings?.length);
-    // Only devices with a diagnostic sample get rows; the rest collapse into one
-    // line so a mostly-unsampled network does not bury the real findings.
+    // Each finding has its own time. A fresh ping cannot make a stale interface current.
+    const findings = sampled.flatMap(device => device.findings.map(item => ({device, item})));
+    const priority = x => x.item.alarm_state === 'confirmed' ? 0 : x.item.alarm_state === 'observation' ? 1 : 2;
+    findings.sort((a,b) => priority(a) - priority(b));
     table('diagnostics', ['对象', '观测时效', '诊断', '依据', '建议', '来源'],
-      sampled.flatMap(device => device.findings.map(item => [
-        device.device_id, device.stale ? '历史样本（超过 5 分钟）' : localTime(device.sampled_at),
-        item.summary, [item.ping_sample_id && `连通性样本 #${item.ping_sample_id}`, item.interface_id && `接口 ${item.interface_id}`,
-          item.related_down_interfaces?.length && `关联异常接口 ${item.related_down_interfaces.join('、')}`].filter(Boolean).join('；') || '见最近观测', item.next_steps.join('；'), badge(item.data_source)
-      ])));
+      findings.map(({device, item}) => {
+        const when = item.sampled_at || device.sampled_at;
+        const historical = item.sampled_at ? Date.now() - Date.parse(item.sampled_at) > trendGapMs : device.stale;
+        const related = (item.related_down_interfaces || []).map(x =>
+          typeof x === 'string' ? x : x.interface_id && x.interface_id + (x.address_id ? `（地址记录 #${x.address_id}）` : '')).filter(Boolean);
+        const level = {confirmed:'已核实 · ', observation:'待核实 · '}[item.alarm_state] || '';
+        return [device.device_id, (historical ? '历史样本（超过 5 分钟） ' : '') + localTime(when),
+          level + item.summary, [item.ping_sample_id && `连通性样本 #${item.ping_sample_id}`, item.interface_id && `接口 ${item.interface_id}`,
+            related.length && `关联异常接口 ${related.join('、')}`].filter(Boolean).join('；') || '见最近观测',
+          item.next_steps.join('；'), badge(item.data_source)];
+      }));
     $('diagnostics-no-sample').hidden = !noSample.length;
     $('diagnostics-no-sample-summary').textContent = noSample.length ? `其余 ${noSample.length} 台未取得诊断样本（执行一轮采集后查看）` : '';
     $('diagnostics-no-sample-list').textContent = noSample.map(device => device.device_id).join('、');
@@ -896,10 +989,30 @@ function setOptions(select, entries, selectedValue, labelFor) {
   else if (entries.length) select.value = String(entries[0].value);
 }
 
+function describeSnapshotFields(change, side) {
+  const snapshot = change[side];
+  if (snapshot == null) return '—';
+  const labels = {description:'描述', admin_status:'管理状态', oper_status:'运行状态',
+    reference_speed_bps:'参考速率', destination:'目的地址', mask:'掩码', next_hop:'下一跳',
+    interface_id:'接口', address:'地址', network:'子网'};
+  const fields = new Set([...Object.keys(change.before || {}), ...Object.keys(change.after || {})]);
+  const parts = [];
+  for (const field of fields) {
+    if (change.change === 'changed' && change.before?.[field] === change.after?.[field]) continue;
+    const value = snapshot[field];
+    const display = !Object.hasOwn(snapshot, field) ? '未记录' :
+      field === 'reference_speed_bps' ? formatRate(value) :
+      ['admin_status','oper_status'].includes(field) ? named(value) : show(value);
+    parts.push(`${labels[field] || field} ${display}`);
+  }
+  return parts.join(' · ') || '—';
+}
+
 function updateSnapshotDiffControls() {
   const beforeSelect = $('config-diff-before');
   const afterSelect = $('config-diff-after');
-  const entries = cachedSnapshots.slice().sort((a, b) => a.snapshot_id - b.snapshot_id).map(item => ({
+  const entries = cachedSnapshots.slice().sort((a, b) =>
+    Date.parse(a.sampled_at)-Date.parse(b.sampled_at) || a.snapshot_id - b.snapshot_id).map(item => ({
     value: item.snapshot_id,
     label: `#${item.snapshot_id} · ${localTime(item.sampled_at)} · ${named(item.data_source)}`
   }));
@@ -912,7 +1025,7 @@ function updateSnapshotDiffControls() {
     afterSelect.value = String(entries[entries.length - 1].value);
   }
 
-  const hasPair = entries.length > 1 && beforeSelect.value !== afterSelect.value;
+  const hasPair = entries.length > 1 && beforeSelect.selectedIndex < afterSelect.selectedIndex;
   beforeSelect.disabled = entries.length < 2;
   afterSelect.disabled = entries.length < 2;
   $('config-diff-submit').disabled = !hasPair;
@@ -922,12 +1035,13 @@ function updateSnapshotDiffControls() {
     ? '当前没有可比较的配置快照。'
     : entries.length < 2
       ? '此设备只有一个配置快照；需要两个不同快照才能比较。'
-      : hasPair ? '选择同一设备的两个不同快照后可查看接口与路由的新增、删除和变化。'
-        : '请选择两个不同的快照。';
+      : hasPair ? '比较同一设备的接口、路由和 IP 地址变化。缺少完整采样的项目会单独标明。'
+        : '请按时间先后选择两个不同的快照。';
 }
 
 async function loadSnapshotChoices(deviceId) {
   const requestId = ++snapshotRequestId;
+  ++diffRequestId;
   cachedSnapshots = [];
   snapshotLoadError = '';
   $('config-diff-before').disabled = true;
@@ -979,19 +1093,22 @@ async function refresh(background = false) {
     const ordinaryNotice = liveEnabled
       ? '实时采集已启用。请结合每条记录的来源、时间和查询状态判断结果。'
       : '当前仅显示课程文档候选对象和已有历史。启用实时采集后才会出现新的网络样本。';
+    const unknownMachines = topologyResult.status === 'fulfilled' ? topologyResult.value.machine_graph?.counts?.unknown : null;
     if (overviewResult.status === 'fulfilled') {
       const counts = overviewResult.value.counts;
       $('count-devices').textContent = counts.machines ?? counts.devices;
       $('count-interfaces').textContent = counts.interfaces;
       const alarms = counts.confirmed_alarms;
       $('count-events').textContent = alarms ?? '—';
-      $('alarm-status').textContent = alarms === 0 ? '无告警' : alarms ? '查看故障 ↗' : '';
-      $('alarm-status').className = 'metric-status' + (alarms ? ' issue' : '');
+      const incomplete = !liveEnabled || topologyResult.status !== 'fulfilled' || unknownMachines > 0;
+      $('alarm-status').textContent = alarms === 0 ? (incomplete ? '观测不完整' : '无告警') : alarms ? '查看故障 ↗' : '';
+      $('alarm-status').className = 'metric-status' + (alarms ? ' issue' : incomplete ? ' incomplete' : '');
       $('alarm-note').textContent = counts.observation_events ? counts.observation_events+' 条观察记录单列' : '仅计入已证实的问题';
       $('count-risks').textContent = counts.unresolved_risks ?? '—';
       const defaults = counts.default_snmp_risks ?? 0, scans = counts.scan_observations ?? 0;
-      const other = (counts.unresolved_risks ?? 0) - defaults - scans;
-      $('risk-summary').textContent = [defaults && defaults+' 条配置风险',scans && scans+' 条探测',other>0 && other+' 条待核实'].filter(Boolean).join(' · ') || '无未解除记录';
+      const samples = counts.sample_unresolved_risks ?? 0;
+      const other = (counts.unresolved_risks ?? 0) - defaults - scans - samples;
+      $('risk-summary').textContent = [defaults && defaults+' 条配置风险',scans && scans+' 条探测',other>0 && other+' 条待核实',samples && samples+' 条演示'].filter(Boolean).join(' · ') || '无未解除记录';
       $('risk-groups').replaceChildren();
       for (const [title,comment] of [
         ['默认 SNMP 配置 · '+defaults,defaults ? 'DEV 曾用默认配置成功读取管理信息。未验证其他网络的可访问性。' : '暂无未解除的真实默认配置记录。'],
@@ -999,7 +1116,8 @@ async function refresh(background = false) {
         ['其他待核实 · '+Math.max(0,other),'结合服务基线、接口用途与采样时间复核。以上均为全局未解除条数，独立于下方筛选。']
       ]) { const block = document.createElement('div'), titleEl = document.createElement('strong'), note = document.createElement('p');
         titleEl.textContent=title; note.textContent=comment; block.append(titleEl,note); $('risk-groups').append(block); }
-      $('risk-count-note').textContent = `共 ${counts.unresolved_risks ?? '未知'} 条未解除记录，其中 ${counts.open_risks} 条待查看。`;
+      $('risk-count-note').textContent = `共 ${counts.unresolved_risks ?? '未知'} 条未解除记录，其中 ${counts.open_risks} 条待查看。` +
+        (samples ? `包含 ${samples} 条演示记录，未计入上方实网分类。` : '');
       const run = overviewResult.value.latest_collector_run;
       $('latest-collection').textContent = run
         ? '第 '+run.run_id+' 轮 · '+named(run.state)+' · '+localTime(run.finished_at||run.started_at)
@@ -1012,8 +1130,9 @@ async function refresh(background = false) {
     }
     const devices = renderResource(devicesResult, '设备', 'devices', ['机器', '登记标识', '地址', '管理角色', '身份', '来源'],
       items => items.map(x => [x.node_label || x.device_id, x.device_id, x.address, named(x.role), named(x.identity_status), badge(x.data_source)]), failures);
-    setOptions($('risk-filter-device'), [{value:'',label:'全部设备'}, ...devices.items.map(item => ({
-      value:item.device_id, label:`${item.device_id} · ${item.address}`}))], riskFilters.device_id, item => item.label);
+    deviceNames = new Map(devices.items.map(x => [x.device_id, x.node_id]));
+    if (devicesResult.status === 'fulfilled') setOptions($('risk-filter-device'), [{value:'',label:'全部设备'}, ...devices.items.map(item => ({
+      value:item.device_id, label:`${deviceName(item.device_id)} · ${item.address}`}))], $('risk-filter-device').value, item => item.label);
     if (topologyResult.status === 'fulfilled') {
       renderTopology(topologyResult.value);
     } else {
@@ -1027,7 +1146,7 @@ async function refresh(background = false) {
       health: healthResult.status === 'fulfilled' ? healthResult.value : null,
       overview: overviewResult.status === 'fulfilled' ? overviewResult.value : null,
       scan: scanStatusResult.status === 'fulfilled' ? scanStatusResult.value : null,
-      devices: devices.items,
+      devices: devices.items, unknownMachines,
       events: overviewResult.status === 'fulfilled' ? overviewResult.value.recent_alarms ?? null : null,
       risks: overviewResult.status === 'fulfilled' ? overviewResult.value.recent_unresolved_risks ?? null : null,
     });
@@ -1036,7 +1155,7 @@ async function refresh(background = false) {
       policyResult, runsResult, snapshotsResult, tasksResult, addressesResult, discoveriesResult,
       scanWindowsResult, recentRates] = await Promise.allSettled([
       api('/interfaces?limit=500'), api('/routes?limit=500'),
-      api('/service-baselines'), api('/service-checks?limit=30'), api('/security/service-changes?limit=30'),
+      api('/service-baselines?limit=500'), api('/service-checks?limit=30'), api('/security/service-changes?limit=30'),
       api('/risks' + riskQuery()), api('/security/policy'),
       api('/collector-runs?limit=10'), api('/config-snapshots?limit=10'), api('/tasks?limit=10'),
       api('/interface-addresses?latest=true&limit=500'), api('/network-discoveries?latest=true&limit=500'),
@@ -1056,7 +1175,7 @@ async function refresh(background = false) {
       items => items.map(x => [x.interface_id, x.address, x.mask, x.network, localTime(x.sampled_at), badge(x.data_source)]), failures);
     renderResource(discoveriesResult, '地址发现', 'network-discoveries', ['对象', 'sysName', '地址表状态', '采样时间', '说明', '来源'],
       items => items.map(x => [x.device_id, x.sys_name, badge(x.query_status), localTime(x.sampled_at),
-        x.issues.join('；') || '地址表完整读取', badge(x.data_source)]), failures);
+        x.issues.join('；') || (x.query_status === 'ok' ? '地址表完整读取' : '地址表未完整读取'), badge(x.data_source)]), failures);
     renderResource(tasksResult, '任务', 'tasks', ['任务', '端点', '状态', '接收速率', '完成时间', '错误', '来源', '操作'], items => items.map(x => {
       let action = '—';
       const canCancel = x.type === 'iperf3' && ['pending', 'running'].includes(x.task_state);
@@ -1104,15 +1223,19 @@ async function refresh(background = false) {
             $('security-result').textContent = `删除基线失败：${error.message}`;
           }
         });
-        return [x.device_id, x.port, x.protocol || 'tcp', x.allowed ? '是' : '否', x.note, badge(x.data_source), remove];
+        return [x.device_id, x.port, x.protocol || 'tcp', requiresService(x) ? '必须在线' : x.allowed ? '是' : '否',
+          baselineNote(x), badge(x.data_source), remove];
       }), failures);
     if (baselinesResult.status === 'fulfilled') {
       cachedBaselines = baselinesResult.value.items;
+      baselineCatalogComplete = !(baselinesResult.value.total > cachedBaselines.length);
       if (!baselineInitialized) {
         syncBaselineForm();
         baselineInitialized = true;
       }
     } else {
+      cachedBaselines = [];
+      baselineCatalogComplete = false;
       $('baseline-current').textContent = '基线读取失败；保存前请核对当前表单。';
     }
     renderResource(checksResult, '端口检查', 'service-checks', ['设备', '端口', '观测时间', '状态', '结果说明', '来源'], items => items.map(x => {
@@ -1142,7 +1265,8 @@ async function refresh(background = false) {
     renderResource(risksResult, '风险', 'risks', ['编号', '设备', '规则', '类别', '状态', '最近', '证据摘要', '来源', '详情'],
       items => items.map(x => [x.risk_id, x.device_id, named(x.rule_id),
         x.data_source === 'sample' ? '演示' : x.rule_id.startsWith('tcp_port_scan_') ? '探测记录' :
-          x.rule_id === 'snmp_common_default_read_access' && x.evidence?.common_default_credential ? '配置风险' : '待核实',
+          x.rule_id === 'snmp_common_default_read_access' && x.evidence?.common_default_credential ? '配置风险' :
+          /^(critical_service_closed_tcp_|ip_address_conflict_|route_change$|snmp_uptime_reset$|snmp_unreachable$|sustained_latency$|sustained_jitter$)/.test(x.rule_id) ? '独立告警' : '待核实',
         badge(x.state), localTime(x.last_seen), alertSummary(riskSummary(x)), badge(x.data_source),
         alertLink('risks', x.risk_id)]), failures);
     const activeFilters = [
@@ -1154,27 +1278,46 @@ async function refresh(background = false) {
     $('risk-filter-note').textContent = activeFilters.length
       ? `当前筛选：${activeFilters.join('；')}。确认只表示已查看线索。`
       : '默认显示最近记录；可按状态、设备与时间窗筛选。进入详情可查看证据摘要和状态时间线。';
-    renderResource(runsResult, '采集记录', 'runs', ['开始', '完成', '状态', '详情'], items => items.map(x => [localTime(x.started_at), localTime(x.finished_at),
-      badge(x.state), x.details.map(y => `${y.device_id || '系统'}: ${named(y.status)}`).join('；')]), failures);
-    const snapshots = renderResource(snapshotsResult, '配置快照', 'snapshots', ['编号', '对象', '时间', '接口数', '路由数', '来源'],
+    renderResource(runsResult, '采集记录', 'runs', ['轮次', '开始', '完成', '用时', '状态', '结果'], items => items.map(x => {
+      const seconds = (Date.parse(x.finished_at) - Date.parse(x.started_at))/1000;
+      const issues = x.details.filter(item => item.status !== 'ok');
+      const totals = x.details.length ? `${x.details.length-issues.length} / ${x.details.length} 项正常` : '暂无分项结果';
+      const details = document.createElement('details'), summary = document.createElement('summary');
+      details.id = 'run-details-' + x.run_id;
+      if ($(details.id)?.open) details.open = true;
+      summary.textContent = totals + (issues.length ? ` · ${issues.length} 项需核对` : '');
+      details.append(summary);
+      for (const item of [...issues,...x.details.filter(item => item.status === 'ok')]) {
+        const line = document.createElement('div');
+        line.textContent = [deviceName(item.device_id) || '系统', named(item.status), item.reason,
+          ...(item.problems || [])].filter(Boolean).join(' · ');
+        details.append(line);
+      }
+      return ['#'+x.run_id, localTime(x.started_at), x.finished_at ? localTime(x.finished_at) : '尚未结束',
+        Number.isFinite(seconds) && seconds >= 0 ? seconds+' 秒' : '—', badge(x.state), x.details.length ? details : totals];
+    }), failures);
+    const snapshots = renderResource(snapshotsResult, '配置快照', 'snapshots', ['编号', '对象', '时间', '接口数', '路由数', '地址数', '来源'],
       items => items.map(x => [x.snapshot_id, x.device_id,
-        localTime(x.sampled_at), Object.keys(x.content.interfaces).length, Object.keys(x.content.routes).length, badge(x.data_source)]), failures);
+        localTime(x.sampled_at), ...['interfaces','routes','addresses'].map(k => x.content[k] == null ? '未完整采样' : Object.keys(x.content[k]).length),
+        badge(x.data_source)]), failures);
     const deviceSelect = $('config-diff-device');
     const previousDevice = deviceSelect.value;
     const snapshotDeviceIds = new Set(snapshots.items.map(item => item.device_id));
     const configDevices = devices.items.filter(x =>
-      x.role === 'router-candidate' || snapshotDeviceIds.has(x.device_id));
+      x.role === 'router-candidate' || (x.role === 'test-host' && interfaces.items.some(i => i.device_id === x.device_id))
+        || snapshotDeviceIds.has(x.device_id));
     const preferredDevice = previousDevice ||
       configDevices.find(device => snapshots.items.some(item => item.device_id === device.device_id))?.device_id ||
       configDevices[0]?.device_id || '';
     setOptions(deviceSelect, configDevices.map(item => ({value: item.device_id,
-      label: `${item.device_id} · ${item.address}`})), preferredDevice, item => item.label);
-    const snapshotsReady = !background || !cachedSnapshots.length ? loadSnapshotChoices(deviceSelect.value) : null;
+      label: `${deviceName(item.device_id)} · ${item.address}`})), preferredDevice, item => item.label);
+    const snapshotsReady = !background || !cachedSnapshots.length || deviceSelect.value !== previousDevice
+      ? loadSnapshotChoices(deviceSelect.value) : null;
     if (!isCurrent()) return;
     const faultSelect = $('fault-device');
     const previousFaultDevice = faultSelect.value;
     const faultOptions = [{value:'',label:'所有设备'}, ...devices.items.map(item => ({
-      value:item.device_id, label:`${item.device_id} · ${item.address}`}))];
+      value:item.device_id, label:`${deviceName(item.device_id)} · ${item.address}`}))];
     setOptions(faultSelect, faultOptions, previousFaultDevice, item => item.label);
     const allDiagnostics = api('/diagnostics');
     const faultsReady = loadFaultHistory(faultSelect.value, allDiagnostics);
@@ -1183,7 +1326,7 @@ async function refresh(background = false) {
       const pingSelect = $('ping-trend-device');
       const pingDevices = pingTargets(devices.items, diagnostics?.items, pingSelect.children);
       setOptions(pingSelect, pingDevices.map(item => ({value:item.device_id,
-        label:`${item.device_id} · ${item.address}`})), pingSelect.value || pingDevices[0]?.device_id, item => item.label);
+        label:`${deviceName(item.device_id)} · ${item.address}`})), pingSelect.value || pingDevices[0]?.device_id, item => item.label);
       return loadPingTrend(pingSelect.value);
     });
     const metricSelect = $('metric-trend-interface');
@@ -1216,9 +1359,18 @@ async function refresh(background = false) {
 }
 
 $('config-diff-device').addEventListener('change', event => loadSnapshotChoices(event.target.value));
-$('fault-device').addEventListener('change', event => loadFaultHistory(event.target.value));
-$('config-diff-before').addEventListener('change', updateSnapshotDiffControls);
-$('config-diff-after').addEventListener('change', updateSnapshotDiffControls);
+$('fault-device').addEventListener('change', event => {
+  for (const id of ['events','event-observations','event-history','ping','diagnostics']) tablePages.set(id,0);
+  return loadFaultHistory(event.target.value);
+});
+function invalidateDiff() {
+  ++diffRequestId;
+  $('config-diff-summary').textContent = '';
+  $('config-diff-changes').replaceChildren();
+  updateSnapshotDiffControls();
+}
+$('config-diff-before').addEventListener('change', invalidateDiff);
+$('config-diff-after').addEventListener('change', invalidateDiff);
 $('config-diff-form').addEventListener('submit', async event => {
   event.preventDefault();
   const beforeId = $('config-diff-before').value;
@@ -1227,27 +1379,33 @@ $('config-diff-form').addEventListener('submit', async event => {
     $('config-diff-note').textContent = '请选择两个不同的快照。';
     return;
   }
+  if ($('config-diff-submit').disabled) return;
+  const requestId = ++diffRequestId;
+  const isCurrent = () => requestId === diffRequestId && $('config-diff-before').value === beforeId && $('config-diff-after').value === afterId;
   $('config-diff-submit').disabled = true;
   $('config-diff-summary').textContent = '正在比较配置快照…';
   $('config-diff-changes').replaceChildren();
   try {
     const params = new URLSearchParams({before_id: beforeId, after_id: afterId});
     const result = await api('/config-diff?' + params);
+    if (!isCurrent()) return;
+    const sections = {interfaces:'接口',routes:'路由',addresses:'IP/掩码'};
     $('config-diff-summary').textContent = result.changes.length
       ? `${result.device_id}：快照 #${result.before_id} → #${result.after_id}，${result.changes.length} 处变化；来源 ${named(result.data_source)}。`
-      : `${result.device_id}：快照 #${result.before_id} → #${result.after_id}，没有配置变化；来源 ${named(result.data_source)}。`;
-    if (result.incomplete_sections?.length) $('config-diff-summary').textContent += ` 未完整采样的部分（${result.incomplete_sections.join('、')}）未比较。`;
+      : `${result.device_id}：快照 #${result.before_id} → #${result.after_id}，已比较项目未发现变化；来源 ${named(result.data_source)}。`;
+    if (result.incomplete_sections?.length) $('config-diff-summary').textContent += ` 未完整采样的部分（${result.incomplete_sections.map(k => sections[k] || k).join('、')}）未比较。`;
+    tablePages.set('config-diff-changes', 0);
     table('config-diff-changes', ['类别', '标识', '变化', '变更前', '变更后'], result.changes.map(item => [
-      {interfaces:'接口',routes:'路由',addresses:'IP/掩码'}[item.kind] || item.kind, item.id,
+      sections[item.kind] || item.kind, item.id,
       {added: '新增', removed: '删除', changed: '变化'}[item.change] || item.change,
-      item.before === null ? '—' : JSON.stringify(item.before),
-      item.after === null ? '—' : JSON.stringify(item.after)
+      describeSnapshotFields(item,'before'), describeSnapshotFields(item,'after')
     ]));
   } catch (error) {
+    if (!isCurrent()) return;
     $('config-diff-summary').textContent = `比较失败：${error.message}`;
     table('config-diff-changes', [], []);
   } finally {
-    updateSnapshotDiffControls();
+    if (isCurrent()) updateSnapshotDiffControls();
   }
 });
 
@@ -1336,6 +1494,9 @@ function renderWriteLimits(config) {
     const enabledInput = document.createElement('input');
     enabledInput.type = 'checkbox'; enabledInput.checked = scope.enabled !== false;
     enabledCell.append(enabledInput);
+    limitInput.setAttribute('aria-label', scope.label + ' 每窗口次数');
+    windowInput.setAttribute('aria-label', scope.label + ' 窗口秒数');
+    enabledInput.setAttribute('aria-label', scope.label + ' 启用');
     writeLimitInputs[scope.scope] = {limit:limitInput, window_s:windowInput, enabled:enabledInput};
     [name, note, limit, windowCell, enabledCell].forEach(cell => row.append(cell));
     body.append(row);
@@ -1393,7 +1554,15 @@ async function loadWriteLimits(isCurrent) {
 
 $('save-write-limits').addEventListener('click', async () => {
   if (savingLimits || !writeLimitConfig) return;
-  const payload = JSON.stringify(readWriteLimitInputs());
+  const draft = readWriteLimitInputs();
+  for (const scope of writeLimitConfig.scopes) {
+    const {limit, window_s} = draft.scopes[scope.scope];
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000 || !Number.isInteger(window_s) || window_s < 1 || window_s > 3600) {
+      $('write-limit-note').textContent = `${scope.label} 未保存。每窗口次数应为 1–1000 的整数，窗口长度应为 1–3600 秒的整数。`;
+      return;
+    }
+  }
+  const payload = JSON.stringify(draft);
   savingLimits = true;
   ++limitRevision;
   $('save-write-limits').disabled = true;
@@ -1432,20 +1601,27 @@ $('reset-write-limits').addEventListener('click', () => {
 });
 
 $('collect').addEventListener('click', async () => {
+  if (pendingNetworkActions.has('collect')) return;
   const reason = networkActionReason('collect');
   if (reason) { $('operation-result').textContent = reason; return; }
-  $('collect').disabled = true; $('operation-result').textContent = '正在采集…';
+  setNetworkPending('collect', true); $('operation-result').textContent = '正在采集…';
   try {
     const result = await api('/collect', {method:'POST', headers:{'Content-Type':'application/json',
       'X-Admin-Token':$('admin-token').value}, body:'{}'});
     $('operation-result').textContent = `采集 #${result.run_id}：${named(result.state)}`; await refresh();
   } catch (error) { $('operation-result').textContent = `采集失败：${error.message}`; }
-  finally { $('collect').disabled = Boolean(networkActionReason('collect')); }
+  finally { setNetworkPending('collect', false); }
 });
 $('iperf-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (pendingNetworkActions.has('iperf')) return;
   const reason = networkActionReason('iperf');
   if (reason) { $('iperf-result').textContent = reason; return; }
+  if (!$('iperf-client').value || !$('iperf-server').value || $('iperf-client').value === $('iperf-server').value) {
+    $('iperf-result').textContent = '请选择两台不同的主机作为客户端和服务端。';
+    return;
+  }
+  setNetworkPending('iperf', true);
   $('iperf-result').textContent = '正在创建任务…';
   try {
     const task = await api('/tasks/iperf3', {method:'POST', headers:{'Content-Type':'application/json',
@@ -1453,19 +1629,30 @@ $('iperf-form').addEventListener('submit', async event => {
         server_device_id:$('iperf-server').value,duration_s:2,target_bps:10000000})});
     $('iperf-result').textContent = `任务 ${task.task_id}：${named(task.task_state)}。启用自动刷新时会更新结果，也可点击“刷新数据”。`; await refresh();
   } catch (error) { $('iperf-result').textContent = `任务创建失败：${error.message}`; }
+  finally { setNetworkPending('iperf', false); }
 });
 $('baseline-form').addEventListener('submit', async event => {
   event.preventDefault(); $('security-result').textContent = '正在保存基线…';
   try {
+    const required = $('baseline-required')?.checked;
+    const text = $('baseline-note').value.trim();
+    if (text.startsWith(requiredMarker)) throw Error('说明开头不能使用保留标识，请使用关键服务复选框。');
+    const note = required ? (requiredMarker + ' ' + text).trim() : text;
+    if (note.length > 200) throw Error('说明过长。关键服务的说明最多 185 个字符。');
     await api('/service-baselines', {method:'POST', headers:{'Content-Type':'application/json',
       'X-Admin-Token':$('admin-token').value}, body:JSON.stringify({device_id:$('baseline-device').value,
-        port:Number($('baseline-port').value),allowed:$('baseline-allowed').value === 'true',
-        note:$('baseline-note').value.trim()})});
+        port:Number($('baseline-port').value),allowed:Boolean(required || $('baseline-allowed').value === 'true'), note})});
     baselineInitialized = false;
     $('security-result').textContent = '基线已保存。'; await refresh();
   } catch (error) { $('security-result').textContent = `保存失败：${error.message}`; }
 });
 $('baseline-device').addEventListener('change', syncBaselineForm);
+$('baseline-required')?.addEventListener('change', () => {
+  if ($('baseline-required').checked) $('baseline-allowed').value = 'true';
+});
+$('baseline-allowed').addEventListener('change', () => {
+  if ($('baseline-allowed').value === 'false' && $('baseline-required')) $('baseline-required').checked = false;
+});
 $('risk-filter-apply').addEventListener('click', () => {
   const toIso = value => value ? new Date(value + '+08:00').toISOString() : '';
   const from = $('risk-filter-from').value, to = $('risk-filter-to').value;
@@ -1477,27 +1664,36 @@ $('risk-filter-apply').addEventListener('click', () => {
   }
   riskFilters = {state:$('risk-filter-state').value, device_id:$('risk-filter-device').value,
     from:toIso(from), to:toIso(to)};
+  tablePages.set('risks', 0);
   return refresh();
 });
 $('risk-filter-reset').addEventListener('click', () => {
   $('risk-filter-state').value = ''; $('risk-filter-device').value = '';
   $('risk-filter-from').value = ''; $('risk-filter-to').value = '';
   riskFilters = {state:'', device_id:'', from:'', to:''};
+  tablePages.set('risks', 0);
   refresh();
 });
 $('baseline-port').addEventListener('change', syncBaselineForm);
 $('probe-service').addEventListener('click', async () => {
+  if (pendingNetworkActions.has('probe')) return;
   const reason = networkActionReason('probe');
   if (reason) { $('security-result').textContent = reason; return; }
+  const device = $('baseline-device').value, port = Number($('baseline-port').value);
+  if (baselineCatalogComplete && !cachedBaselines.some(item => item.device_id === device && item.port === port)) {
+    $('security-result').textContent = '请先核对并保存所选设备和端口的服务基线。';
+    return;
+  }
+  setNetworkPending('probe', true);
   $('security-result').textContent = '正在检查指定端口…';
   try {
     const result = await api('/security/probe', {method:'POST', headers:{'Content-Type':'application/json',
-      'X-Admin-Token':$('admin-token').value}, body:JSON.stringify({device_id:$('baseline-device').value,
-        port:Number($('baseline-port').value)})});
+      'X-Admin-Token':$('admin-token').value}, body:JSON.stringify({device_id:device, port})});
     const stateLabels = {open:'开放',closed:'关闭（连接被拒绝）',unavailable:'未知（连接未能确认端口状态）'};
-    $('security-result').textContent = `端口检查：${stateLabels[result.state] || result.state}。${result.state === 'unavailable' ? '不可达不表示端口已关闭。' : ''}`;
+    $('security-result').textContent = `${device} TCP/${port} 端口检查：${stateLabels[result.state] || result.state}。${result.state === 'unavailable' ? '不可达不表示端口已关闭。' : ''}`;
     await refresh();
   } catch (error) { $('security-result').textContent = `检查失败：${error.message}`; }
+  finally { setNetworkPending('probe', false); }
 });
 $('ack-risk').addEventListener('click', async () => {
   const id = Number($('risk-id').value);

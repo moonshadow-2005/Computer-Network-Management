@@ -116,6 +116,11 @@ def policy_from_env() -> ScanPolicy:
                       slow_ports=int(os.environ.get("NMS_SCAN_SLOW_PORTS", "20")))
 
 
+def flush_delay(detector, now):
+    """Retry a contended write on an earlier receive-loop tick, without sleeping."""
+    return 5 if detector.flush(now) else 1
+
+
 def main() -> int:
     import fcntl  # Linux-only capture process; parsing remains portable for tests.
     policy = policy_from_env()
@@ -148,7 +153,7 @@ def main() -> int:
             packet_socket.settimeout(1)
             # No promiscuous membership, firewall changes, connection attempts or packet files.
             last_flush = last_addresses = time.monotonic()
-            detector.flush(time.time())
+            delay = flush_delay(detector, time.time())
             while not stopped:
                 try:
                     data, address = packet_socket.recvfrom(256)
@@ -159,13 +164,13 @@ def main() -> int:
                 except socket.timeout:
                     pass
                 current = time.monotonic()
-                if current - last_flush >= 5:
+                if current - last_flush >= delay:
                     # Linux packet statistics are reset on read; report cumulative loss ourselves.
                     _, dropped = struct.unpack("II", packet_socket.getsockopt(263, 6, 8))
                     if dropped:
                         detector.gap(time.time(), kernel_drops=dropped)
-                    detector.flush(time.time())
-                    last_flush = current
+                    delay = flush_delay(detector, time.time())
+                    last_flush = time.monotonic()
                 if current - last_addresses >= 30:
                     if not expected.issubset(local_addresses(policy.interface)):
                         raise RuntimeError("Capture address disappeared; observation scope is unavailable")

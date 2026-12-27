@@ -124,7 +124,7 @@ function renderRecord(item) {
   const entries = [
     ['记录编号', `#${recordId}`], ['设备', item.device_id], ['数据来源', named(item.data_source)],
     [isEvent ? '观测类型' : '风险规则', named(isEvent ? item.type : item.rule_id)],
-    ['当前判定', label], ['首次发现', time(item.first_seen)], ['最近观测', time(item.last_seen)],
+    ['当前判定', label], [isEvent ? '事件建立' : '首次发现', time(item.first_seen)], ['最近观测', time(item.last_seen)],
     [isEvent ? '恢复时间' : '解除时间', time(item.recovered_at || item.resolved_at)],
   ];
   if (isEvent) {
@@ -198,7 +198,8 @@ async function loadEvidence(targetOffset = 0) {
     if (requestId !== evidenceRequest) return;
     offset = data.offset;
     evidenceTable(data);
-    $('evidence-help').textContent = `共 ${data.total} 条关联证据，按最近记录在前排列，每页 ${pageSize} 条；刷新详情可查看新增证据。`;
+    const earliest = data.first_evidence_at ? '最早关联样本 ' + time(data.first_evidence_at) + '。' : '';
+    $('evidence-help').textContent = earliest + `共 ${data.total} 条关联证据，按最近记录在前排列，每页 ${pageSize} 条。事件在达到阈值时建立，旧记录可能缺少前两次样本。`;
     $('evidence-position').textContent = data.total ? `${data.items.length ? data.offset + 1 : 0}–${data.offset + data.items.length} / ${data.total} 条` : '0 条';
     $('evidence-prev').disabled = offset === 0;
     $('evidence-next').disabled = offset + data.items.length >= data.total;

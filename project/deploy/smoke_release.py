@@ -204,10 +204,13 @@ async def smoke(extracted: pathlib.Path) -> None:
         page = await asgi_get(application, "/")
         require(page.status_code == 200 and "text/html" in page.headers.get("content-type", ""),
                 "首页未返回 HTML。")
-        require("/static/style.css" in page.text and "/static/app.js" in page.text,
-                "首页未引用发布包静态资源。")
         for path, media_type in (("/static/style.css", "text/css"),
-                                 ("/static/app.js", "javascript")):
+                                 ("/static/app.js", "javascript"),
+                                 ("/static/accounting.css", "text/css"),
+                                 ("/static/accounting.js", "javascript"),
+                                 ("/static/remediation.js", "javascript"),
+                                 ("/static/remediation.css", "text/css")):
+            require(path in page.text, f"首页未引用静态资源 {path}。")
             asset = await asgi_get(application, path)
             require(asset.status_code == 200, f"静态资源 {path} 未返回 HTTP 200。")
             require(media_type in asset.headers.get("content-type", ""),
@@ -221,6 +224,13 @@ async def smoke(extracted: pathlib.Path) -> None:
                         and "refreshRequestId" in asset.text
                         and "部分数据读取失败" in asset.text,
                         "发布包前端缺少任务取消、独立数据区块错误提示或过时刷新保护。")
+
+        playback = await asgi_get(application, "/api/v1/analysis", {
+            "source": "sample", "from": "2026-10-13T08:59:45Z", "to": "2026-10-13T09:00:45Z", "replay": "true"})
+        track = playback.json()["data"]["replay"]
+        require(len(track["nodes"]) == 3 and len(track["frames"]) == 60
+                and {"event", "recovery"} <= {m["kind"] for m in track["markers"]},
+                "发布包无法回放样例事件与恢复。")
 
         devices_response = await asgi_get(
             application, "/api/v1/devices", {"device_id": "sample-router"}
@@ -356,6 +366,39 @@ async def smoke(extracted: pathlib.Path) -> None:
         require(report["coverage_pct"] == 90.91 and not report["complete"],
                 "流量 JSON 未显示窗口不完整和覆盖率。")
 
+        center = (await asgi_get(application, "/api/v1/remediation")).json()["data"]
+        require("#operations/remediation" in page.text and not any(center[k] for k in ("lab", "auto", "enabled")),
+                "处置入口缺失或发布包默认启用了写入。")
+        replay = (await asgi_get(application, "/api/v1/traffic/matrix", {
+            "from": "2026-10-13T09:00:00Z", "to": "2026-10-13T09:00:13Z", "kind": "replay", "source": "sample",
+        })).json()["data"]
+        require(replay["source"] == "sample" and replay["archive"]["latest"]["duplicates"] == 1
+                and len(replay["items"]) == 3 and sum(int(x["bytes"]) for x in replay["items"]) == 500000,
+                "协议回放的去重与汇总不符。")
+
+        inventory_query = {"from": params["from"], "to": params["to"], "kind": "inventory"}
+        inventory = (await asgi_get(application, "/api/v1/traffic/matrix", inventory_query)).json()["data"]
+        require(inventory["items"] == [] and inventory["inventory"]["observations"] == 0
+                and not inventory["network_total_available"], "隔离样例混入盘点流量。")
+        require((await asgi_get(application, "/api/v1/traffic/matrix",
+                                {**inventory_query, "source": "sample"})).status_code == 422,
+                "盘点流量不能使用样例来源。")
+        matrix_response = await asgi_get(application, "/api/v1/traffic/matrix", {
+            "from": params["from"], "to": params["to"], "kind": "tests", "source": "sample",
+        })
+        require(matrix_response.status_code == 200, "流量矩阵 API 未返回 HTTP 200。")
+        matrix_payload = matrix_response.json()
+        matrix = matrix_payload["data"]
+        require(matrix_payload["data_source"] == matrix["source"] == "sample"
+                and matrix["kind"] == "tests" and not matrix["network_total_available"],
+                "流量矩阵的样例来源或测试传输统计范围错误。")
+        require(len(matrix["items"]) == 1
+                and matrix["items"][0]["src"] == "sample-host-1"
+                and matrix["items"][0]["dst"] == "sample-host-2"
+                and matrix["items"][0]["samples"] == 1
+                and matrix["items"][0]["bytes"] == "2300000",
+                "流量矩阵的测试方向、任务数或接收字节与构造样例不一致。")
+
         csv_response = await asgi_get(application, "/api/v1/traffic/export.csv", params)
         require(csv_response.status_code == 200, "流量 CSV API 未返回 HTTP 200。")
         require("text/csv" in csv_response.headers.get("content-type", ""),
@@ -374,6 +417,7 @@ async def smoke(extracted: pathlib.Path) -> None:
     print("通过：health、首页、CSS/JS、sample 设备、故障/确认/恢复和 ping 历史。")
     print("通过：配置快照变化、有效/无效性能样本、服务基线/端口检查/安全风险、任务历史。")
     print("通过：流量 JSON 与 CSV 入/出字节均为 125/250，覆盖率 90.91%，窗口不完整，来源为 sample。")
+    print("流量矩阵核验通过，sample-host-1 到 sample-host-2 的 1 次样例测速接收 2,300,000 字节。")
     print("通过：live、service probe、iperf3 均关闭；未访问 DEV 或真实实验网络。")
 
 

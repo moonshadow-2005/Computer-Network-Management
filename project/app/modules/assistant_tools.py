@@ -27,6 +27,7 @@ tool_names = {
 _DEVICES = {n["device_id"] for n in NODES} | {a for n in NODES for a in n["aliases"]}
 _DEVICES.update(("sample-host-1", "sample-host-2", "sample-router"))
 _MACHINE = {n["node_id"]: n["device_id"] for n in NODES}
+_NODE = {device: n["node_id"] for n in NODES for device in [n["device_id"], *n["aliases"]]}
 _SOURCE = ("live", "sample", "mixed", "none", "document", "inventory")
 _STATES = ("healthy", "warning", "critical", "unknown")
 _FAULTS = ("ping_unreachable", "interface_oper_down")
@@ -623,6 +624,63 @@ def _pairs(data, device):
     return {"successful_iperf3_only": rows[:20], "network_total_available": False}
 
 
+def matrix_evidence(data, query, targets):
+    """Return only validated IDs and counters from the requested matrix.
+
+    A browser's imported file and tariff fields are never available here.
+    Do not forward flow labels, network addresses or free-form metadata.
+    """
+    if not isinstance(data, dict) or any(data.get(k) != query[k] for k in ("source", "kind", "from", "to")):
+        raise ValueError("矩阵来源、口径或时段不匹配")
+    kind = query["kind"]
+    allowed = set(_MACHINE) if query["source"] == "live" else {d for d in _DEVICES if d.startswith("sample-")}
+    devices = {t.partition(":")[0] for t in targets}
+    devices = {_NODE.get(d, d) for d in devices}
+    ports = {t for t in targets if ":" in t}
+    result = {**query, "network_total_available": False, "requested": sorted(devices)}
+    if kind == "flows":
+        if type(data.get("configured")) is not bool:
+            raise ValueError("未返回服务端流记录接入状态")
+        result["configured"] = data["configured"]
+        if not result["configured"]:
+            return result
+        counts = data.get("counts")
+        if isinstance(counts, dict):
+            result["window_counts"] = {k: _int(counts.get(k)) for k in
+                                       ("used", "invalid", "outside", "unknown", "duplicate", "internal")}
+    if kind == "links" and isinstance(data.get("shared_networks"), list):
+        result["excluded_shared_networks"] = len(data["shared_networks"])
+    if kind != "interfaces" and len(devices) < len(targets):
+        return dict(result, matching=0, rows=[], truncated=False, same_logical_node=True)
+    rows = []
+    for row in _items(data):
+        names = ("device",) if kind == "interfaces" else ("src", "dst")
+        ends = {k: row.get(k) for k in names}
+        if any(not isinstance(v, str) or v not in allowed for v in ends.values()):
+            continue
+        if kind == "interfaces" and devices and ends["device"] not in devices:
+            continue
+        if kind != "interfaces" and devices and not devices.issubset(ends.values()):
+            continue
+        item = {**ends, "samples": _int(row.get("samples"))}
+        if kind in ("links", "interfaces"):
+            item.update(interface=_id(row.get("interface"), True), coverage_pct=_number(row.get("coverage_pct"), 100))
+            if kind == "links":
+                item["peer_interface"] = _id(row.get("peer_interface"), True)
+            if ports and kind == "interfaces" and item["interface"] not in ports:
+                continue
+            if kind == "links" and not ports.issubset({item["interface"], item["peer_interface"]}):
+                continue
+        if kind == "interfaces":
+            item.update(inbound=_bytes(row.get("inbound")), outbound=_bytes(row.get("outbound")))
+        else:
+            item["bytes"] = _bytes(row.get("bytes"))
+        rows.append(item)
+    rows.sort(key=lambda r: (r.get("bytes") or 0) + (r.get("inbound") or 0) + (r.get("outbound") or 0),
+              reverse=True)
+    return dict(result, matching=len(rows), rows=rows[:24], truncated=len(rows) > 24)
+
+
 def run_tool(name: str, read: Callable[[str], dict], target: str = "", *, record_id=None) -> dict:
     """Run one allowlisted tool. A failed read cannot overwrite another source's evidence."""
     if not isinstance(name, str) or name not in tool_names:
@@ -893,3 +951,87 @@ def history_evidence(data, query, targets, event_id=None):
         for c in data["configs"] if _id(c["device"]) and (not devices or c["device"] in devices)
         for d in c["diffs"]][:12]
     return result
+
+
+def _nodes(values):
+    return [value for value in values[:11] if isinstance(value, str) and value in _MACHINE]
+
+
+_SIGNALS = ("address_conflict", "service_closed", "snmp_uptime_reset", "snmp_unreachable",
+            "route_change", "sustained_latency", "sustained_jitter")
+
+
+def _cause(evidence):
+    """Bounded structural facts. No interface addresses, notes or free-form reasoning."""
+    return dict(kind=_choice(evidence.get("kind"), (
+        "observer", "path_disagreement", "boundary_port", "shared_path", "contradiction",
+        "observation", "simultaneous", "single")),
+        reference=evidence.get("reference") is True, root_cause_confirmed=False,
+        boundary=_nodes(evidence.get("boundary", [])),
+        candidates=[dict(node=_choice(c["node"], _MACHINE), affected=_nodes(c["affected"]),
+                         responding=_nodes(c["responding"])) for c in evidence.get("candidates", [])[:4]],
+        conflicts=[dict(node=_choice(c["node"], _MACHINE), responding=_nodes(c["responding"]))
+                   for c in evidence.get("conflicts", [])[:4]],
+        ports=[dict(event=_int(p["event"]), interface=_id(p["interface"], True),
+                    peer=_choice(p["peer"], _MACHINE)) for p in evidence.get("ports", [])[:6]])
+
+
+def incident_evidence(data, target):
+    h = data["heartbeat"]
+    node = _NODE.get(target.partition(":")[0])
+    result = dict(state=_choice(h["state"], ("ok", "partial", "disabled", "starting", "stale", "write_error")),
+                  at=_stamp(_date(h.get("at"))), measured=_int(h.get("measured")), expected=_int(h.get("expected")),
+                  inventory_late=h.get("inventory_late") is True,
+                  witness=_choice(data.get("witness"), ("ready", "unconfigured", "same_site", "stale",
+                                                         "invalid", "unavailable", "no_overlap")), groups=[])
+    if result["state"] not in ("ok", "partial"):
+        return result
+    events = {e["event_id"]: e for e in data["events"]}
+    for g in data["groups"][:11]:
+        if node and node not in g["nodes"]:
+            continue
+        members = []
+        for event_id in g["event_ids"][:11]:
+            e = events[event_id]
+            online = e.get("online", {})
+            members.append(dict(node=_choice(e["node"], _MACHINE), event=_int(event_id),
+                                state=_choice(e["alarm_state"], ("confirmed", "observation")),
+                                last=_stamp(_date(e["last_seen"])), first_loss=_stamp(_date(e["first_failure"])),
+                                online=_choice(online.get("channel"), ("ping", "inventory", "interface")),
+                                online_at=_stamp(_date(online.get("at"))),
+                                timing=_choice(online.get("timing"), ("before", "since"))))
+        signals = [dict(node=_choice(s["node"], _MACHINE), kind=_choice(s["kind"], _SIGNALS),
+                        number=_int(s["number"]), at=_stamp(_date(s["at"]))) for s in g.get("signals", [])[:12]]
+        result["groups"].append(dict(signals=signals, basis=_choice(g["basis"], ("single_site", "different_paths", "both_loss")),
+                                     members=members, diagnosis=_cause(g["diagnosis"])))
+    return result
+
+
+def replay_evidence(data, targets):
+    replay = data["replay"]
+    nodes = {_NODE.get(t.partition(":")[0]) for t in targets}
+    changes, moments = [], []
+    previous = None
+    for i, frame in enumerate(replay["frames"]):
+        if i and frame["layout"] != replay["frames"][i-1]["layout"]:
+            changes.append(i)
+        lost = _nodes(frame["lost"])
+        signature = (lost, frame["diagnosis"], frame["missing"])
+        if lost and (not nodes or nodes.intersection(lost)) and signature != previous:
+            moments.append(dict(slot=i, end=_stamp(_date(frame["stop"])), full_loss=lost,
+                                missing=_nodes(frame["missing"]),
+                                diagnosis=_cause(frame["diagnosis"]) if frame["diagnosis"] else None))
+        previous = signature
+    steps = ("starting", "baseline", "retrying", "gap", "restoring", "restored", "detected", "preview",
+             "applying", "verifying", "rolling_back", "rolled_back", "rollback_failed", "interrupted",
+             "superseded", "cancelled", "expired", "succeeded", "failed", "inconclusive")
+    marks = []
+    for m in replay["markers"]:
+        if m["kind"] in ("collector", "exercise", "gap", "loss", "confirmed",
+                         "risk_created", "risk_resolved", "risk_acknowledged"):
+            marks.append(dict(at=_stamp(_date(m["at"])), kind=m["kind"], device=_id(m["device"]),
+                              number=_int(m["number"]), status=_choice(m["status"], steps + _SIGNALS),
+                              seconds=_int(m["status"]) if m["kind"] == "gap" else None))
+    return dict(layout_change_slots=changes[:12], loss_transitions=moments[:8], timeline=marks[:24],
+                incomplete_frames=sum(bool(f["missing"]) for f in replay["frames"]),
+                truncated=replay["truncated"] is True or len(moments)>8 or len(marks)>24 or len(changes)>12)

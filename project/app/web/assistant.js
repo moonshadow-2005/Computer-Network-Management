@@ -471,6 +471,8 @@
     const prompts = {
       '#performance/history':'按当前时段对比三台主机的 Ping 趋势，标出异常对象。',
       '#accounting/analysis':'按当前时段列出接口流量排行，说明覆盖和环比。',
+      '#accounting/matrix':'按当前时段分析流量矩阵，哪些方向有记录？能说明哪些流量？',
+      '#accounting/bills':'如何核对模拟账单？哪些接口流量可能重复计入？',
       '#fault/replay':'复盘当前时段的故障，对照配置快照与性能变化。',
       '#operations/health':'检查系统健康、采集覆盖与成功率。',
       '#overview':'全网运行情况如何？哪些问题需要我先处理？',
@@ -1210,8 +1212,16 @@
   }
   function chatPayload(config, text) {
     const payload = {...config, question:text, scope:el('scope').value, page:currentPage(), history:history.slice(-8)};
-    const range = window.NmsAnalytics?.range(payload.page);
-    if (range) payload.history_window = range;
+    if (payload.page === '#accounting/matrix') {
+      const range = window.NmsAccounting?.range();
+      if (range && ['links','flows','tests','inventory'].includes(range.kind)) {
+        const {from,to,source,kind} = range;
+        payload.history_window = {from,to,source,kind};
+      }
+    } else {
+      const range = window.NmsAnalytics?.range(payload.page);
+      if (range) payload.history_window = range;
+    }
     const selection = pageSelection(payload.page);
     if (selection) payload.selected = selection;
     if (sampleRef) payload.sample_ref = sampleRef;

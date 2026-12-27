@@ -1,0 +1,42 @@
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7fc;color:#172848;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+header,aside,.access{background:white;border:1px solid #dce4f0}
+nav,main{width:min(1150px,93%);margin:auto}
+nav,.title,.bar,form,aside button{display:flex;align-items:center;justify-content:space-between;gap:12px}
+nav{min-height:60px;font-size:14px}
+a{color:#3457bd;text-decoration:none}
+a:hover{text-decoration:underline}
+h1,h2,p{margin:0}
+h1{font-size:28px;letter-spacing:.02em}
+h2{font-size:18px}
+p{color:#526784;font-size:14px;margin-top:6px}
+.title{margin:30px 0 20px}
+button,input{font:inherit;min-width:0}
+button{border-radius:9px;padding:9px 15px;background:#ebefff;color:#304cb2;border:0;font-weight:600;cursor:pointer}
+button:hover{filter:brightness(.96)}
+button:disabled{opacity:.65;cursor:wait}
+:focus-visible{outline:3px solid #56abe5;outline-offset:3px}
+#open{background:#3c50c4;color:#fff;white-space:nowrap;padding:12px 18px}
+#message{padding:10px;background:#e5edff;margin-bottom:14px;border-radius:10px}
+.work,.nodes{display:grid;gap:18px}
+.work{grid-template-columns:minmax(0,1fr) 290px}
+aside,.access,article,.console{border-radius:17px;padding:20px;min-width:0}
+aside button{width:100%;background:#f2f6fd;margin:9px 0;padding:10px 12px;font-size:14px}
+code{font:14px Consolas,monospace}
+.console{background:#101e34;color:#e1eefb;display:flex;flex-direction:column;box-shadow:0 9px 22px #16274510}
+.bar,form{color:#90accd;font-size:14px;justify-content:flex-start}
+.bar b,form label{color:#79e8c5}
+#state{margin-left:auto;font-size:13px}
+#screen{flex:1;height:300px;min-height:300px;max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.7 Consolas,"Microsoft YaHei",monospace}
+form{border-top:1px solid #334461;padding:12px 0 0}
+input{flex:1;color:white;background:transparent;border:none;font-family:Consolas,"Microsoft YaHei",monospace;padding:8px}
+input::placeholder{color:#92a7c6}
+form button{background:#293e60;color:#d4ebff;padding:6px 14px}
+.access{margin:20px 0 38px}
+.nodes{grid-template-columns:repeat(3,1fr);margin:16px 0}
+article{border:1px solid #e2e9f3;padding:14px 18px}
+article span{font:14px Consolas,monospace;color:#647995}
+article button,small{display:inline-block;margin-top:12px;font-size:14px}
+small{color:#87551a;padding:8px;background:#fff5dc;border-radius:8px}
+#copy-note{overflow-wrap:anywhere;color:#354d9c}
+@media(max-width:810px){.work,.nodes{grid-template-columns:1fr}.title{align-items:flex-start;flex-direction:column;margin-top:18px}nav strong{font-size:12px}#screen{font-size:13px;max-height:375px}.console,aside,.access{padding:14px}form{gap:5px}.nodes{gap:8px}}

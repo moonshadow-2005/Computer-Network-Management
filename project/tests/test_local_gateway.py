@@ -13,6 +13,7 @@ import pytest
 
 from app.core.config import Settings
 from app.main import create_app
+from deploy.direct_dashboard import HOST
 from deploy.local_gateway import Gateway
 from deploy import local_gateway
 
@@ -367,3 +368,90 @@ def test_openai_profile_requires_active_gateway_authorization(gateway, monkeypat
     monkeypatch.setattr(local_gateway.Handler, "assistant_read", lambda *args: {"authenticated": False})
     assert request(url, "POST", headers, b"{}")[0] == 401
     assert not calls
+
+
+def test_diag_local_only_fail_closed_and_never_forwarded(gateway, monkeypatch):
+    from deploy import local_terminal
+    server, request, calls = gateway
+    path = "/local/terminal"
+    assert request(path)[0] == 404
+    hits = []
+    monkeypatch.setattr(local_terminal, "open_console", lambda: hits.append("open") or "cancelled")
+    monkeypatch.setattr(local_terminal, "read_summary", lambda t: hits.append(t) or {"free": 125})
+    server.terminal = local_terminal.Terminal(lambda: "fixed")
+    code, headers, html = request(path)
+    assert code == 200 and TOKEN.encode() not in html and b"terminal.js" in html
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    for suffix in [".js", ".css"]:
+        assert request(path + suffix)[0] == 200
+    valid = {"Origin": server.origin, "X-NMS-Local-Auth": "1",
+             "Sec-Fetch-Site": "same-origin", "Referer": server.origin + path}
+    for key in valid:
+        assert request(path + "/open", "POST", {k:v for k,v in valid.items() if k!=key})[0] == 403
+    for key, value in [("Origin","https://example.test"), ("Host","example.test"),
+                       ("Referer",server.origin + "/"), ("Sec-Fetch-Site","cross-site"),
+                       ("Sec-Fetch-Dest","iframe")]:
+        assert request(path + "/check", "POST", {**valid,key:value})[0] == 403
+    for suffix in ("/open?target=R1", "/check?command=anything", "/exec", "/check/", "/open#other"):
+        assert request(path + suffix, "POST", valid)[0] == 404
+    for suffix in ("/open", "/check"):
+        assert request(path + suffix, "GET", valid)[0] == 404
+        assert request(path + suffix, "POST", valid, b'{"command":"ignored"}')[0] == 403
+    assert not hits
+    assert json.loads(request(path + "/check", "POST", valid)[2])["report"] == {"free": 125}
+    assert json.loads(request(path + "/open", "POST", valid)[2])["state"] == "cancelled"
+    assert json.loads(request(path + "/open", "POST", valid)[2])["state"] == "busy"
+    assert hits == ["fixed","open"] and not calls
+
+
+def test_terminal_template_visibility_and_restricted_data():
+    from deploy import local_terminal as t
+    page = (t.ROOT/"app/web/index.html").read_bytes()
+    assert t.decorate(page).count(t.LINK) == 2
+    assert t.LINK not in page
+    args = t.ssh_arguments()
+    assert args[-1] == f"root@{HOST}"
+    assert "StrictHostKeyChecking=yes" in args and "ClearAllForwardings=yes" in args
+    assert "PubkeyAuthentication=no" in args and TOKEN not in str(args)
+    data = dict(total=1000, free=90, uptime=20, db_bytes=100, at=500,
+                app="active", sensor="failed", password="untrusted", runs=[
+                    [8, "running", "2026-12-27T01:20:00Z", None]])
+    assert "password" not in t.sanitize(data)
+    assert t.sanitize({**data,"sensor":"private"})["sensor"] == "unknown"
+    for patch in [{"runs":[[1, "ok", "raw log", ""]]}, {"free": -1}, {"at": True}]:
+        with pytest.raises(ValueError):
+            t.sanitize({**data, **patch})
+    assert t.sanitize({**data, "runs": None})["runs"] is None
+
+
+def test_terminal_disconnect_and_sensitive_exception_are_sanitized(monkeypatch):
+    from deploy import local_terminal as t
+    term=t.Terminal(lambda: None)
+    assert term.perform("check") == {"state": "unavailable"}
+    def fail():
+        raise RuntimeError(TOKEN)
+    monkeypatch.setattr(t, "open_console", fail)
+    assert term.perform("open") == {"state": "unavailable"}
+    with pytest.raises(ValueError):
+        term.perform("command")
+
+
+def test_native_handoff_requires_independent_confirmation(monkeypatch):
+    from types import SimpleNamespace
+    from deploy import local_terminal as t
+    if not hasattr(t.os,"startfile"):
+        windows = SimpleNamespace(name="nt", environ={"SystemRoot": "/windows"})
+    else:
+        windows = SimpleNamespace(name="nt", environ=t.os.environ)
+    calls = []
+    windows.startfile = lambda *args: calls.append(args)
+    choice = [7,6]
+    dialog = SimpleNamespace(MessageBoxW=lambda *a: choice.pop(0))
+    monkeypatch.setattr(t,"os",windows)
+    monkeypatch.setattr(t.ctypes,"windll",SimpleNamespace(user32=dialog),raising=False)
+    monkeypatch.setattr(t.Path,"is_file",lambda p: True)
+    assert t.open_console()=="cancelled" and not calls
+    assert t.open_console()=="opened"
+    client, op, args, cwd = calls[0]
+    assert client.endswith("ssh.exe") and op=="open" and cwd==str(t.ROOT)
+    assert args.endswith(f"root@{HOST}") and TOKEN not in args

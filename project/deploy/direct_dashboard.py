@@ -76,11 +76,14 @@ class Connection:
 
     def channel(self, peer):
         # No browser request performs authentication or retries a write request.
-        with self.lock:
-            transport = self.client.get_transport() if self.client else None
+        transport = self.current_transport()
         if not transport or not transport.is_active():
             raise OSError('DEV connection is reconnecting.')
         return transport.open_channel('direct-tcpip', ('127.0.0.1', 8000), peer, timeout=10)
+
+    def current_transport(self):
+        with self.lock:
+            return self.client.get_transport() if self.client else None
 
     def watch(self):
         previous = 'connected'
@@ -132,6 +135,7 @@ class Forward(socketserver.BaseRequestHandler):
 
 def serve():
     from local_gateway import Gateway
+    from local_terminal import Terminal
     paramiko, known, password, token = configuration()
     connection = Connection(paramiko, known, password)
     forward = gateway = None
@@ -140,6 +144,7 @@ def serve():
         forward = ForwardServer(('127.0.0.1', 18080), Forward)
         forward.connection = connection
         gateway = Gateway(8000, 18080, token)
+        gateway.terminal = Terminal(connection.current_transport)
         threading.Thread(target=forward.serve_forever, daemon=True).start()
         threading.Thread(target=connection.watch, daemon=True).start()
         print('Independent gateway ready: http://127.0.0.1:8000/', flush=True)

@@ -848,3 +848,130 @@ def test_openai_defaults_to_luna_and_rejects_astra_before_any_call(operation, mo
     result = submit(operation, config, read)
     assert result["model"] == "gpt-6-luna"
     assert all(call.args[2] == "gpt-6-luna" for call in model.call_args_list)
+
+
+@pytest.mark.parametrize("question,kind,source", [
+    ("R1到R2的相邻链路过去 1 小时有多少流量？", "links", "live"),
+    ("host-1 到 host-2 传输了多少数据？", "flows", "live"),
+    ("近 15 分钟成功测速的网元对传输了多少字节？", "tests", "live"),
+    ("昨天的 R1 模拟账单如何核对？", "interfaces", "live"),
+    ("样例 sample-host-1 与 sample-host-2 的成功测速传输量", "tests", "sample"),
+])
+def test_matrix_reads_only_requested_evidence_and_never_offers_active_test(question, kind, source, model):
+    from urllib.parse import parse_qsl, urlsplit
+    def read(url):
+        parts = urlsplit(url)
+        assert parts.path == "/traffic/matrix"
+        query = dict(parse_qsl(parts.query))
+        assert set(query) == {"from", "to", "source", "kind"}
+        assert (query["source"], query["kind"]) == (source, kind)
+        if kind == "flows":
+            return {**query, "configured": False, "items": []}
+        return {**query, "items": [
+            {"src": "R1", "dst": "R2", "bytes": "1400", "samples": 5, "coverage_pct": 60.0,
+             "interface": "r-0-1:6", "peer_interface": "r-0-2:6", "network": "192.168.1.0/30"},
+            {"src": "R1", "dst": "R3", "bytes": "9000", "samples": 5},
+            {"src": "sample-host-1", "dst": "sample-host-2", "bytes": "20", "samples": 2},
+            {"device": "R1", "interface": "r-0-1:6", "outbound": "123", "inbound": None, "samples": 1,
+             "description": "private-label"},
+        ], "note": "private-label"}
+    request = Mock(side_effect=read)
+    result = submit("ask", {**OFFICIAL, "question":question}, request)
+    request.assert_called_once()
+    assert not result["actions"]
+    assert result["evidence"][0]["href"] == ("#accounting/bills" if kind == "interfaces" else "#accounting/matrix")
+    payload = model.call_args.args[3][-1]["content"]
+    assert "192.168." not in payload and "private-label" not in payload
+    matrix = json.loads(payload)["本轮只读证据"]["matrix"]
+    assert matrix["network_total_available"] is False
+    if kind == "links":
+        assert matrix["matching"] == 1 and matrix["rows"][0]["bytes"] == 1400
+        assert matrix["rows"][0]["coverage_pct"] == 60.0
+    if kind == "flows":
+        assert matrix["configured"] is False and matrix["requested"] == ["R1", "R6"]
+        assert "rows" not in matrix
+    if kind == "interfaces":
+        assert matrix["rows"][0]["outbound"] == 123 and matrix["rows"][0]["inbound"] is None
+    if source == "sample":
+        assert matrix["matching"] == 1 and matrix["rows"][0]["bytes"] == 20
+
+
+def test_matrix_current_window_fail_closed(model):
+    from urllib.parse import parse_qsl, urlsplit
+    body = {**OFFICIAL, "page":"#accounting/matrix", "question":"按当前时段分析流量矩阵"}
+    submitted = submit("ask", body)
+    assert "本地 CSV" in submitted["evidence"][0]["summary"]
+    window = {"from":"2026-12-06T11:10:00Z","to":"2026-12-06T11:11:00Z","source":"live","kind":"links"}
+    def read(url):
+        assert dict(parse_qsl(urlsplit(url).query)) == window
+        return {**window, "source":"sample", "items":[]}
+    submit("ask", {**body,"history_window":{**window,"extra":"private-label"}}, read)
+    payload = model.call_args.args[3][-1]["content"]
+    assert json.loads(payload)["本轮只读证据"]["matrix"]["unavailable"]
+    assert "private-label" not in payload
+
+
+def test_sample_matrix_in_process_uses_the_window_and_actual_receipt_only(app, model):
+    async def verify():
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                window = {"from":"2026-10-13T09:00:00Z", "to":"2026-10-13T09:00:03Z",
+                          "kind":"tests", "source":"sample"}
+                response = await client.post(BASE + "ask", headers=AUTH, json={
+                    **OFFICIAL, "question":"分析当前时段的流量矩阵", "page":"#accounting/matrix",
+                    "history_window":window,
+                })
+                assert response.status_code == 200
+                context = json.loads(model.call_args.args[3][-1]["content"])
+                matrix = context["本轮只读证据"]["matrix"]
+                assert all(matrix[k] == v for k, v in window.items())
+                assert matrix["rows"] == [{"src":"sample-host-1", "dst":"sample-host-2",
+                                           "bytes":2300000, "samples":1}]
+                assert not response.json()["data"]["actions"]
+    asyncio.run(verify())
+
+
+def test_flow_evidence_keeps_only_registered_nodes_and_aggregate_bytes(model):
+    from urllib.parse import parse_qsl, urlsplit
+
+    def read(url):
+        query = dict(parse_qsl(urlsplit(url).query))
+        assert query["kind"] == "flows"
+        return {**query, "configured":True,
+                "items":[{"src":"R1","dst":"R6","bytes":"18446744073709551615","samples":9,
+                          "flow_id":"private-id","note":"do not forward"},
+                         {"src":"R1","dst":"R2","bytes":"399","samples":1},
+                         {"src":"192.168.1.1","dst":"R6","bytes":"123","samples":1}],
+                "counts":{"used":10,"unknown":4,"secret":"private-id"}}
+
+    def ask(question):
+        result = submit("ask", {**OFFICIAL, "question":question}, read)
+        assert result["navigation"][0]["href"] == "#accounting/matrix"
+        payload = model.call_args.args[3][-1]["content"]
+        assert all(x not in payload for x in ("192.168.", "private-id", "do not forward"))
+        return json.loads(payload)["本轮只读证据"]["matrix"]
+
+    result = ask("今天 host-1 到 host-2 有多少流量？")
+    assert result["rows"] == [{"src":"R1","dst":"R6","bytes":18446744073709551615,"samples":9}]
+    assert result["window_counts"]["unknown"] == 4
+    alias = ask("R1 到 host-1 有多少流量？")
+    assert alias["same_logical_node"] and not alias["rows"]
+
+
+def test_inventory_traffic_exposes_only_requested_aggregates(model):
+    from urllib.parse import parse_qsl, urlsplit
+
+    def read(url):
+        query = dict(parse_qsl(urlsplit(url).query))
+        assert query["kind"] == "inventory" and query["source"] == "live"
+        return {**query, "inventory": {"recent": [{"private": "raw-inventory-test"}]},
+                "items": [{"src": "DEV", "dst": "R6", "bytes": "100", "samples": 2},
+                          {"src": "R6", "dst": "DEV", "bytes": None, "samples": 0},
+                          {"src": "R1", "dst": "DEV", "bytes": "900", "samples": 2}]}
+
+    submit("ask", {**OFFICIAL, "question": "DEV 到 R6 的 SNMP 盘点流量有多少？"}, read)
+    payload = model.call_args.args[3][-1]["content"]
+    assert "raw-inventory-test" not in payload
+    matrix = json.loads(payload)["本轮只读证据"]["matrix"]
+    assert matrix["kind"] == "inventory" and not matrix["network_total_available"]
+    assert [(r["src"], r["bytes"]) for r in matrix["rows"]] == [("DEV", 100), ("R6", None)]

@@ -50,8 +50,10 @@ class FaultAcceptance(unittest.TestCase):
                     self.assertEqual(acknowledge_event(self.db, event["event_id"])["state"], "active")
         only, = self.db.rows("SELECT * FROM events")
         only["evidence_sample_ids"] = decode(only["evidence_sample_ids"])
-        self.assertEqual(only["evidence_sample_ids"], [4, 5, 6])
-        self.assertEqual(only, self.case["event"])
+        # Historical 0.8.3 retained only samples 4–6. Replaying now must
+        # preserve both earlier failures without rewriting the archived fixture.
+        self.assertEqual(self.case["event"]["evidence_sample_ids"], [4, 5, 6])
+        self.assertEqual(only, {**self.case["event"], "evidence_sample_ids": [2, 3, 4, 5, 6]})
 
     def test_dev_ping_timeout_and_recovery_do_not_raise_a_down_alarm(self):
         case = json.loads(RECORD.with_name("dev_r5_20261224.json").read_text(encoding="utf-8"))

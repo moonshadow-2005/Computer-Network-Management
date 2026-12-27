@@ -1,0 +1,68 @@
+#view-accounting:has(.acct:not([hidden])) > .form-row{display:none}
+.acct{min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.acct .ac-controls{padding:14px;background:#f6f8fc;border:1px solid #e1e7f3;border-radius:14px}
+.ac-controls label{flex:1 1 auto}
+.ac-caption{font-size:13px;color:#46578b;font-weight:600}
+.ac-toolbar,.ac-switch,.ac-detail{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.ac-toolbar{justify-content:space-between}
+.ac-switch{background:#eef2fa;padding:4px;border-radius:12px;gap:2px}
+.ac-switch button.ac-tab{border:0;background:transparent;color:#586983;box-shadow:none;font-weight:650}
+.ac-switch button[aria-pressed=true]{background:white;box-shadow:0 1px 5px #2a41681a;color:#403bb5}
+.ac-chart{margin:16px 0;border:1px solid #dbe4f0;border-radius:18px;padding:16px;min-width:0}
+.ac-scroll{overflow:auto}
+.ac-sankey{display:block;width:100%;min-width:550px;max-width:840px;margin:8px auto 0}
+.ac-sankey text{font:650 14px system-ui;fill:#213a58}
+.ac-sankey text.ac-axis{font:500 12px system-ui;fill:#586e88}
+.ac-sankey path{opacity:.46;cursor:pointer;transition:opacity .16s}
+.ac-sankey g:has(path:hover) path:not(:hover){opacity:.14}
+.ac-sankey path:is(:hover,:focus-visible){opacity:.95;outline:none}
+.ac-sankey path[aria-pressed=true]{opacity:.96}
+.ac-toolbar select{max-width:180px}
+.ac-detail{gap:6px 16px;background:#f3f7ff;border-radius:12px;padding:14px 16px;color:#30527d;font-size:13px}
+.ac-detail strong{color:#353f9d;font-size:15px}
+.ac-detail .an-note{margin:0;width:100%}
+.ac-info .an-note{margin:4px 0}
+.ac-matrix th:first-child,.ac-matrix td:first-child{position:sticky;left:0;z-index:1;font-weight:650;background:#f4f6fb}
+.ac-matrix th:first-child{z-index:2}
+.ac-matrix :is(td,th){text-align:center;padding:5px}
+.ac-matrix button.ac-heat{width:100%;font-size:12px;font-weight:600;border:0;white-space:nowrap;box-shadow:none;color:#203861;padding:6px 8px}
+.ac-matrix button.ac-heat:hover{outline:2px solid #23867c}
+.ac-heat.ac-h0{background:#f4f7fb}.ac-heat.ac-h1{background:#e2ecff}.ac-heat.ac-h2{background:#bbd4fa}
+.ac-heat.ac-h3{background:#93b7f4}.ac-matrix button.ac-h4{background:#546dd6;color:white}.ac-matrix button.ac-h5{background:#4547b6;color:white}
+.ac-prices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,146px),1fr));gap:12px;padding:16px;background:#f4f7fc;border-radius:12px}
+.ac-prices label{min-width:0}
+.acct .ac-alert{color:#934e05;background:#fff5e3;padding:12px;border-radius:10px;font-weight:600}
+.ac-file{border:1px dashed #b4c1e1;border-radius:12px;padding:14px}
+@media(max-width:640px){
+  .ac-controls label{flex:1 1 42%;min-width:126px}
+  .ac-controls label:has(input[type=datetime-local]){flex-basis:100%}
+  .ac-controls button{width:100%}
+  .ac-chart{padding:10px}
+  .ac-sankey{min-width:0}
+  .ac-sankey text.ac-axis{font-size:13px}
+  .ac-toolbar select{max-width:100%}
+  .acct .an-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .acct .an-stat{padding:12px}
+  .acct .an-stat strong{font-size:16px}
+  .ac-prices{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+}
+@media print{
+  body:has(#accounting-tab-bills:not([hidden])) :is(.app-bar,.view-toolbar,.subnav,button,.assistant-launcher,.ac-controls,footer){display:none!important}
+  .acct .an-table{max-height:none;overflow:visible}
+  .acct .an-table :is(td,th){font-size:9px;padding:3px;white-space:normal}
+  .acct .ac-prices{grid-template-columns:repeat(5,minmax(0,1fr))}
+}
+.ac-archive{margin:10px 0;padding:14px 16px;border:1px solid #c4e6de;border-radius:12px;background:#f0fbf7;color:#075e51}
+.ac-archive.ac-replay{border-color:#d6d5fa;background:#f6f5ff;color:#443aaa}
+.ac-archive .an-note{margin:4px 0;color:#486078}
+.ac-transports{max-width:740px;display:grid;gap:7px;margin:14px 0}
+.ac-transport{display:grid;align-items:center;grid-template-columns:60px minmax(35px,1fr) 90px 64px;gap:8px;font-size:13px}
+.ac-transport meter{min-width:0;width:100%;height:15px}
+.ac-transport meter::-webkit-meter-bar{border:0;background:#dae6ef}
+.ac-transport meter::-webkit-meter-optimum-value{background:currentColor}
+.ac-transport meter::-moz-meter-bar{background:currentColor}
+.ac-transport span{text-align:right}
+@media(max-width:540px){
+  .ac-archive{padding:12px}
+  .ac-transport{grid-template-columns:48px minmax(24px,1fr) 74px 55px;font-size:12px;gap:5px}
+}

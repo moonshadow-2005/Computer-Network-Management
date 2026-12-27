@@ -31,6 +31,35 @@ def _down(row, now):
             and row["admin_status"] == "up" and row["oper_status"] == "down")
 
 
+def _streak(rows, event, valid):
+    """Anchor the evidence window to the latest measurement, not page refresh.
+
+    The caller independently requires a live event no older than 180s. A slow
+    collection cycle needs a fourth corroborating measurement, never just a
+    longer timeout for old events. No gaps, duplicates or skipped rows.
+    """
+    if len(rows) < 3 or rows[0]["sampled_at"] != event["last_seen"]:
+        return 0
+    times = []
+    for row in rows[:4]:
+        if row["data_source"] != "live" or row["query_status"] != "ok" or not valid(row):
+            return 0
+        try:
+            stamp = datetime.fromisoformat(row["sampled_at"].replace("Z", "+00:00"))
+            if stamp.tzinfo is None or (times and stamp >= times[-1]):
+                return 0
+        except (TypeError, ValueError, AttributeError):
+            return 0
+        times.append(stamp)
+        span = (times[0] - stamp).total_seconds()
+        if len(times) == 3 and span <= FRESH_SECONDS:
+            return 3
+        if len(times) == 4 and span <= 360 and all(
+                (a - b).total_seconds() <= 150 for a, b in zip(times, times[1:])):
+            return 4
+    return 0
+
+
 class AlarmSnapshot:
     """Use one SQLite read snapshot and only recent, indexed evidence for active events."""
 
@@ -58,7 +87,7 @@ class AlarmSnapshot:
             self.pings = {
                 device_id: [dict(r) for r in db.execute(
                     """SELECT * FROM ping_samples WHERE device_id=?
-                       ORDER BY sampled_at DESC,sample_id DESC LIMIT 3""", (device_id,))]
+                       ORDER BY sampled_at DESC,sample_id DESC LIMIT 4""", (device_id,))]
                 for device_id in self.devices
             }
             # Do not load the full evidence_sample_ids arrays for long-lived events.
@@ -105,11 +134,11 @@ class AlarmSnapshot:
             if device != node["device_id"]:
                 return "observation", "测试别名地址未响应，需结合主管理地址判断整机可达性。"
             pings = self.pings[device]
-            if (len(pings) != 3 or pings[0]["sampled_at"] != event["last_seen"]
-                    or not all(self._valid_ping(p, device) and p["loss_pct"] == 100
-                               and (p["packets_sent"] or 0) > 0 and p["packets_received"] == 0
-                               for p in pings)):
-                return "observation", "最近 180 秒内尚未连续取得 3 次有效的全丢包样本。"
+            count = _streak(pings, event, lambda p: (
+                p["target"] == self.devices[device]["address"] and p["loss_pct"] == 100
+                and (p["packets_sent"] or 0) > 0 and p["packets_received"] == 0))
+            if not count:
+                return "observation", "连续全丢包证据不足或采样间隔过长，等待复核。"
             for member in node["member_ids"]:
                 inv = self.discoveries.get(member)
                 if self.replied(member) or (fresh(inv, self.now) and inv["query_status"] in ("ok", "partial")):
@@ -117,7 +146,7 @@ class AlarmSnapshot:
             if any(i["device_id"] in node["member_ids"] and fresh(i, self.now)
                    and i["query_status"] == "ok" for i in self.interfaces.values()):
                 return "observation", "近期仍能读取机器接口状态，需核对 ICMP 路径和策略。"
-            return "confirmed", "管理地址连续 3 次有效探测均全丢包，且无近期在线证据。仅表示从 DEV 不可达。"
+            return "confirmed", f"管理地址连续 {count} 次有效探测均全丢包，且无近期在线证据。仅表示从 DEV 不可达。"
         if event["type"] != "interface_oper_down":
             return "observation", "暂无可核实的持续故障证据。"
         iid = event["interface_id"]
@@ -133,8 +162,8 @@ class AlarmSnapshot:
             return "observation", "当前地址表未显示该接口承载实验网段，保留为接口观察。"
         samples = [dict(r) for r in db.execute(
             """SELECT * FROM interface_status_samples WHERE interface_id=?
-               ORDER BY sampled_at DESC,sample_id DESC LIMIT 3""", (iid,))]
-        if (len(samples) != 3 or samples[0]["sampled_at"] != event["last_seen"]
-                or not all(_down(r, self.now) for r in samples)):
-            return "observation", "最近 180 秒内尚未连续取得 3 次有效接口异常样本。"
-        return "confirmed", "该接口承载实验网段，连续 3 次有效观测均为管理开启、运行关闭。"
+               ORDER BY sampled_at DESC,sample_id DESC LIMIT 4""", (iid,))]
+        count = _streak(samples, event, lambda r: r["admin_status"] == "up" and r["oper_status"] == "down")
+        if not count:
+            return "observation", "连续接口异常证据不足或采样间隔过长，等待复核。"
+        return "confirmed", f"该接口承载实验网段，连续 {count} 次有效观测均为管理开启、运行关闭。"

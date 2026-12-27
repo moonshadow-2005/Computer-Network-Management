@@ -59,7 +59,11 @@ assert.notEqual(motions()[0].attributes.path,motions()[1].attributes.path);
 assert.equal(find('data-edge-id','pair').children[1].attributes.d,find('data-edge-id','pair').children.at(-1).attributes.d);
 end.last_flow=end.flow;end.flow=null;window.NmsTopology.render(graph);
 assert.equal(all(find('data-edge-id','pair')).filter(n=>n.attributes.class?.includes('flow-delayed')).length,2);
-window.NmsTopology.replay('history-map',{pings:[],rates:[]},0);
+const history={pings:[],rates:[],replay:{frames:[{layout:0,observed:{}}],layouts:[[]],
+  nodes:[{device:'host-2',node:'R6',label:'R6'}]}};
+assert.equal(window.NmsTopology.replay('history-map',history,0),true);
+assert.equal(all(els.get('history-map')).find(n=>n.attributes['data-node-id']).attributes['data-node-id'],'R6');
+assert(!all(els.get('history-map')).some(n=>n.attributes['data-edge-id']));
 assert(!all(els.get('history-map')).some(n=>n.tag==='animateMotion'));
 els.get('flow-switch').handlers.click();assert.equal(motions().length,0);
 els.get('flow-switch').handlers.click();assert.equal(motions().length,2);

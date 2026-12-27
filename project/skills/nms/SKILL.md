@@ -35,7 +35,7 @@
 - **基础**：`health`、`overview`、`openapi --out`、`schema`、`skill`
 - **配置管理**：`devices`、`interfaces`、`addresses`（`--latest` / `--discovery`）、`discoveries`、`routes`、`topology`、`snapshots`、`config-diff --before/--after`
 - **故障管理**：`events`（`--state active|recovered`、`--evidence-limit`）、`event ID`、`evidence EVENT_ID`、`diagnostics`、`ping-samples`、`interface-status-samples`
-- **性能与计费**：`metrics`（`--kind interface_rate`）、`counter-samples`、`traffic`（`--direction in|out|both`）、`export traffic`、`traffic-pairs`、`export traffic-pairs`、`tasks`、`task ID`
+- **性能与计费**：`metrics`（`--kind interface_rate`）、`counter-samples`、`traffic`（`--direction in|out|both`）、`export traffic`、`traffic-pairs`、`traffic-matrix`、`export traffic-pairs`、`tasks`、`task ID`
 - **安全管理**：`risks`（`--state open|acknowledged|resolved`）、`risk ID`、`service-changes`、`policy`、`scan-status`、`scan-windows`（`--source-scope`、`--matched`/`--unmatched`）、`baselines`、`service-checks`
 - **运行**：`collector-runs`
 - **复合**：`brief --since 24h [--limit N]`（一次给全 health/overview/active_events/open_risks/scan_status/latest_run）
@@ -71,6 +71,7 @@
 | 性能管理 → 受控 iperf3 测试 | 任务列表 | `tasks` / `task` |
 | 计费管理 → 统计流量 | 流量统计 | `traffic` |
 | 计费管理 → 下载相同窗口的 CSV | CSV 导出 | `export traffic` |
+| 计费管理 → 流量矩阵或模拟账单的用量 | 方向统计 | `traffic-matrix` |
 | 计费管理 → 受控测试的网元对传输量 | 网元对 | `traffic-pairs` |
 | 计费管理 → 下载网元对测试传输 CSV | 网元对 CSV | `export traffic-pairs` |
 | 安全管理 → 风险记录 | 风险表 | `risks` |
@@ -188,6 +189,8 @@ nmsctl metrics --interface host-1:2 --kind interface_rate --since 24h
 nmsctl counter-samples --interface host-1:2 --since 24h
 nmsctl traffic --interface host-1:2 --from 2026-12-01T00:00:00+08:00 --to 2026-12-01T01:00:00+08:00 --direction both
 nmsctl export traffic --interface host-1:2 --from 2026-12-01T00:00:00+08:00 --to 2026-12-01T01:00:00+08:00 --out traffic.csv
+nmsctl traffic-matrix --kind links --since 1h
+nmsctl traffic-matrix --kind interfaces --since 24h --timeout 65
 nmsctl traffic-pairs --from 2026-12-01T00:00:00+08:00 --to 2026-12-01T01:00:00+08:00
 nmsctl tasks --limit 20
 ```
@@ -196,6 +199,7 @@ nmsctl tasks --limit 20
 **不能下什么结论**
 - `valid=false` 原因各异（首次样本、计数器复位/回绕、来源改变、间隔过长、查询失败等），不能统一写成 0 bit/s。
 - `coverage_pct<100` 或 `complete=false` 时不能声称流量完整或覆盖整个窗口；边界不外推。
+- `traffic-matrix` 的 `links` 按相邻 /30 链路发送端出方向计，`peer_bytes` 仅供核对。共享网段跳过。用 `flows` 查看授权记录，`configured=false` 说明尚未接入。用 `interfaces` 查看接口计数，用 `tests` 查看成功的测速。四种口径分开报告，不能相加。模拟单价、额度和本机 CSV 不会进入服务端。
 - `traffic-pairs` 只是成功 iperf3 任务的测试传输量，不是全网业务流量。
 - 映射 stale、`mapping_status` 非精确或窗口内归属变化时，不能把流量精确归到某个主机/子网对。
 - 单位：累计/差分/汇总为 byte，速率为 bit/s，RTT 为 ms，百分比 0–100；大整数用字符串，不要转浮点做精确加减。

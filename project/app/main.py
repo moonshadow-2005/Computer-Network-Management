@@ -15,12 +15,17 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
+from app.modules.accounting import Accounting
+from app.modules.iperf_drill import ReceiverExercise, ExerciseStep
+from app.modules.remediation import Center, Reject
+from app.modules.remediation_routes import register_remediation
 from app.modules.analytics import Analysis, monitoring
 from app.modules.alarm_status import AlarmSnapshot
+from app.modules.reliability import report as reliability_report
 from app.modules.assistant_routes import register_assistant
 from app.modules.fault_config import acknowledge_event, diff_snapshots
 from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
@@ -37,7 +42,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.8.3"
+APP_VERSION = "0.13.0"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -160,6 +165,7 @@ class ProbeRequest(BaseModel):
 
 
 class IperfRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     client_device_id: str
     server_device_id: str
     duration_s: int = Field(default=2, ge=1, le=3)
@@ -186,18 +192,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     tasks = IperfTaskManager(database, settings)
     limiter = WriteLimiter(database)
     analysis = Analysis(database)
+    accounting = Accounting(database, settings.flow_csv, archive=settings.flow_archive, replay=settings.flow_replay)
+    center = Center(service)
+    exercise = ReceiverExercise(tasks)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         database.initialize()
         service.start()
-        yield
-        service.stop()
+        try:
+            center.start()
+            yield
+        finally:
+            center.close()
+            service.stop()
 
     app = FastAPI(title="第 2 组网络管理系统", version=APP_VERSION, lifespan=lifespan)
     app.state.database = database
     app.state.collector = service
+    app.state.center = center
     app.state.tasks = tasks
+    app.state.exercise = exercise
 
     # Compress large static assets and JSON payloads when the client supports
     # gzip. The security headers are added in one place so every response,
@@ -268,6 +283,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return guard
 
     register_assistant(app, require_admin, reply)
+    register_remediation(app, center, write_guard("remediation"), reply)
 
     @app.get("/api/v1/auth/status", dependencies=[Depends(require_admin)])
     async def auth_status():
@@ -353,16 +369,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def analytics_css():
         return Response((WEB / "analytics.css").read_bytes(), media_type="text/css")
 
-    @app.get("/api/v1/analysis")
-    def history(from_time: str = Query(alias="from"), to_time: str = Query(alias="to"),
-                source: str = "live", slots: int = Query(60, ge=1, le=120)):
+    @app.get("/static/accounting.js", include_in_schema=False)
+    async def accounting_js():
+        return Response((WEB / "accounting.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/accounting.css", include_in_schema=False)
+    async def accounting_css():
+        return Response((WEB / "accounting.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/iperf-drill.js", include_in_schema=False)
+    async def drill_js():
+        return Response((WEB / "iperf-drill.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/remediation.js", include_in_schema=False)
+    async def remediation_js():
+        return Response((WEB / "remediation.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/remediation.css", include_in_schema=False)
+    async def remediation_css():
+        return Response((WEB / "remediation.css").read_bytes(), media_type="text/css")
+
+    @app.get("/api/v1/traffic/matrix")
+    def traffic_matrix(from_time: str = Query(alias="from"), to_time: str = Query(alias="to"),
+                       source: str = "live", kind: str = "links"):
         start, end = _window(from_time, to_time)
         try:
-            return reply(analysis.read(start, end, source, slots), data_source=source)
+            return reply(accounting.read(start, end, source, kind), data_source=source)
+        except TimeoutError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except (ValueError, OverflowError, OSError) as exc:
+            raise HTTPException(422, "请核对数据来源、统计口径和时段，最长 31 天。") from exc
+
+    @app.get("/api/v1/analysis")
+    def history(from_time: str = Query(alias="from"), to_time: str = Query(alias="to"),
+                source: str = "live", slots: int = Query(60, ge=1, le=120), replay: bool = False):
+        start, end = _window(from_time, to_time)
+        try:
+            return reply(analysis.read(start, end, source, slots, replay=replay), data_source=source)
         except TimeoutError as exc:
             raise HTTPException(503, str(exc)) from exc
         except (ValueError, OverflowError, OSError) as exc:
             raise HTTPException(422, "请选择有效数据来源和不超过 31 天的时间段。") from exc
+
+    @app.get("/static/reliability.js", include_in_schema=False)
+    async def reliability_js():
+        return Response((WEB / "reliability.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/api/v1/monitor/heartbeat")
+    async def heartbeat():
+        # Keep independent from SQLite reads so a stalled writer remains observable.
+        return reply(service.pulse.heartbeat(), data_source="live" if service.pulse.enabled else "none")
+
+    @app.get("/api/v1/monitor/reliability")
+    def reliability():
+        return reply(reliability_report(service.pulse), data_source="live" if service.pulse.enabled else "none")
 
     @app.get("/api/v1/monitoring")
     def monitoring_status():
@@ -537,7 +597,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  {"sample_id": sample_id, "sample_available": False,
                   "note": "原始样本缺失或不属于此告警；保留证据编号，不推断测量结果。"}
                  for sample_id in ids]
+        first = None
+        if evidence and event["type"] in ("ping_unreachable", "interface_oper_down"):
+            is_ping = event["type"] == "ping_unreachable"
+            table, column = (("ping_samples", "device_id") if is_ping
+                             else ("interface_status_samples", "interface_id"))
+            first = database.row(
+                f"SELECT sampled_at FROM {table} WHERE sample_id=? AND {column}=? AND data_source=?",
+                (evidence[0], event[column], event["data_source"]))
         return reply({"items": items, "total": len(evidence), "limit": limit, "offset": offset,
+                      "first_evidence_at": first["sampled_at"] if first else None,
                       "event_id": event_id, "kind": event["type"], "order": "newest_first"},
                      data_source=event["data_source"])
 
@@ -677,11 +746,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 item[key] = decode(item[key])
         return reply(data)
 
-    @app.post("/api/v1/tasks/iperf3", dependencies=[Depends(write_guard("iperf"))])
-    async def start_iperf3(body: IperfRequest):
+    @app.get("/api/v1/iperf-drill")
+    def iperf_drill():
+        data = exercise.status()
+        return reply(data, data_source="live" if data["jobs"] else "none")
+
+    @app.post("/api/v1/tasks/iperf3")
+    def start_iperf3(body: IperfRequest | ExerciseStep, actor: str = Depends(write_guard("iperf"))):
         try:
+            if isinstance(body, ExerciseStep):
+                return reply(exercise.act(body, actor), data_source="live")
             task = tasks.create(body.client_device_id, body.server_device_id,
                                 body.duration_s, body.target_bps)
+        except Reject as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
         except TaskUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
         except TaskConflict as exc:

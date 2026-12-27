@@ -62,7 +62,7 @@ class ScanPolicy:
 
 
 @dataclass
-class Window:
+class Observations:
     source: str
     target: str
     scope: str
@@ -74,7 +74,25 @@ class Window:
     ports: set[int] = field(default_factory=set)
     minutes: set[int] = field(default_factory=set)
     truncated: bool = False
+
+    def add(self, port: int, now: float, max_ports: int):
+        if not self.packets:
+            self.first = now
+        self.last = now
+        self.packets += 1  # Include retransmissions, but count each port once.
+        if len(self.ports) < max_ports:
+            self.ports.add(port)
+        elif port not in self.ports:
+            self.truncated = True
+        self.minutes.add(int(now // 60))
+
+
+@dataclass
+class Window(Observations):
     dirty: bool = False
+    # Retain the full UTC aggregate for history, but after resolution require
+    # fresh evidence before this pair can trigger another incident.
+    after_resolution: Observations | None = None
 
 
 class ScanDetector:
@@ -139,20 +157,17 @@ class ScanDetector:
                     continue
                 window = Window(source, target, self.classify(source), start, seconds, now, now)
                 self.windows[key] = window
-            window.last, window.dirty = now, True
-            window.packets += 1  # SYN retransmissions are included, not unique connection counts.
-            if len(window.ports) < self.policy.max_ports or port in window.ports:
-                window.ports.add(port)
-            else:
-                window.truncated = True
-            window.minutes.add(int(now // 60))
+            window.dirty = True
+            window.add(port, now, self.policy.max_ports)
+            if window.after_resolution is not None:
+                window.after_resolution.add(port, now, self.policy.max_ports)
 
-    def matches(self, window: Window) -> bool:
+    def matches(self, window: Observations) -> bool:
         if window.seconds == 60:
             return len(window.ports) >= self.policy.fast_ports
         return len(window.ports) >= self.policy.slow_ports and len(window.minutes) >= self.policy.slow_minutes
 
-    def _risk(self, db, window: Window):
+    def _risk(self, db, window: Observations):
         digest = hashlib.sha256(f"{self.policy.sensor_id}|{window.source}|{window.target}|{self.data_source}".encode()).hexdigest()[:24]
         rule = "tcp_port_scan_" + digest
         previous = db.execute("""SELECT * FROM risks WHERE device_id=? AND rule_id=?
@@ -172,6 +187,7 @@ class ScanDetector:
                    f"探测至少 {len(window.ports)} 个 TCP 端口" + ("；持续探测线索" if sustained else "；疑似端口扫描"))
         evidence = {"summary": summary, "basis": "入站 TCP SYN（不含 ACK/RST/FIN）；按来源与目标聚合不同目的端口",
                     "sensor_id": self.policy.sensor_id, "session_id": self.session,
+                    "capture_interface": self.policy.interface,
                     "quality_gap_at": self.quality_gap,
                     "source_ip": window.source, "target_ip": window.target, "source_scope": window.scope,
                     "window_start": stamp(window.start), "window_seconds": window.seconds,
@@ -201,10 +217,12 @@ class ScanDetector:
             self.gap(now)
         if state == "running" and self.quality_gap is not None and now - self.quality_gap < self.policy.quiet_seconds:
             state = "degraded"
+        resolved_pairs = set()
         with self.database.connect() as db:
-            # The original collector may hold a write transaction across SNMP
-            # requests. Never block capture behind it or discard dirty windows.
-            db.execute("PRAGMA busy_timeout=0")
+            # Allow short inventory commits to finish. Never wait for SQLite's
+            # default five seconds in the capture loop. Keep dirty windows on
+            # contention and let the receive loop retry on its next timed tick.
+            db.execute("PRAGMA busy_timeout=50")
             try:
                 db.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as exc:
@@ -212,32 +230,42 @@ class ScanDetector:
                     raise
                 self.counters["persistence_retries"] += 1
                 return False
+            if not db.execute("SELECT 1 FROM scan_sensors WHERE sensor_id=? AND session_id=?",
+                              (self.policy.sensor_id, self.session)).fetchone():
+                # A replacement listener owns this sensor. Its predecessor
+                # cannot extend or clear risks after the handover.
+                return False
             for window in sorted(self.windows.values(), key=lambda x: (x.last, x.seconds)):
                 if not window.dirty:
                     continue
-                matched = self.matches(window)
+                candidate = window.after_resolution or window
+                matched = self.matches(candidate)
                 db.execute("""INSERT INTO scan_windows(sensor_id,session_id,source_ip,target_ip,source_scope,
                     window_start,window_seconds,first_seen,last_seen,syn_packets,port_count,ports,
                     ports_truncated,active_minutes,matched,data_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(sensor_id,session_id,source_ip,target_ip,window_start,window_seconds)
                     DO UPDATE SET last_seen=excluded.last_seen,syn_packets=excluded.syn_packets,
                     port_count=excluded.port_count,ports=excluded.ports,ports_truncated=excluded.ports_truncated,
-                    active_minutes=excluded.active_minutes,matched=excluded.matched""",
+                    active_minutes=excluded.active_minutes,matched=MAX(scan_windows.matched,excluded.matched)""",
                     (self.policy.sensor_id, self.session, window.source, window.target, window.scope,
                      stamp(window.start), window.seconds, stamp(window.first), stamp(window.last), window.packets,
                      len(window.ports), encode(sorted(window.ports)[:32]), int(window.truncated or len(window.ports) > 32),
                      len(window.minutes), int(matched), self.data_source))
                 if matched:
-                    self._risk(db, window)
+                    self._risk(db, candidate)
             # Unknown capture state, restart warm-up, drops or timing gaps never clear alarms.
             if state == "running" and now - self.healthy_since >= self.policy.quiet_seconds:
                 for risk in db.execute("""SELECT * FROM risks WHERE device_id=? AND rule_id LIKE 'tcp_port_scan_%'
                         AND state IN ('open','acknowledged') AND last_seen<=? AND data_source=?""",
                         (self.policy.device_id, stamp(now - self.policy.quiet_seconds), self.data_source)).fetchall():
                     evidence = decode(risk["evidence"], {})
-                    if evidence.get("sensor_id") != self.policy.sensor_id:
+                    if (evidence.get("sensor_id") != self.policy.sensor_id
+                            or evidence.get("target_ip") not in self.targets
+                            or (self.policy.interface and self.policy.interface != evidence.get("capture_interface"))):
                         continue
-                    evidence["resolution"] = "采集持续可用期间，至少 300 秒未再命中扫描阈值；不代表漏洞修复或来源安全。"
+                    evidence["resolution"] = (f"采集持续可用期间，至少 {self.policy.quiet_seconds} 秒未再命中扫描阈值。"
+                                              "不能据此判断漏洞已修复或来源安全。")
+                    resolved_pairs.add((evidence.get("source_ip"), evidence["target_ip"]))
                     db.execute("UPDATE risks SET state='resolved',resolved_at=?,evidence=? WHERE risk_id=?",
                                (stamp(now), encode(evidence), risk["risk_id"]))
                     record_risk_event(db, risk["risk_id"], "resolved", risk["state"], "resolved",
@@ -253,6 +281,9 @@ class ScanDetector:
         self.windows = {key: window for key, window in self.windows.items() if window.start + window.seconds > now}
         for window in self.windows.values():
             window.dirty = False
+            if (window.source, window.target) in resolved_pairs:
+                window.after_resolution = Observations(window.source, window.target, window.scope,
+                                                       window.start, window.seconds, now, now)
         return True
 
 
