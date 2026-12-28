@@ -899,6 +899,7 @@ function createTrend(prefix) {
       entry => trendRange(entry.group) + ' · ' + entry.group.count + ' 条');
     plot(current?.samples || []);
     trendHistory(ping, samples);
+    globalThis.NmsPerfMap?.readings(prefix, samples.at(-1), series);
     if (message) { summary.textContent = message; return; }
     const totalValid = groups.reduce((sum, group) => sum + group.count, 0);
     const loaded = samples.length;
@@ -1291,6 +1292,7 @@ async function refresh(background = false) {
     } else {
       failures.push('逻辑拓扑');
       if (typeof NmsTopology !== 'undefined') NmsTopology.clear();
+      globalThis.NmsPerfMap?.clear();
       failed('topology-summary', topologyResult.reason);
       $('topology-diagram').replaceChildren();
       $('topology-edges').replaceChildren();
@@ -1483,8 +1485,10 @@ async function refresh(background = false) {
       if (!isCurrent()) return;
       const pingSelect = $('ping-trend-device');
       const pingDevices = pingTargets(devices.items, diagnostics?.items, pingSelect.children);
+      const demoTarget = interfaces.items.length && interfaces.items.every(i => i.data_source === 'sample')
+        ? pingDevices.find(d => d.device_id === 'sample-host-1') : null;
       setOptions(pingSelect, pingDevices.map(item => ({value:item.device_id,
-        label:`${deviceName(item.device_id)} · ${item.address}`})), pingSelect.value || pingDevices[0]?.device_id, item => item.label);
+        label:`${deviceName(item.device_id)} · ${item.address}`})), pingSelect.value || demoTarget?.device_id || pingDevices[0]?.device_id, item => item.label);
       return loadPingTrend(pingSelect.value);
     });
     const metricSelect = $('metric-trend-interface');
@@ -1494,6 +1498,7 @@ async function refresh(background = false) {
       label:`${item.interface_id} · ${item.description || '未命名接口'} · ${named(item.data_source)}`})), preferredInterface, item => item.label);
     await Promise.all([snapshotsReady, faultsReady, pingReady, loadMetricTrend(metricSelect.value)]);
     if (!isCurrent()) return;
+    globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items);
     const select = $('traffic-interface'), current = select.value; select.replaceChildren();
     if (!interfaces.items.length) {
       const option = document.createElement('option'); option.value = '';

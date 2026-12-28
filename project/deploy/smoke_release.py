@@ -211,6 +211,8 @@ async def smoke(extracted: pathlib.Path) -> None:
                 "首页未返回 HTML。")
         for path, media_type in (("/static/style.css", "text/css"),
                                  ("/static/app.js", "javascript"),
+                                 ("/static/performance-map.js", "javascript"),
+                                 ("/static/performance-map.css", "text/css"),
                                  ("/static/iperf-evidence.js", "javascript"),
                                  ("/static/iperf-evidence.css", "text/css"),
                                  ("/static/accounting.css", "text/css"),

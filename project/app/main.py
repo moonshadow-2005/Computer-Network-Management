@@ -43,7 +43,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.1-perf.2"
+APP_VERSION = "0.13.1-perf.3"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -377,6 +377,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/static/accounting.css", include_in_schema=False)
     async def accounting_css():
         return Response((WEB / "accounting.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/performance-map.js", include_in_schema=False)
+    async def performance_map_js():
+        return Response((WEB / "performance-map.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/performance-map.css", include_in_schema=False)
+    async def performance_map_css():
+        return Response((WEB / "performance-map.css").read_bytes(), media_type="text/css")
 
     @app.get("/static/iperf-evidence.css", include_in_schema=False)
     async def evidence_css():
