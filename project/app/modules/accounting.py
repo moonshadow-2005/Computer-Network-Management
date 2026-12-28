@@ -19,7 +19,7 @@ from app.core.network_inventory import registered_nodes
 from app.modules.alarm_status import course_network
 from app.modules.analytics import ByteSum, epoch, stamp
 from app.modules.flow_archive import archive_report
-from app.modules.perf_accounting import UINT64_MAX, pair_traffic_report
+from app.modules.perf_accounting import MAX_GAP_S, UINT64_MAX, pair_traffic_report
 
 
 MAPPING_TTL = 300
@@ -167,7 +167,8 @@ _TOTALS = """
         SELECT in_delta_bytes,out_delta_bytes,interval_start,sampled_at
         FROM metric_samples
         WHERE interface_id=? AND data_source=? AND sampled_at>? AND sampled_at<=?
-          AND valid=1 AND interval_start>=? AND interval_start<sampled_at
+          AND valid=1 AND coalesce(invalid_reason,'')='' AND interval_start>=? AND interval_start<sampled_at
+          AND (strftime('%s',sampled_at) - strftime('%s',interval_start)) BETWEEN 1 AND ?
           AND length(in_delta_bytes) BETWEEN 1 AND 20 AND length(out_delta_bytes) BETWEEN 1 AND 20
           AND (length(in_delta_bytes)<20 OR in_delta_bytes<=?)
           AND (length(out_delta_bytes)<20 OR out_delta_bytes<=?)
@@ -201,7 +202,7 @@ class _Coverage:
 
 def _totals(db, interface, source, start, end):
     maximum = str(UINT64_MAX)
-    result = db.execute(_TOTALS, (interface, source, start, end, start, maximum, maximum)).fetchone()
+    result = db.execute(_TOTALS, (interface, source, start, end, start, MAX_GAP_S, maximum, maximum)).fetchone()
     if result["samples"] and result["covered"] is None:
         raise TimeoutError("计数区间重叠或时间异常，请先核对接口原始样本。")
     return result

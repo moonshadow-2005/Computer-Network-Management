@@ -13,7 +13,7 @@ from app.main import create_app
 from app.modules.accounting import Accounting
 from app.modules.analytics import epoch, stamp
 from app.modules.discovery import store_inventory
-from app.modules.perf_accounting import pair_traffic_report
+from app.modules.perf_accounting import pair_traffic_report, traffic_report
 
 START = "2026-10-13T09:00:00Z"
 END = "2026-10-13T09:01:00Z"
@@ -211,6 +211,34 @@ def test_interface_avoids_overlap_and_invalid_values(database):
     metric(database, L, 5, 11, 1)  # overlaps despite low overall coverage
     with pytest.raises(TimeoutError, match="重叠"):
         Accounting(database).read(START, END, "live", "interfaces")
+
+
+def test_links_and_bills_apply_the_same_validity_rules_as_interface_reports(database):
+    inventory(database, L, 1)
+    inventory(database, R, 2)
+    for port, tx, rx in [(L, 17, 9), (R, 10, 16)]:
+        metric(database, port, 0, 60, tx, rx)  # exactly the maximum gap
+        metric(database, port, 60, 121, 100, 200)  # stale valid flag
+        metric(database, port, 121, 130, 500, 600)
+        metric(database, port, 130, 135, 700, 800, valid=False)
+    with database.connect() as db:
+        db.execute("UPDATE metric_samples SET invalid_reason='counter_discontinuity' WHERE sampled_at=?",
+                   (at(130),))
+
+    reports = Accounting(database)
+    single = traffic_report(database, L, START, at(135))
+    ports = reports.read(START, at(135), "live", "interfaces")["items"]
+    links = reports.read(START, at(135), "live", "links")["items"]
+    interface = next(row for row in ports if row["interface"] == L)
+    link = next(row for row in links if row["interface"] == L)
+    assert single["out_bytes"] == interface["outbound"] == link["bytes"] == "17"
+    assert single["in_bytes"] == interface["inbound"] == "9"
+    assert link["peer_bytes"] == "16" and link["difference_bytes"] == "1"
+    assert single["covered_s"] == interface["covered"] == link["covered"] == link["peer_covered"] == 60
+    assert interface["samples"] == link["samples"] == 1
+
+    missing = reports.read(at(60), at(135), "live", "links")["items"]
+    assert len(missing) == 2 and all(r["bytes"] is None and r["peer_bytes"] is None for r in missing)
 
 
 def test_remote_export_groups_known_aliases_only_and_deduplicates_ids(database, tmp_path):
