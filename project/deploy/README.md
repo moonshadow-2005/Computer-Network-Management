@@ -48,7 +48,7 @@ bash /tmp/nms-install/install_dev_release.sh /tmp/nms-install/nms-team2-release.
 
 ## 3. 更新与回退
 
-已有部署使用更新器，将更新脚本及校验辅助文件与发布包放到同一临时目录，按实际路径执行：
+已有部署使用更新器。将 `upgrade_dev_release.sh`、`verify_release.py`、`restore_dev_database.py`、`systemd_state.sh` 与发布包放到同一临时目录。以下命令中的路径和摘要应与实际文件一致。
 
 ```bash
 NMS_RELEASE_SHA256='替换为新包真实摘要'
@@ -57,18 +57,20 @@ bash /tmp/nms-update/upgrade_dev_release.sh /tmp/nms-update/nms-team2-release.ta
 
 更新器校验包，备份代码、unit 和 SQLite，再停止服务并替换代码。新版本需通过 health 和数据库检查；失败时保留失败数据库副本，并在确认服务停止后恢复原代码、unit 和升级前数据库。不能确认停止时保留现状与备份，不替换数据库。配置文件不被覆盖。
 
-备份位于 `/var/lib/nms-team2/deploy-backups/`，由维护者核对后管理。升级前记录 `nms-scan-sensor` 是否运行，并确认没有正在执行的测速或采集。被动传感器会随主服务停止。若此前正在运行，升级或回退后应在主服务和数据库检查通过后执行 `systemctl start nms-scan-sensor`，再从 `/api/v1/security/scan-status` 核对心跳。大库迁移会额外复制一份数据库，需预留磁盘空间，并按实测复制耗时评估更新器的 30 秒健康检查窗口。本地测试包含 mock systemd 的回退逻辑，不等于所有现场失败分支都已演练。
+备份位于 `/var/lib/nms-team2/deploy-backups/`，由维护者核对后管理。升级前记录 `nms-scan-sensor` 是否运行，并确认没有正在执行的测速或采集。升级脚本记住被动传感器的运行状态。原先运行的传感器随主服务停止，升级或回退时由脚本一并启动并检查心跳。原先关闭的传感器保持关闭。完成后可通过 `/api/v1/security/scan-status` 复核。大库迁移会额外复制一份数据库，需预留磁盘空间，并按实测复制耗时评估更新器的 30 秒健康检查窗口。本地测试包含 mock systemd 的回退逻辑，不等于所有现场失败分支都已演练。
 
 ## 4. 日常操作与访问
 
 ```bash
 systemctl status --no-pager nms-team2
-systemctl restart nms-team2
 curl --fail http://127.0.0.1:8000/api/v1/health
+curl --fail 'http://127.0.0.1:8000/api/v1/iperf/coverage?source=live'
 journalctl -u nms-team2 -n 50 --no-pager
 ```
 
-需要停止或启动时分别用 `systemctl stop nms-team2`、`systemctl start nms-team2`。浏览器通过本机 SSH 转发访问，具体方法见[实验配置](../docs/实验环境配置.md)。管理服务保持回环监听，数据库升级前停止旧服务并使用支持 Unix 私有权限的文件系统。
+上述检查只读取状态和历史。2026-12-28 的 DEV 部署为 0.13.1，数据库为 v5。健康响应的 `data.iperf3_allowed_devices` 列出服务配置的端点，覆盖响应的 `data.covered` 与 `data.total` 显示有成功记录的方向数与总方向数。当日 R1、R6、R9 之间六个方向各完成一次 1 秒、2 Mbit/s 的短测。仅重新部署代码不会给新机器配置端点 SSH 授权。
+
+如需手动重启，先确认当前任务已结束并记录传感器状态，再执行 `systemctl restart nms-team2`，复核原先运行的服务及其心跳。需要停止或启动时分别用 `systemctl stop nms-team2`、`systemctl start nms-team2`。浏览器通过本机 SSH 转发访问，具体方法见[实验配置](../docs/实验环境配置.md)。管理服务保持回环监听，数据库升级前停止旧服务并使用支持 Unix 私有权限的文件系统。
 
 ## 本机加密自动授权
 
