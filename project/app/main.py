@@ -685,9 +685,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "计数区间重叠或数据异常，请核对接口原始样本。") from exc
         report["direction"] = direction
         if direction == "in":
-            report["out_bytes"] = None
+            report["out_bytes"] = report["out_avg_bps"] = None
         if direction == "out":
-            report["in_bytes"] = None
+            report["in_bytes"] = report["in_avg_bps"] = None
         return report
 
     # Keep historical SQLite scans off the event loop serving live requests.
@@ -706,14 +706,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         attribution = report["attribution"]
         writer.writerow(["interface_id", "from", "to", "direction", "bytes", "coverage_pct", "complete", "data_source",
                          "device_id", "networks", "mapping_status", "exact_host_pair",
-                         "covered_s", "uncovered_s", "valid_intervals", "invalid_intervals"])
+                         "covered_s", "uncovered_s", "valid_intervals", "invalid_intervals", "avg_bps"])
         for selected in (("in", "out") if direction == "both" else (direction,)):
             writer.writerow([interface_id, report["from"], report["to"], selected, report[f"{selected}_bytes"],
                              report["coverage_pct"], report["complete"], report["data_source"],
                              attribution["device_id"], ";".join(attribution["networks"]),
                              attribution["mapping_status"], attribution["exact_host_pair"],
                              report["covered_s"], report["uncovered_s"],
-                             len(report["metric_sample_ids"]), len(report["invalid_intervals"])])
+                             len(report["metric_sample_ids"]), len(report["invalid_intervals"]),
+                             report[f"{selected}_avg_bps"]])
         return Response("\ufeff" + file.getvalue(), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": "attachment; filename=traffic-report.csv"})
 

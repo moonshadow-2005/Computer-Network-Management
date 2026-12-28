@@ -175,6 +175,8 @@ def traffic_report(database: Database, interface_id: str, start: str, end: str) 
         "in_bytes": str(received) if metric_ids else None,
         "out_bytes": str(sent) if metric_ids else None,
         "covered_s": covered, "uncovered_s": window_s - covered,
+        "in_avg_bps": received * 8 / covered if covered else None,
+        "out_avg_bps": sent * 8 / covered if covered else None,
         "coverage_pct": round(100.0 * covered / window_s, 2),
         "complete": continuous and previous_end == end and not invalid,
         "invalid_intervals": invalid,
@@ -194,7 +196,7 @@ def transfer_bytes(task) -> tuple[int | None, str | None]:
     if not task["started_at"] or not task["finished_at"]:
         return None, "invalid_window"
     try:
-        if _seconds(task["started_at"], task["finished_at"]) < 0:
+        if _seconds(task["started_at"], task["finished_at"]) <= 0:
             return None, "invalid_window"
     except (TypeError, ValueError):
         return None, "invalid_window"

@@ -68,6 +68,8 @@ def run_task(manager, monkeypatch):
     def run(client, server):
         start = Mock(side_effect=[server, client])
         monkeypatch.setattr(subprocess, "Popen", start)
+        times = iter(["2026-10-13T10:00:00Z", "2026-10-13T10:00:01Z", "2026-10-13T10:00:03Z"])
+        monkeypatch.setattr("app.modules.iperf_tasks.utc_now", lambda: next(times))
         task = manager.create("host-1", "host-2")
         workers.pop().run()
         assert not manager._active and not manager._endpoints

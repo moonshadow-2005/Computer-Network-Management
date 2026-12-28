@@ -141,6 +141,9 @@ def test_api_and_csv_preserve_the_same_window_and_exact_coverage(database, direc
                 assert float(row["uncovered_s"]) == result["uncovered_s"] == 1
                 assert int(row["valid_intervals"]) == len(result["metric_sample_ids"]) == 1
                 assert int(row["invalid_intervals"]) == len(result["invalid_intervals"]) == 0
+                assert float(row["avg_bps"]) == result[row["direction"] + "_avg_bps"] == int(row["bytes"]) * 8 / 10
+                if direction != "both":
+                    assert result["out_avg_bps" if direction == "in" else "in_avg_bps"] is None
                 assert row["complete"] == "False" and not result["complete"]
                 assert row["data_source"] == result["data_source"] == "sample"
     asyncio.run(check())
@@ -219,3 +222,21 @@ def test_one_corrupt_transfer_cannot_invalidate_or_inflate_other_receipts(databa
     assert reasons["sent"] == "invalid_result"
     for key in ("truncated", "nondecimal", "overflow"):
         assert reasons[key] == "received_bytes_unavailable"
+
+
+def test_weighted_rate_uses_measured_seconds_and_keeps_real_zero(database):
+    # Initial demo interval: 125 B in 10 s. Next: 25 B in 2 s.
+    record_counter(database, PORT, 9007199254741143, 9007199254742243, at(12), 1100, 0, "sample")
+    window = report(database, 0, 20)
+    assert window["covered_s"] == 12 and window["uncovered_s"] == 8
+    assert window["in_avg_bps"] == 150 * 8 / 12
+    assert report(database, 10, 12)["out_avg_bps"] == 0
+    assert report(database, 12, 20)["out_avg_bps"] is None
+
+
+def test_impossible_zero_duration_not_counted(database):
+    with database.connect() as db:
+        db.execute("UPDATE tasks SET finished_at=started_at")
+    pairs = pair_traffic_report(database, at(0), at(5))
+    assert pairs["items"] == []
+    assert pairs["excluded_tasks"] == [{"task_id": "sample-iperf-1", "reason": "invalid_window"}]
