@@ -43,7 +43,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.1"
+APP_VERSION = "0.13.2"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -385,6 +385,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/static/performance-map.css", include_in_schema=False)
     async def performance_map_css():
         return Response((WEB / "performance-map.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/pricing.css", include_in_schema=False)
+    async def pricing_css():
+        return Response((WEB / "pricing.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/pricing-model.js", include_in_schema=False)
+    async def pricing_model_js():
+        return Response((WEB / "pricing-model.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/pricing-data.js", include_in_schema=False)
+    async def pricing_data_js():
+        return Response((WEB / "pricing-data.js").read_bytes(), media_type="application/javascript")
+
+    @app.get("/static/pricing.js", include_in_schema=False)
+    async def pricing_js():
+        return Response((WEB / "pricing.js").read_bytes(), media_type="application/javascript")
 
     @app.get("/static/iperf-evidence.css", include_in_schema=False)
     async def evidence_css():

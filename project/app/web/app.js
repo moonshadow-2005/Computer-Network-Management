@@ -1582,8 +1582,28 @@ $('config-diff-form').addEventListener('submit', async event => {
 // A port change invalidates only the interface summary. Test transfers
 // depend on the time window, regardless of the observed port or direction.
 let trafficRequestId = 0, interfaceRevision = 0;
+function clearPricing() {
+  const box=$('pricing-dashboard');
+  if(box){box.hidden=true;box.replaceChildren();}
+}
+async function showPricing(report,params,current) {
+  const box=$('pricing-dashboard');
+  if(!box || !globalThis.NmsPricingData || !report.covered_s)return;
+  box.hidden=false;
+  box.textContent='正在核对速率区间与套餐费用…';
+  try {
+    const data=await globalThis.NmsPricingData.load(report,params);
+    if(!current())return;
+    box.replaceChildren();
+    if(data.bytes==null){box.hidden=true;return;}
+    globalThis.NmsPricingUI.render(box,data);
+  } catch {
+    if(current())box.textContent='暂时无法比较套餐，请核对流量和有效区间。原始报表仍可查看。';
+  }
+}
 function invalidateInterfaceReport() {
   ++interfaceRevision;
+  clearPricing();
   for (const id of ['traffic-csv','traffic-evidence','traffic-evidence-note']) $(id).hidden = true;
   $('traffic-result').textContent = '查询条件已变更，请点击统计流量。';
 }
@@ -1601,7 +1621,7 @@ for (const id of ['traffic-15m','traffic-1h']) $(id).addEventListener('click',in
 $('traffic-form').addEventListener('submit', async event => {
   const requestId = ++trafficRequestId, revision = interfaceRevision;
   const isCurrent = () => requestId === trafficRequestId;
-  event.preventDefault(); $('traffic-csv').hidden = true;
+  event.preventDefault(); clearPricing(); $('traffic-csv').hidden = true;
   $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = true;
   globalThis.NmsPerfMap?.pairs(null);
   const pairsOnly = $('traffic-interface').disabled;
@@ -1639,6 +1659,7 @@ $('traffic-form').addEventListener('submit', async event => {
       const a = x.attribution;
       const mapping = a ? `\n观测设备：${show(a.device_id)}\n子网：${a.networks.join('、') || '未确认'}（${named(a.mapping_status)}）\n入方向：${a.in_direction}；出方向：${a.out_direction}\n${a.note}` : '';
       $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}${details}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
+      void showPricing(x,params,()=>isCurrent() && revision===interfaceRevision);
       $('traffic-csv').href = base + '/traffic/export.csv?' + params; $('traffic-csv').hidden = false;
       if (['sample','live'].includes(x.data_source) && x.metric_sample_ids?.length + x.invalid_intervals.length <= 4096) {
         $('traffic-evidence').href = base + '/traffic/evidence.zip?' + params;
