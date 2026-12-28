@@ -27,6 +27,26 @@ for(const wrong of ['2024-02-30T15:30:00Z','2024-03-03T24:00:00Z','2024-03-03T15
 }
 assert.throws(()=>localFlows(header+record+record.replace('993','994'),from,to));
 assert.throws(()=>localFlows('start,end,dst,bytes',from,to));
+const start='2026-10-13T09:00:00Z',end='2026-10-13T09:01:00Z';
+const first=start+','+end+',R1,R6,17,a\n';
+const second=end+',2026-10-13T09:02:00Z,R1,R6,108,a\n';
+const later='2026-10-13T09:02:00Z';
+for(const body of [first+second,second+first])
+  for(const [begin,finish] of [[start,end],[end,later],[later,'2026-10-13T09:03:00Z']])
+    assert.throws(()=>localFlows(header+body,begin,finish),/flow_id/);
+const repeated=localFlows(header+first.repeat(2)+second.replace(',a',',b').repeat(2),start,end);
+assert.equal(repeated.items[0].bytes,17n);
+assert.deepEqual(repeated.counts,{invalid:0,outside:2,duplicate:1,internal:0,used:1});
+const millis=Date.parse(start)+120;
+const fractions=localFlows(header+`${start},2026-10-13T09:01:00.000100Z,R1,R6,100,a
+${start},2026-10-13T09:01:00.000000001Z,R1,R6,100,b
+${start},2026-10-13T09:01:00.000000000Z,R1,R6,1,c
+2026-10-13T17:00+08,2026-10-13T17:00:59.999999999+0800,R1,R6,2,d
+2026-10-13 17:00:00.1200+08:00,${millis},R1,R6,4,e
+2026-10-13T09:00:00.120000001Z,${millis},R1,R6,100,f
+2026-10-13T10:00:00+00:60,${end},R1,R6,100,g`,start,end);
+assert.deepEqual(fractions.items,[{src:'R1',dst:'R6',bytes:7n,samples:3}]);
+assert.deepEqual(fractions.counts,{invalid:2,outside:2,duplicate:0,internal:0,used:3});
 const pairs=directions([...parsed.items,{src:'a',dst:'b',bytes:'10'},{src:'a',dst:'c',bytes:null}]);
 assert.equal(pairs.length,2);assert.equal(pairs[0].bytes,9007199254741003n);assert.equal(pairs[1].bytes,0n);
 console.log('计费检查通过，覆盖精确金额、阶梯与预算、北京时间账期、CSV 归属、去重和缺测。');

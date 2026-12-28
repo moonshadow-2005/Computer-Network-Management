@@ -45,6 +45,23 @@
       default:return [t-Number(key)*3600000,t];
     }
   }
+  // Keep fractional seconds as decimal digits, matching the server. Date.parse
+  // alone drops sub-millisecond precision and rolls 30 February into March.
+  function flowTime(s){
+    function parts(seconds,digits=''){
+      let n=digits.length;
+      while(n&&digits[n-1]==='0')n--;
+      return [seconds,digits.slice(0,n)];
+    }
+    if(/^\d{13}$/.test(s))return parts(Number(s.slice(0,10)),s.slice(10));
+    const m=/^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::(\d\d)(?:\.(\d+))?)?(?:Z|([+-](?:[01]\d|2[0-3]))(?::?([0-5]\d))?)$/.exec(s);
+    if(!m||m[1].startsWith('0000'))return null;
+    const wall=m[1]+'T'+m[2]+':'+(m[3]||'00'), check=Date.parse(wall+'Z');
+    if(!Number.isFinite(check)||new Date(check).toISOString().slice(0,19)!==wall)return null;
+    const zone=(m[5]||'+00')+':'+(m[6]||'00');
+    return parts(Date.parse(wall+zone)/1000,m[4]);
+  }
+  const compareTime=(a,b)=>a[0]-b[0]||(a[1]===b[1]?0:a[1]<b[1]?-1:1);
   function localFlows(text,from,to){
     const lines=text.trim().split(/\r?\n/);
     const fields=lines.shift().split(',').map(s=>s.trim().toLowerCase());
@@ -53,31 +70,23 @@
     const indices=keys.map(opts=>fields.findIndex(k=>opts.includes(k)));
     if(keys.some(opts=>fields.filter(k=>opts.includes(k)).length!==1)||fields.filter(k=>k==='flow_id').length>1)
       throw Error('请检查 CSV 表头，需要 start,end,src,dst,bytes 五列，可附 flow_id。');
-    function parse(s){
-      if(/^\d{13}$/.test(s))return Number(s);
-      // Date.parse silently rolls 30 February into March. Reject normalized dates.
-      const m=/^(\d{4}-\d\d-\d\d)[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.exec(s);
-      if(!m||m[1].startsWith('0000'))return NaN;
-      const day=Date.parse(m[1]+'T00:00:00Z');
-      return Number.isFinite(day)&&new Date(day).toISOString().slice(0,10)===m[1]?Date.parse(s):NaN;
-    }
-    const id=fields.indexOf('flow_id'),seen=new Map(),pairs=new Map(),low=Date.parse(from),high=Date.parse(to);
+    const id=fields.indexOf('flow_id'),seen=new Map(),pairs=new Map(),low=flowTime(from),high=flowTime(to);
+    if(!low||!high||compareTime(low,high)>=0)throw Error('请填写有效时间，结束应晚于开始。');
     const counts={invalid:0,duplicate:0,outside:0,internal:0,used:0};
     for(const line of lines){
       const values=line.split(',').map(s=>s.trim());
       const [start,end,src,dst,n]=indices.map(i=>values[i]||'');
-      const a=parse(start),b=parse(end),uid=values[id];
-      if(values.length!==fields.length||!(a<=b)||!/^\d{1,24}$/.test(n)||
+      const a=flowTime(start),b=flowTime(end),uid=values[id];
+      if(values.length!==fields.length||!a||!b||compareTime(a,b)>0||!/^\d{1,24}$/.test(n)||
           ![src,dst].every(v=>/^[a-z0-9_:.-]{1,80}$/i.test(v))||(id>=0&&(!uid||uid.length>128))){counts.invalid++;continue;}
-      if(a<low||a>=high||b>high){counts.outside++;continue;}
+      const duplicate=id>=0&&seen.has(uid);
       if(id>=0){
         const row=[start,end,src,dst,n].join(',');
-        if(seen.has(uid)){
-          if(seen.get(uid)!==row)throw Error('同一个 flow_id 对应不同内容，已停止统计。请检查导出记录。');
-          counts.duplicate++;continue;
-        }
+        if(duplicate&&seen.get(uid)!==row)throw Error('同一个 flow_id 对应不同内容，已停止统计。请检查导出记录。');
         seen.set(uid,row);
       }
+      if(compareTime(a,low)<0||compareTime(a,high)>=0||compareTime(b,high)>0){counts.outside++;continue;}
+      if(duplicate){counts.duplicate++;continue;}
       if(src===dst){counts.internal++;continue;}
       const key=src+','+dst;
       const r=pairs.get(key)||{src,dst,bytes:0n,samples:0};

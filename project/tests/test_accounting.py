@@ -13,6 +13,7 @@ from app.main import create_app
 from app.modules.accounting import Accounting
 from app.modules.analytics import epoch, stamp
 from app.modules.discovery import store_inventory
+from app.modules.perf_accounting import pair_traffic_report
 
 START = "2026-10-13T09:00:00Z"
 END = "2026-10-13T09:01:00Z"
@@ -96,6 +97,50 @@ def test_unreliable_assignment_never_creates_a_link(database, reason):
             db.execute("UPDATE interfaces SET data_source='sample' WHERE interface_id=?", (R,))
     metric(database, L, 0, 60, 10)
     assert not Accounting(database).read(START, END, "live", "links")["items"]
+
+
+@pytest.mark.parametrize("claim", [{"extra": True}, {"status": "partial"}, {"shared": True}])
+def test_conflicting_address_cannot_hide_behind_an_ineligible_port(database, claim):
+    inventory(database, L, 1)
+    inventory(database, R, 2)
+    # A third interface also claims 192.168.1.2 for the middle 30 seconds.
+    # Its own counters cannot be attributed, but the address still conflicts.
+    inventory(database, "r-0-5:6", 2, 15, **claim)
+    inventory(database, "r-0-5:6", 5, 45, shared=True)
+    for begin, end, amount in ((0, 14, 10), (14, 16, 111), (16, 45, 222), (45, 60, 33)):
+        metric(database, L, begin, end, amount)
+    report = Accounting(database).read(START, END, "live", "links")
+    row = next(r for r in report["items"] if r["src"] == "R1")
+    assert (row["bytes"], row["covered"], row["mapped"]) == ("43", 29, 30)
+
+
+def test_duplicate_address_expires_and_other_sources_do_not_block_a_link(database):
+    inventory(database, L, 1)
+    inventory(database, R, 2)
+    inventory(database, "r-0-5:6", 2, -280, extra=True)  # expires at t=20
+    inventory(database, "host-1:6", 2, 30, source="sample")
+    metric(database, L, 0, 20, 111)
+    metric(database, L, 20, 60, 22)
+    report = Accounting(database).read(START, END, "live", "links")
+    row = next(r for r in report["items"] if r["src"] == "R1")
+    assert (row["bytes"], row["covered"], row["mapped"]) == ("22", 40, 40)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_sample_inventory_cannot_close_a_live_mapping_or_clear_a_live_conflict(database, conflict):
+    inventory(database, L, 1)
+    inventory(database, R, 2)
+    if conflict:
+        inventory(database, "r-0-5:6", 2, status="partial")
+    # A sample round on the same device ID must not end a live interval.
+    inventory(database, "r-0-5:6" if conflict else R, 5, 20, source="sample", shared=True)
+    metric(database, L, 20, 60, 42)
+    report = Accounting(database).read(START, END, "live", "links")
+    if conflict:
+        assert report["items"] == []
+    else:
+        row = next(r for r in report["items"] if r["src"] == "R1")
+        assert (row["bytes"], row["covered"], row["mapped"]) == ("42", 40, 60)
 
 
 def test_coverage_only_while_both_mappings_hold(database):
@@ -194,6 +239,38 @@ def test_remote_export_groups_known_aliases_only_and_deduplicates_ids(database, 
     assert not fresh["has_ids"] and fresh["items"][0]["bytes"] == "5"
 
 
+def test_csv_checks_flow_ids_across_billing_windows(database, tmp_path):
+    path = tmp_path / "export.csv"
+    first = f"{START},{END},R1,R6,17,a\n"
+    second = f"{END},{at(120)},R1,R6,108,a\n"
+    reports = Accounting(database, path)
+    for body in (first + second, second + first):
+        path.write_text(CSV + body, encoding="utf-8")
+        for begin, finish in [(START, END), (END, at(120)), (at(120), at(180))]:
+            with pytest.raises(TimeoutError, match="流记录不可用"):
+                reports.read(begin, finish, "live", "flows")
+    path.write_text(CSV + first * 2 + second.replace(",a", ",b") * 2, encoding="utf-8")
+    result = reports.read(START, END, "live", "flows")
+    assert result["items"][0]["bytes"] == "17"
+    assert result["counts"] == dict(invalid=0, outside=2, unknown=0, duplicate=1, internal=0, used=1)
+
+
+def test_csv_compares_fractional_seconds_without_truncation(database, tmp_path):
+    path = tmp_path / "export.csv"
+    millis = epoch(START) * 1000 + 120
+    path.write_text(CSV + f"""{START},2026-10-13T09:01:00.000100Z,R1,R6,100,a
+{START},2026-10-13T09:01:00.000000001Z,R1,R6,100,b
+{START},2026-10-13T09:01:00.000000000Z,R1,R6,1,c
+2026-10-13T17:00+08,2026-10-13T17:00:59.999999999+0800,R1,R6,2,d
+2026-10-13 17:00:00.1200+08:00,{millis},R1,R6,4,e
+2026-10-13T09:00:00.120000001Z,{millis},R1,R6,100,f
+2026-10-13T10:00:00+00:60,{END},R1,R6,100,g
+""", encoding="utf-8")
+    result = Accounting(database, path).read(START, END, "live", "flows")
+    assert result["items"] == [dict(src="R1", dst="R6", bytes="7", samples=3)]
+    assert result["counts"] == dict(invalid=2, outside=2, unknown=0, duplicate=0, internal=0, used=3)
+
+
 @pytest.mark.parametrize("body", [
     "missing-header\n", CSV.rstrip() + ",flow_id\n",
     CSV + f"{START},{END},R1,R6,17,id\n{START},{END},R1,R6,18,id\n",
@@ -229,6 +306,34 @@ def test_test_transfers_merge_logical_aliases_without_sample_leakage(database):
                          (str(n), src, dest, START, START, END, json.dumps(dict(received_bytes=2**n)), source))
     r = Accounting(database).read(START, END, "live", "tests")
     assert r["items"] == [dict(src="R1", dst="R6", bytes="3", samples=2)]
+
+
+def test_matrix_and_pairs_share_validated_receipts_and_one_snapshot(database, monkeypatch):
+    def finish(task, **result):
+        # Simulate a task worker committing over a different WAL connection.
+        with Database(database.path).connect() as conn:
+            conn.execute("""INSERT INTO tasks(task_id,type,task_state,client_device_id,server_device_id,
+                         params,created_at,started_at,finished_at,result,data_source)
+                         VALUES (?,'iperf3','succeeded','host-1','host-2','{}',?,?,?,?,'live')""",
+                         (task, START, START, END, json.dumps(result)))
+
+    finish("mismatch", received_bytes=111, server_bytes=112)
+    finish("invalid", received_bytes=True)
+    finish("first", received_bytes=17, server_bytes=17, sent_bytes=23)
+
+    def after_catalog(db, start, end):
+        finish("second", received_bytes=25, server_bytes=25, sent_bytes=31)
+        return pair_traffic_report(db, start, end)
+
+    matrix = Accounting(database)
+    with monkeypatch.context() as patch:
+        patch.setattr("app.modules.accounting.pair_traffic_report", after_catalog)
+        first = matrix.read(START, END, "live", "tests")
+    assert first["items"] == [dict(src="R1", dst="R6", bytes="17", samples=1)]
+    pair, = pair_traffic_report(database, START, END)["items"]
+    assert pair["received_bytes"] == "42" and pair["task_count"] == 2
+    second = matrix.read(START, END, "live", "tests")
+    assert second["items"] == [dict(src="R1", dst="R6", bytes="42", samples=2)]
 
 
 def test_matrix_api_scope_windows_and_configured_path_only(tmp_path):

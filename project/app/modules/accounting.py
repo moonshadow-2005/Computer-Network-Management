@@ -1,7 +1,7 @@
 """Read-only, directional accounting. Link counters and endpoint flows never mix."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from functools import lru_cache
 import csv
@@ -9,6 +9,7 @@ import ipaddress
 from itertools import groupby
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import threading
@@ -49,18 +50,21 @@ def _catalog(db, source):
 
 
 @lru_cache(maxsize=512)
-def _network(network, address, mask):
+def _networks(network, address, mask):
     # Long windows contain thousands of copies of the same address table.
     # Cache the parsing only. Discovery time, source and status are checked per row.
     try:
         net = ipaddress.IPv4Network(network)
         addr = ipaddress.IPv4Address(address)
     except (ValueError, TypeError):
-        return None
+        return None, None
     if (not course_network(net) or addr not in net or str(net.netmask) != mask
-            or addr in (net.network_address, net.broadcast_address)):
-        return None
-    return net
+            or (net.prefixlen <= 30 and addr in (net.network_address, net.broadcast_address))):
+        return None, None
+    # Even an address advertised with a different mask can conflict with a
+    # /30 endpoint. It cannot establish a link or block unrelated addresses.
+    link = ipaddress.IPv4Network((addr, 30), strict=False)
+    return net, str(link) if addr not in (link.network_address, link.broadcast_address) else None
 
 
 def _windows(db, by_device, start, end, source):
@@ -76,16 +80,16 @@ def _windows(db, by_device, start, end, source):
     origin, finish = epoch(start), epoch(end)
     for device, node in by_device.items():
         rows = db.execute("""
-            SELECT d.discovery_id,d.sampled_at,d.query_status,d.data_source,
+            SELECT d.discovery_id,d.sampled_at,d.query_status,
                    a.interface_id,a.address,a.mask,a.network,a.data_source AS addr_source,
                    a.sampled_at AS addr_time,a.if_index,i.if_index AS port_index
             FROM network_discoveries d
             LEFT JOIN interface_addresses a ON a.discovery_id=d.discovery_id AND a.device_id=d.device_id
             LEFT JOIN interfaces i ON i.interface_id=a.interface_id AND i.device_id=d.device_id
                                     AND i.data_source=d.data_source
-            WHERE d.device_id=? AND d.sampled_at>=? AND d.sampled_at<?
+            WHERE d.device_id=? AND d.data_source=? AND d.sampled_at>=? AND d.sampled_at<?
             ORDER BY d.sampled_at,d.discovery_id
-        """, (device, stamp(origin - MAPPING_TTL), end))
+        """, (device, source, stamp(origin - MAPPING_TTL), end))
         ports, last, shared_now = set(), None, set()
 
         def update(new_ports, when):
@@ -111,25 +115,21 @@ def _windows(db, by_device, start, end, source):
                 update(set(), last + MAPPING_TTL)
                 ports = set()
             candidates, shared_now = set(), set()
-            if head["query_status"] == "ok" and head["data_source"] == source:
-                seen = set()
+            if head["query_status"] in ("ok", "partial"):
+                complete = head["query_status"] == "ok"
+                counts = Counter(r["interface_id"] for r in batch)
                 for row in batch:
                     iid = row["interface_id"]
-                    if not iid:
-                        continue
-                    if iid in seen:
-                        candidates = {p for p in candidates if p[2] != iid}
-                        continue
-                    seen.add(iid)
-                    if (row["addr_source"] != source or row["addr_time"] != head["sampled_at"]
+                    if (not iid or row["addr_source"] != source or row["addr_time"] != head["sampled_at"]
                             or row["if_index"] != row["port_index"]):
                         continue
-                    net = _network(row["network"], row["address"], row["mask"])
-                    if not net:
-                        continue
-                    if net.prefixlen == 30:
-                        candidates.add((str(net), node, iid, row["address"]))
-                    elif net.prefixlen < 30:
+                    net, link = _networks(row["network"], row["address"], row["mask"])
+                    if link:
+                        # Preserve conflicting claims even on multi-address ports
+                        # or partial discoveries, but never bill those counters.
+                        eligible = complete and net.prefixlen == 30 and counts[iid] == 1
+                        candidates.add((link, node, iid, row["address"], eligible))
+                    if complete and net and net.prefixlen < 30:
                         shared_now.add(str(net))
             update(candidates, at)
             ports, last = candidates, at
@@ -143,7 +143,7 @@ def _windows(db, by_device, start, end, source):
         active = set()
         previous = origin
         for when, batch in groupby(sorted(events, key=lambda item: item[0]), lambda item: item[0]):
-            if when > previous and len(active) == 2:
+            if when > previous and len(active) == 2 and all(eligible for *_, eligible in active):
                 left, right = sorted(active)
                 if left[0] != right[0] and left[2] != right[2]:
                     windows.append((network, left, right, stamp(previous), stamp(when)))
@@ -286,13 +286,22 @@ def _interfaces(db, by_device, start, end, source):
     return dict(items=rows)
 
 
-def _millis(value):
+_FLOW_TIME = re.compile(
+    r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::(\d\d)(?:\.(\d+))?)?"
+    r"(?:Z|([+-](?:[01]\d|2[0-3]))(?::?([0-5]\d))?)", re.ASCII)
+
+
+def _flow_time(value):
+    # Keep arbitrary decimal fractions as digits, in sync with accounting.js.
+    # Comparing (UTC second, digits) avoids truncating a flow into a window.
     if len(value) == 13 and value.isascii() and value.isdecimal():
-        return int(value)
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        raise ValueError("timezone required")
-    return dt.timestamp() * 1000
+        return int(value[:10]), value[10:].rstrip("0")
+    match = _FLOW_TIME.fullmatch(value)
+    if not match:
+        raise ValueError("invalid flow timestamp or timezone")
+    day, hm, second, digits, hours, minutes = match.groups()
+    dt = datetime.fromisoformat(f"{day}T{hm}:{second or '00'}{hours or '+00'}:{minutes or '00'}")
+    return int(dt.timestamp()), (digits or "").rstrip("0")
 
 
 def _flows(path, aliases, start, end):
@@ -302,7 +311,7 @@ def _flows(path, aliases, start, end):
     path = Path(path)
     if not path.is_absolute() or not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("invalid export")
-    low, high = epoch(start) * 1000, epoch(end) * 1000
+    low, high = _flow_time(start), _flow_time(end)
     pairs, seen = {}, {}
     counts = dict(invalid=0, outside=0, unknown=0, duplicate=0, internal=0, used=0)
 
@@ -337,27 +346,30 @@ def _flows(path, aliases, start, end):
             record = tuple(values[i].strip() for i in columns)
             t0, t1, src, dst, amount = record
             try:
-                begin, finish = _millis(t0), _millis(t1)
+                begin, finish = _flow_time(t0), _flow_time(t1)
                 if (begin > finish or len(amount) > 24 or not amount.isascii() or not amount.isdecimal()
                         or not src or not dst):
                     raise ValueError
             except (ValueError, OverflowError, OSError):
                 counts["invalid"] += 1
                 continue
-            if begin < low or finish > high or begin >= high:
-                counts["outside"] += 1
-                continue
+            # IDs must be consistent across the entire export, even if the
+            # two conflicting rows would otherwise appear in different bills.
+            duplicate = False
             if id_index is not None:
                 identifier = values[id_index].strip()
                 if not identifier or len(identifier) > 128:
                     counts["invalid"] += 1
                     continue
-                if identifier in seen:
-                    if seen[identifier] != record:
-                        raise ValueError("conflicting flow identifiers")
-                    counts["duplicate"] += 1
-                    continue
-                seen[identifier] = record
+                duplicate = identifier in seen
+                if seen.setdefault(identifier, record) != record:
+                    raise ValueError("conflicting flow identifiers")
+            if begin < low or finish > high or begin >= high:
+                counts["outside"] += 1
+                continue
+            if duplicate:
+                counts["duplicate"] += 1
+                continue
             if src not in aliases or dst not in aliases:
                 counts["unknown"] += 1
                 continue
@@ -394,8 +406,7 @@ class Accounting:
         if not self.lock.acquire(timeout=5):
             raise TimeoutError("正在统计其他账期，请稍后重试。")
         try:
-            with self.database.connect(read_only=True) as db:
-                db.execute("BEGIN")
+            with self.database.transaction(read_only=True) as db:
                 deadline = time.monotonic() + 50
                 db.set_progress_handler(lambda: time.monotonic() > deadline, 25000)
                 db.create_aggregate("byte_sum", 1, ByteSum)
@@ -407,6 +418,9 @@ class Accounting:
                     detail = _inventory(db, start, end)
                 elif kind == "interfaces":
                     detail = _interfaces(db, by_device, start, end, source)
+                elif kind == "tests":
+                    # Keep completed transfers and endpoint aliases on the same snapshot.
+                    report = pair_traffic_report(self.database, start, end)
             if kind == "replay":
                 detail = archive_report(self.replay, source, aliases, start, end)
             elif kind == "flows" and self.archive is not None:
@@ -419,7 +433,6 @@ class Accounting:
                 except (OSError, ValueError, csv.Error):
                     raise TimeoutError("流记录不可用，请核对导出文件、字段、大小和记录编号。") from None
             elif kind == "tests":
-                report = pair_traffic_report(self.database, start, end)
                 # Multiple registered aliases may refer to the same logical node.
                 pairs = {}
                 for item in report["items"]:
