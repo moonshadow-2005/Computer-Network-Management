@@ -7,6 +7,7 @@ from itertools import permutations
 
 from app.core.db import Database, decode
 from app.core.network_inventory import registered_nodes
+from app.modules.iperf_tasks import is_course_host
 from app.modules.perf_accounting import MAX_GAP_S, UINT64_MAX, byte_count, transfer_bytes
 
 
@@ -76,8 +77,10 @@ def coverage(database: Database, settings, source: str) -> dict:
         devices = [dict(d) for d in db.execute("SELECT * FROM devices")]
         aliases = {key: node["node_id"] for node in registered_nodes(devices) for key in node["member_ids"]}
         hosts = _hosts(devices, source)
-        allowed = set(settings.iperf_allowed_devices) if (
-            source == "live" and settings.enable_live and settings.enable_iperf3) else set()
+        allowed = set()
+        if source == "live" and settings.enable_live and settings.enable_iperf3:
+            allowed = {d["device_id"] for d in devices
+                       if d["device_id"] in settings.iperf_allowed_devices and is_course_host(d)}
         pairs = {(a, b): dict(client_device_id=a, server_device_id=b, client_node=aliases[a],
                               server_node=aliases[b], enabled={a, b} <= allowed,
                               succeeded=0, failed=0, cancelled=0, unfinished=0, unverified=0,

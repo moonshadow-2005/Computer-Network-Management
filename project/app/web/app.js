@@ -69,27 +69,32 @@ function networkActionReason(name) {
   if (!currentHealth.live_enabled || (action.flag && !currentHealth[action.flag])) {
     return `当前未启用${action.label}。${action.help}`;
   }
-  if (name === 'iperf' && currentHealth.iperf3_allowed_devices &&
-      new Set(currentHealth.iperf3_allowed_devices).size < 2) return '至少需要两台获准测速的主机。';
+  if (name === 'iperf') {
+    const hosts = currentHealth.iperf3_allowed_devices;
+    if (!Array.isArray(hosts)) return '无法确认测速授权，请刷新数据后重试。';
+    if (new Set(hosts).size < 2) return '至少需要两台获准测速的主机。';
+  }
   return '';
 }
 
 function updateNetworkControls(health) {
   currentHealth = health;
-  if (health?.iperf3_allowed_devices) {
-    let adjusted = false;
-    for (const id of ['iperf-client','iperf-server']) {
-      const select = $(id);
-      for (const option of select.children) option.disabled = !health.iperf3_allowed_devices.includes(option.value);
-      if (!health.iperf3_allowed_devices.includes(select.value)) {
-        adjusted = true;
-        select.value = health.iperf3_allowed_devices[id === 'iperf-client' ? 0 : 1] || '';
-      }
-    }
-    if (adjusted && $('iperf-client').value === $('iperf-server').value) {
-      $('iperf-server').value = health.iperf3_allowed_devices.find(id => id !== $('iperf-client').value) || '';
+  const known = Array.isArray(health?.iperf3_allowed_devices);
+  const hosts = known ? health.iperf3_allowed_devices : [];
+  let adjusted = false;
+  for (const id of ['iperf-client','iperf-server']) {
+    const select = $(id);
+    select.disabled = !known;
+    for (const option of select.children) option.disabled = !hosts.includes(option.value);
+    if (!hosts.includes(select.value)) {
+      adjusted = true;
+      select.value = hosts[id === 'iperf-client' ? 0 : 1] || '';
     }
   }
+  if (adjusted && $('iperf-client').value === $('iperf-server').value) {
+    $('iperf-server').value = hosts.find(id => id !== $('iperf-client').value) || '';
+  }
+  globalThis.NmsPerfMap?.permissionsChanged?.();
   for (const [name, action] of Object.entries(networkActions)) {
     const reason = networkActionReason(name);
     $(action.button).disabled = Boolean(reason) || pendingNetworkActions.has(name);
@@ -931,6 +936,7 @@ function createTrend(prefix) {
     const params = new URLSearchParams({[ping ? 'device_id' : 'interface_id']:id, limit:applied ? '500' : '120', ...applied});
     if (lastQuery && lastQuery !== params.toString()) {
       // Never label a previous device's chart with the newly selected device.
+      globalThis.NmsPerfMap?.loading?.(prefix);
       if (!ping) metricEvidence.close();
       groups = [];
       control('segment-field').hidden = true;
@@ -1506,6 +1512,7 @@ async function refresh(background = false) {
     }
     for (const x of interfaces.items) { const option = document.createElement('option'); option.value = x.interface_id; option.textContent = `${x.interface_id} · ${x.description || '未命名接口'}`; select.append(option); }
     select.value = interfaces.items.some(x => x.interface_id === current) ? current : preferredObservation(interfaces.items) || '';
+    if(current && select.value!==current) invalidateInterfaceReport();
     globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items);
     $('view-updated').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}${failures.length ? ' · 部分失败' : ''}`;
     await loadWriteLimits(isCurrent);
@@ -1572,14 +1579,27 @@ $('config-diff-form').addEventListener('submit', async event => {
   }
 });
 
-let trafficRequestId = 0;
-$('traffic-interface').addEventListener('change', () => {
-  ++trafficRequestId;
+// A port change invalidates only the interface summary. Test transfers
+// depend on the time window, regardless of the observed port or direction.
+let trafficRequestId = 0, interfaceRevision = 0;
+function invalidateInterfaceReport() {
+  ++interfaceRevision;
   for (const id of ['traffic-csv','traffic-evidence','traffic-evidence-note']) $(id).hidden = true;
-  $('traffic-result').textContent = '已切换接口，请点击统计流量。';
-});
+  $('traffic-result').textContent = '查询条件已变更，请点击统计流量。';
+}
+function invalidateTrafficWindow() {
+  ++trafficRequestId;
+  invalidateInterfaceReport();
+  globalThis.NmsPerfMap?.pairs(null);
+  $('pair-traffic-csv').hidden = true;
+  $('pair-traffic').replaceChildren();
+  $('pair-traffic-note').textContent = '时间窗已变更，请点击统计流量。';
+}
+for (const id of ['traffic-interface','traffic-direction']) $(id).addEventListener('change',invalidateInterfaceReport);
+for (const id of ['traffic-from','traffic-to']) $(id).addEventListener('input',invalidateTrafficWindow);
+for (const id of ['traffic-15m','traffic-1h']) $(id).addEventListener('click',invalidateTrafficWindow);
 $('traffic-form').addEventListener('submit', async event => {
-  const requestId = ++trafficRequestId;
+  const requestId = ++trafficRequestId, revision = interfaceRevision;
   const isCurrent = () => requestId === trafficRequestId;
   event.preventDefault(); $('traffic-csv').hidden = true;
   $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = true;
@@ -1596,10 +1616,10 @@ $('traffic-form').addEventListener('submit', async event => {
     if (!Number.isFinite(+start) || !Number.isFinite(+end) || start >= end) throw new Error('请填写有效且起始早于结束的北京时间。');
     params = new URLSearchParams({interface_id: $('traffic-interface').value, from:start.toISOString(), to:end.toISOString(), direction});
   } catch (error) { $('traffic-result').textContent = `统计失败：${error.message}`; $('pair-traffic-note').textContent = '时间范围无效，未执行统计。'; return; }
-  if (!pairsOnly) {
+  async function loadInterface() {
     try {
       const x = await api('/traffic?' + params);
-      if (!isCurrent()) return;
+      if (!isCurrent() || revision !== interfaceRevision) return;
       const directionLabel = {in:'仅入方向',out:'仅出方向',both:'入方向与出方向'}[direction] || direction;
       const totals = direction === 'in' ? `入方向：${show(x.in_bytes)} byte`
         : direction === 'out' ? `出方向：${show(x.out_bytes)} byte`
@@ -1624,9 +1644,12 @@ $('traffic-form').addEventListener('submit', async event => {
         $('traffic-evidence').href = base + '/traffic/evidence.zip?' + params;
         $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = false;
       }
-    } catch (error) { if (!isCurrent()) return; $('traffic-result').textContent = `统计失败：${error.message}`; }
+    } catch (error) {
+      if (isCurrent() && revision === interfaceRevision) $('traffic-result').textContent = `统计失败：${error.message}`;
+    }
   }
-  $('pair-traffic-csv').hidden = true;
+  if (!pairsOnly) await loadInterface();
+  if (!isCurrent()) return;
   const pairParams = new URLSearchParams({from:params.get('from'), to:params.get('to')});
   try {
     const pairs = await api('/traffic/pairs?' + pairParams);

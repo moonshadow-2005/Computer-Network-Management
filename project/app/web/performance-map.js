@@ -167,6 +167,11 @@
     b.onclick=()=>choose(value,link);
     return b;
   }
+  function loading(prefix) {
+    const target=prefix==='ping'?ping:speed;
+    latest.delete(target);
+    if(mode===target)showReading();
+  }
   function readings(prefix, row, series) {
     const target=prefix==='ping'?ping:speed;
     const values=series.map(s=>row?trendValue(row,s):null);
@@ -240,7 +245,7 @@
   const allowed = (select,id) => !!id && Array.from(select.options).some(o=>o.value===id && !o.disabled);
   const testPicker = {
     label:'选择测速发送端和接收端',
-    reason:n=>testHost(n)?'未获测速授权':'未配置测速主机',
+    reason:n=>!testHost(n)?'未配置测速主机':client.disabled?'无法确认测速授权':'未获测速授权',
     node:n=>allowed(next,testHost(n)),
     address:n=>devices.find(d=>d.device_id===testHost(n))?.address,
     selectNode(n) {
@@ -284,7 +289,8 @@
     };
     panel.append(slot(client,'发送端'),swap,slot(server,'接收端'));
     const blocked=graph.nodes.filter(n=>testHost(n)&&!allowed(client,testHost(n))).map(n=>n.label);
-    if(blocked.length)panel.append(el('span',blocked.join('、')+' 未获测速授权','pm-caption'));
+    if(client.disabled)panel.append(el('span','无法确认测速授权，请刷新数据。','pm-caption'));
+    else if(blocked.length)panel.append(el('span',blocked.join('、')+' 未获测速授权','pm-caption'));
     if(graph.nodes.some(n=>!testHost(n)))panel.append(el('span','其余灰色节点未配置测速主机。','pm-caption'));
     if(focus)Array.from(panel.querySelectorAll('button')).find(b=>b.dataset.slot===focus)?.focus({preventScroll:true});
   }
@@ -295,7 +301,13 @@
     for (const g of board.querySelectorAll('[data-node-id]')) {
       const n=graph.nodes.find(entry=>entry.node_id===g.dataset.nodeId);
       const address=!isRate() && n.node_id===id ? devices.find(d=>d.device_id===ping.value)?.address : null;
-      g.querySelector('.pm-ip').textContent=address||n.address;
+      const ip=g.querySelector('.pm-ip');
+      if(ip.textContent!==(address||n.address)){
+        ip.textContent=address||n.address;
+        const label=n.label+' · '+ip.textContent;
+        g.setAttribute('aria-label',label);
+        g.querySelector('title').textContent=label;
+      }
       g.setAttribute('aria-pressed',String(g.dataset.nodeId===id));
       g.classList.toggle('pm-peer',!!edge?.endpoints.some(e=>e.node_id===g.dataset.nodeId));
     }
@@ -320,6 +332,7 @@
       const hosts=graph.nodes.filter(testPicker.node).map(n=>n.label);
       subtitle.textContent=hosts.length===2
         ? '仅 '+hosts.join(' 和 ')+' 获准测速，可交换方向。灰色节点不可选。'
+        : client.disabled?'暂时无法确认授权，测速不可用。'
         : hosts.length<2?'可用测速主机不足两台。':'点选已授权的测速主机，点击开始测试后才会传输。';
       draw(board,graph,testPicker);
       list.parentElement.hidden=true;
@@ -474,14 +487,17 @@
         first.value=second;change(peer,selected);
       }));
       if(!field && selected)info.append(control('显示全部',()=>change(first,'')));
-      const items=Array.from(first.options).filter(o=>o.value && (byPort?choices(node||{member_ids:[]}).includes(o.value):
-        !data.nodes.some(n=>choices(n).includes(o.value))));
-      if(items.length) {
+      const options=Array.from(first.options).filter(o=>o.value);
+      const mapped=new Set(data.nodes.flatMap(choices));
+      function extraOptions(title,items) {
+        if(!items.length)return;
         const more=el('details'),group=el('div',null,'pm-options');
-        more.append(el('summary',byPort?'本机接口':'其他对象'),group);
+        more.append(el('summary',title),group);
         for(const o of items)group.append(control(o.textContent,()=>pick(o.value),o.value===selected));
         info.append(more);
       }
+      if(byPort && node)extraOptions('本机接口',options.filter(o=>choices(node).includes(o.value)));
+      extraOptions(byPort?'其他接口':'其他对象',options.filter(o=>!mapped.has(o.value)));
       layout.append(map,info);
       const previous=host.contains(document.activeElement)?document.activeElement.dataset:null;
       host.replaceChildren(layout);
@@ -509,11 +525,14 @@
     }
     const ids=observationGraph.sample?devices.filter(d=>d.device_id.startsWith('sample-host-')).map(d=>d.device_id):
       observationGraph.nodes.flatMap(n=>n.test_roles||[]);
+    const from=sender.value,to=receiver.value;
     for(const field of [sender,receiver]){
       const value=field.value;
       field.replaceChildren(new Option('全部',''),...ids.map(id=>new Option(id,id)));
       if(ids.includes(value))field.value=value;
     }
+    if(!sender.value)receiver.value='';
+    if(from!==sender.value || to!==receiver.value)drawPairs?.();
     bindFilters(pairHost,sender,receiver);
   }
   function pairs(items,paint){
@@ -528,5 +547,6 @@
   const traffic=byId('traffic-interface');
   if(traffic)bindFilters(byId('traffic-picker'),traffic);
 
-  window.NmsPerfMap={render,clear,readings,bindFilters,pairs};
+  window.NmsPerfMap={render,clear,readings,loading,bindFilters,pairs,
+    permissionsChanged(){if(isTest())redraw();}};
 })();

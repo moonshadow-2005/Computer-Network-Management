@@ -16,11 +16,18 @@ from uuid import uuid4
 
 from app.core.config import Settings
 from app.core.network_inventory import NODES
-from app.core.db import Database, decode, encode, utc_now
+from app.core.db import DOCUMENT_DEVICES, Database, decode, encode, utc_now
 from app.modules.perf_accounting import UINT64_MAX
 
 # The 3.1.3 default 128 KiB TCP writes allow large initial bursts in short tests.
 TCP_BLOCK_BYTES = 4096
+_TEST_ADDRESSES = {key: address for key, _, address, role in DOCUMENT_DEVICES if role == "test-host"}
+
+
+def is_course_host(device: dict) -> bool:
+    """Pin SSH destinations. A different egress IP is valid only in the data reports."""
+    return (device["role"] == "test-host" and device["data_source"] != "sample"
+            and _TEST_ADDRESSES.get(device["device_id"]) == device["address"])
 
 
 class TaskConflict(Exception):
@@ -47,7 +54,8 @@ class IperfTaskManager:
         device = self.database.row("SELECT * FROM devices WHERE device_id=? AND role='test-host'", (device_id,))
         if not device:
             raise ValueError("iperf3 target must be a documented test host")
-        ipaddress.IPv4Address(device["address"])
+        if not is_course_host(device):
+            raise TaskConflict("测速端点与课程登记不符，请核对设备和地址。")
         return device
 
     def create(self, client_device_id: str, server_device_id: str,

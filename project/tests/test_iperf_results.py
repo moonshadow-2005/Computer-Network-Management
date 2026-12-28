@@ -4,13 +4,14 @@ import os
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from itertools import permutations
 from unittest.mock import Mock
 
 import pytest
 
 from app.core.config import Settings
 from app.core.db import Database
-from app.modules.iperf_tasks import IperfTaskManager, TaskUnavailable
+from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
 from app.modules.perf_accounting import pair_traffic_report
 
 
@@ -67,12 +68,12 @@ def run_task(manager, monkeypatch):
     monkeypatch.setattr("app.modules.iperf_tasks.secrets.randbelow", lambda _: 42)
     monkeypatch.setattr(manager, "_wait_for_server_ready", lambda *_: None)
 
-    def run(client, server):
+    def run(client, server, sender="host-1", receiver="host-2"):
         start = Mock(side_effect=[server, client])
         monkeypatch.setattr(subprocess, "Popen", start)
         times = iter(["2026-10-13T10:00:00Z", "2026-10-13T10:00:01Z", "2026-10-13T10:00:03Z"])
         monkeypatch.setattr("app.modules.iperf_tasks.utc_now", lambda: next(times))
-        task = manager.create("host-1", "host-2")
+        task = manager.create(sender, receiver)
         workers.pop().run()
         assert not manager._active and not manager._endpoints
         return manager.get(task["task_id"])
@@ -82,6 +83,38 @@ def run_task(manager, monkeypatch):
 
 def counted(manager):
     return pair_traffic_report(manager.database, "2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z")["items"]
+
+
+@pytest.mark.parametrize("sender,receiver", list(permutations(("host-1", "host-2", "host-3"), 2)))
+def test_all_course_directions_keep_ssh_and_egress_distinct(manager, reports, run_task, sender, receiver):
+    ssh = {"host-1": "192.168.1.1", "host-2": "192.168.2.1", "host-3": "192.168.3.1"}
+    egress = {"host-1": "192.168.0.1", "host-2": "192.168.2.5", "host-3": "192.168.3.9"}
+    client, server = reports
+    client["start"]["connected"][0].update(local_host=egress[sender], remote_host=ssh[receiver])
+    server["start"]["connected"][0].update(local_host="::ffff:" + ssh[receiver],
+                                           remote_host="::ffff:" + egress[sender])
+    task = run_task(Process(client), Process(server), sender, receiver)
+    assert task["task_state"] == "succeeded"
+    listener, transfer = (call.args[0] for call in subprocess.Popen.call_args_list)
+    assert listener[-2] == "test-user@" + ssh[receiver]
+    assert transfer[-2] == "test-user@" + ssh[sender]
+    assert f"-c {ssh[receiver]} " in transfer[-1]
+    record, = counted(manager)
+    assert (record["client_device_id"], record["server_device_id"]) == (sender, receiver)
+
+
+@pytest.mark.parametrize("sender,receiver", [("host-3", "host-2"), ("host-1", "host-3")])
+def test_changed_destination_rejected_before_launch(manager, monkeypatch, sender, receiver):
+    # A known egress address is still not an approved SSH target.
+    with manager.database.connect() as db:
+        db.execute("UPDATE devices SET address='192.168.3.9' WHERE device_id='host-3'")
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(TaskConflict):
+        manager.create(sender, receiver)
+    launch.assert_not_called()
+    assert not manager.database.rows("SELECT * FROM tasks")
+    assert not manager._active and not manager._endpoints
 
 
 def test_ordinary_task_records_both_reports_and_counts_only_received_bytes(manager, reports, run_task):

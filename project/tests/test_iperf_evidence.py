@@ -63,6 +63,17 @@ def test_retained_history_vs_present_allowlist(db):
     assert "private diagnostic" not in str(report)
 
 
+def test_changed_ssh_address_disables_both_directions_without_erasing_history(db):
+    settings = Settings(enable_live=True, enable_iperf3=True)
+    assert all(p["enabled"] for p in coverage(db, settings, "live")["items"])
+    with db.connect() as conn:
+        conn.execute("UPDATE devices SET address='192.168.2.5' WHERE device_id='host-2'")
+    report = coverage(db, settings, "live")
+    assert (report["total"], report["covered"]) == (6, 1)
+    enabled = {(p["client_device_id"], p["server_device_id"]) for p in report["items"] if p["enabled"]}
+    assert enabled == {("host-1", "host-3"), ("host-3", "host-1")}
+
+
 def test_read_only_endpoints_keep_demo_separate(db):
     load_demo(db.path)
     app = create_app(Settings(db_path=db.path))

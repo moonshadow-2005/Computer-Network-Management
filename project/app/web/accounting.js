@@ -62,6 +62,18 @@
     return parts(Date.parse(wall+zone)/1000,m[4]);
   }
   const compareTime=(a,b)=>a[0]-b[0]||(a[1]===b[1]?0:a[1]<b[1]?-1:1);
+  // These controls submit via a button, so the browser does not enforce
+  // step=1. Never truncate either boundary before applying the time filter.
+  function billingWindow(start,end){
+    const a=flowTime(start+'+08:00'),b=flowTime(end+'+08:00');
+    if(!a||!b||a[1]||b[1])throw Error('请填写有效的北京时间，精确到整秒。');
+    if(a[0]>=b[0])throw Error('结束时间应晚于开始时间。');
+    if(b[0]-a[0]>31*86400)throw Error('请选择不超过 31 天的时段。');
+    const iso=t=>new Date(1000*t[0]).toISOString().slice(0,19)+'Z';
+    const from=iso(a),to=iso(b);
+    if(from.startsWith('0000'))throw Error('请选择有效年份。');
+    return {from,to};
+  }
   function localFlows(text,from,to){
     const lines=text.trim().split(/\r?\n/);
     const fields=lines.shift().split(',').map(s=>s.trim().toLowerCase());
@@ -123,9 +135,9 @@
     return parts;
   }
   if(typeof module!=='undefined'&&module.exports){
-    module.exports={tariff,money,estimate,period,localFlows,directions,archiveLines,matchPair,comparison};return;
+    module.exports={tariff,money,estimate,period,billingWindow,localFlows,directions,archiveLines,matchPair,comparison};return;
   }
-  const {btn,field,select,input,el,div,stats,table,note,csv,save,local,time,utc,now,bytes}=window.NmsAnalytics.ui;
+  const {btn,field,select,input,el,div,stats,table,note,csv,save,local,time,now,bytes}=window.NmsAnalytics.ui;
   const stamp=t=>time(t).slice(0,19);
   const labels={links:'相邻链路',inventory:'网管通信 · SNMP',flows:'授权流记录',replay:'协议回放 · 演示',tests:'测速传输',file:'本地流记录',interfaces:'接口计数器'};
   const sourceName=d=>d.source==='sample'?'构造样例':d.source==='local'?'本地文件':'实网';
@@ -450,12 +462,19 @@
     bar.append(field('数据口径',kind),field('账期',quick),field('开始 · 北京时间',start),field('结束 · 北京时间',end),submit);
     if(!billing)fileBox.append(field('选择授权的 NetFlow / IPFIX 简化 CSV',file),
       note('文件不超过 5 MB。表头 start,end,src,dst,bytes，可附 flow_id。时间须带时区或使用 13 位毫秒时间戳。仅本机解析。'),
-      btn('下载格式示例',()=>save('流记录格式示例.csv','start,end,src,dst,bytes,flow_id\r\n'+
-        utc(start.value)+','+utc(end.value)+',sample-A,sample-B,2300000,example-1\r\n','text/csv;charset=utf-8')));
+      btn('下载格式示例',()=>{
+        const range=readRange();
+        if(range)save('流记录格式示例.csv','start,end,src,dst,bytes,flow_id\r\n'+
+          range.from+','+range.to+',sample-A,sample-B,2300000,example-1\r\n','text/csv;charset=utf-8');
+      }));
     fileBox.hidden=true;
     out.setAttribute('aria-live','polite');
     root.append(el('h3',billing?'用量与模拟账单':'网元流量矩阵'),bar,fileBox,out);
     let generation=0,source='live',controller;
+    function readRange(){
+      try{return billingWindow(start.value,end.value);}
+      catch(error){out.replaceChildren(note(error.message));}
+    }
     function reset(){
       generation++;controller?.abort();submit.disabled=false;
       if(!billing)activeRange=null;
@@ -473,13 +492,9 @@
       const token=generation;
       setPreset();
       fileBox.hidden=kind.value!=='file';
-      if(!start.value||!end.value||start.value>=end.value){
-        out.append(note('请填写有效时间，结束应晚于开始。'));return;
-      }
-      const query={kind:kind.value,source,from:utc(start.value),to:utc(end.value)};
-      if(Date.parse(query.to)-Date.parse(query.from)>31*86400000){
-        out.append(note('请选择不超过 31 天的时段。'));return;
-      }
+      const range=readRange();
+      if(!range)return;
+      const query={kind:kind.value,source,...range};
       submit.disabled=true;
       controller=new AbortController();
       const pending=controller;

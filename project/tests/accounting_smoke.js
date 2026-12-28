@@ -1,6 +1,6 @@
 // Run directly in Node. No DEV, rate changes or network traffic.
 const assert=require('node:assert/strict');
-const {estimate,tariff,money,directions,localFlows,period}=require('../app/web/accounting.js');
+const {estimate,tariff,money,directions,localFlows,period,billingWindow}=require('../app/web/accounting.js');
 assert.equal(estimate(514593003n,'1'),'¥0.5146');
 assert.equal(estimate(14n,''),'未计价');
 assert.equal(estimate(1n,'1.12345'),'单价无效');
@@ -16,6 +16,16 @@ const d=Date.parse('2024-03-03T16:03:31Z');
 const fmt=t=>new Date(t).toISOString().slice(0,19)+'Z';
 assert.deepEqual(period('lastMonth',d).map(fmt),['2024-01-31T16:00:00Z','2024-02-29T16:00:00Z']);
 assert.deepEqual(period('lastWeek',d).map(fmt),['2024-02-25T16:00:00Z','2024-03-03T16:00:00Z']);
+assert.deepEqual(billingWindow('2024-02-29T00:00','2024-03-31T00:00:00'),
+  {from:'2024-02-28T16:00:00Z',to:'2024-03-30T16:00:00Z'});
+assert.deepEqual(billingWindow('2026-10-13T17:00','2026-10-13T17:00:01'),
+  {from:'2026-10-13T09:00:00Z',to:'2026-10-13T09:00:01Z'});
+assert.throws(()=>billingWindow('2024-02-29T00:00','2024-03-31T00:00:01'),/31 天/);
+for(const invalid of ['', '2026-02-29T17:00', '2026-10-13T17:00:00.6', '10000-01-01T00:00']){
+  assert.throws(()=>billingWindow(invalid,'2026-10-13T18:00'),/整秒/);
+  assert.throws(()=>billingWindow('2026-10-13T16:00',invalid),/整秒/);
+}
+assert.throws(()=>billingWindow('2026-10-13T17:00:00','2026-10-13T17:00'),/晚于/);
 const [from,to]=period('1',d).map(fmt);
 const header='start,end,src,dst,bytes,flow_id\n';
 const record=from+','+to+',a,b,9007199254740993,abc\n';

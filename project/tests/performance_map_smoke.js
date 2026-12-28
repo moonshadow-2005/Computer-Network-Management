@@ -64,10 +64,18 @@ assert.ok(ping.parentElement.hidden && speed.parentElement.hidden);
 root.querySelectorAll('button').find(x=>x.dataset.value==='alias').onclick();
 assert.equal(ping.value,'alias');
 assert.equal(node(0).querySelector('.pm-ip').textContent,'192.0.2.2');
+assert.equal(node(0).attributes['aria-label'],'R1 · 192.0.2.2');
+assert.equal(node(0).querySelector('title').textContent,'R1 · 192.0.2.2');
 node(1).keydown({key:'Enter',preventDefault(){}});
 assert.equal(ping.value,'host');
+assert.equal(node(0).attributes['aria-label'],'R1 · 192.0.2.1');
+assert.equal(node(0).querySelector('title').textContent,'R1 · 192.0.2.1');
 map.readings('ping',{sampled_at:'2026-12-28T01:00:01Z',rtt:null,loss:100},['rtt','loss']);
 assert.match(root.querySelector('.pm-reading').textContent,/—.*100%/);
+map.loading('ping');
+assert.equal(root.querySelector('.pm-reading').textContent,'正在读取样本…');
+map.readings('ping',null,['rtt','loss']);
+assert.equal(root.querySelector('.pm-reading').textContent,'所选时段暂无记录');
 location.hash='#performance/rates';window.hashchange();
 edge().click();edge().click();
 assert.equal(speed.value,'host:4');
@@ -75,6 +83,8 @@ assert.equal(edge().attributes['aria-pressed'],'true');
 assert.equal(speed.changes,1);
 map.readings('metric',{sampled_at:'2026-12-28T01:00:01Z',incoming:0,outgoing:2},['incoming','outgoing']);
 assert.match(root.querySelector('.pm-reading').textContent,/0 bit\/s.*2 bit\/s/);
+map.loading('metric');
+assert.equal(root.querySelector('.pm-reading').textContent,'正在读取样本…');
 root.querySelectorAll('button').find(x=>x.dataset.value==='host:7').onclick();
 assert.equal(speed.value,'host:7');
 assert.equal(edge().attributes['aria-pressed'],'false');
@@ -87,6 +97,20 @@ assert.equal(node(2).attributes['aria-disabled'],'true');
 assert.match(node(2).attributes['aria-label'],/未获测速授权/);
 assert.match(root.textContent,/仅 R1 和 R2 获准测速/);
 assert.equal(node(0).querySelector('.pm-ip').textContent,'192.0.2.2');
+for(const field of [client,server]){
+  field.disabled=true;
+  field.options.forEach(o=>o.disabled=true);
+}
+map.permissionsChanged();
+assert.equal(node(0).attributes['aria-disabled'],'true');
+assert.match(node(0).attributes['aria-label'],/无法确认测速授权/);
+assert.doesNotMatch(root.textContent,/获准测速/);
+for(const field of [client,server]){
+  field.disabled=false;
+  field.options.forEach(o=>o.disabled=o.value==='excluded');
+}
+map.permissionsChanged();
+assert.equal(node(0).attributes['aria-disabled'],'false');
 node(1).click();
 assert.deepEqual([client.value,server.value],['host','alias']);
 root.querySelector('.pm-swap').onclick();

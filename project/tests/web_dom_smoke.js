@@ -236,7 +236,16 @@ async function checkTrendFilters(context, state, pings, metrics) {
   const segments = get('ping-trend-segments');
   assert.equal(segments.children.length, 2);
   segments.value = '1';
-  await segments.handlers.change();
+  const updates = [];
+  context.NmsPerfMap = {
+    loading:prefix => updates.push(prefix),
+    readings:(_,row) => updates.push(row?.rtt_ms),
+  };
+  const pending = segments.handlers.change();
+  assert.deepEqual(updates, ['ping'], 'clear the previous window before waiting for the same device');
+  await pending;
+  assert.deepEqual(updates, ['ping', 9876]);
+  delete context.NmsPerfMap;
   assert.equal(points(rtt).length, 1);
   assert.match(rtt.textContent, /9876/);
   assert.equal(Date.parse(state.trendQueries.ping.get('to')), Date.parse('2026-10-01T10:00:01Z'));
@@ -376,7 +385,8 @@ async function main() {
   const taskId = 'task-live-12345678';
   const state = {failPing:false, failMetrics:false, failConfigDiff:false, failTaskCancel:true, failCollect:false,
     failHealth:false, failAuth:false, failScan:false, scanSensors:[],
-    health:{live_enabled:true,service_probe_enabled:true,iperf3_enabled:true},
+    health:{live_enabled:true,service_probe_enabled:true,iperf3_enabled:true,
+      iperf3_allowed_devices:['host-1','host-2']},
     baselineItems:[{device_id:'host-1',port:22,protocol:'tcp',allowed:true,note:'course SSH service',data_source:'configured'}],
     failRoutes:false, deferNextRoutes:false, routeDeferredStarted:false, routeGate:null, trafficRequest:null,
     configDiffRequests:[], faultFilters:[], faultAcks:[], securityRequests:[], performanceRequests:[], taskCancelRequests:[],
@@ -900,6 +910,19 @@ async function main() {
   assert.equal(elements.get('traffic-result').textContent,currentReport);
   assert.equal(elements.get('traffic-csv').href,currentCsv);
   assert.equal(elements.get('pair-traffic-csv').href,currentPairCsv);
+  // Switching port during a pending report must keep the independent pair result.
+  state.deferTraffic = true;
+  const changingPort = elements.get('traffic-form').handlers.submit({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  elements.get('traffic-interface').handlers.change();
+  state.releaseTraffic(); await changingPort;
+  assert.equal(elements.get('traffic-csv').hidden,true);
+  assert.equal(elements.get('traffic-evidence').hidden,true);
+  assert.doesNotMatch(elements.get('pair-traffic-note').textContent,/正在查询/);
+  assert.match(elements.get('pair-traffic').textContent,/host-1 → host-2/);
+  elements.get('traffic-from').handlers.input();
+  assert.equal(elements.get('pair-traffic-csv').hidden,true);
+  assert.equal(elements.get('pair-traffic').textContent,'');
   // The pair report only requires a time range, even with no usable interface.
   elements.get('traffic-interface').disabled = true;
   state.trafficRequest = null;
@@ -1088,9 +1111,16 @@ async function main() {
   state.failAuth = false;
 
   // Each feature follows its own server-side switch.
+  const endpoints = ['iperf-client','iperf-server'].map(id => elements.get(id));
+  for (const field of endpoints) field.replaceChildren(...['host-1','host-2','host-3'].map(value =>
+    Object.assign(new ElementStub('option'), {value})));
+  context.updateNetworkControls({live_enabled:true,iperf3_enabled:true});
+  assert.ok(elements.get('iperf-start').disabled);
+  assert.ok(endpoints.every(field => field.disabled && field.children.every(option => option.disabled)));
   state.health = {live_enabled:true,service_probe_enabled:true,iperf3_enabled:true,
     iperf3_allowed_devices:['host-2','host-3']};
   await context.refresh(true);
+  assert.ok(endpoints.every(field => !field.disabled && field.children[0].disabled && !field.children[1].disabled));
   assert.equal(elements.get('iperf-client').value,'host-2');
   assert.equal(elements.get('iperf-server').value,'host-3');
   state.health.iperf3_allowed_devices=['host-2'];
@@ -1117,6 +1147,7 @@ async function main() {
 
   state.failHealth = true;
   await elements.get('refresh').handlers.click();
+  assert.ok(endpoints.every(field => field.disabled && field.children.every(option => option.disabled)));
   assert.equal(elements.get('iperf-start').disabled, true);
   assert.equal(elements.get('collect').disabled, true);
   assert.equal(elements.get('probe-service').disabled, true);
