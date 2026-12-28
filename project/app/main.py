@@ -43,7 +43,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.1-perf.1"
+APP_VERSION = "0.13.1-perf.2"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
