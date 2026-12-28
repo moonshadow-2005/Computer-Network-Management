@@ -131,4 +131,28 @@ assert.equal(r.exhausted,'第 22 天');
 assert.equal(calculate(repaired,{scale:2}).volumeGB,276);
 assert.equal(calculate(repaired,{budget:106,free:30}).exhausted,'第 29 天');
 assert.equal(calculate(repaired,{scale:4}).overheadCost,r.overheadCost);
+
+// Use exact decimal thresholds for the cumulative total, even on a plateau.
+const monthly = (days, tariff = {}, sample = {}) => {
+  const entries = Array.from({length:30}, (_, i) => ({
+    covered_s:DAY, bytes:String(days[i] ?? 0), ...sample[i]
+  }));
+  const total = key => entries.reduce((sum,d)=>sum+Number(d[key]||0),0);
+  return calculate({...june, profile:{...profile, month_bytes:String(total('bytes')),
+    recovered_bytes:String(total('recovered_bytes')), recovered_s:total('recovered_s'),
+    month_covered_s:total('covered_s'), days:entries}}, {unit:2.3,budget:230,...tariff});
+};
+assert.equal(monthly([2*GB,98*GB]).exhausted,'第 2 天');
+assert.equal(monthly([2*GB,98*GB]).forecast,230);
+assert.equal(calculate({...june,covered_s:0.5,bytes:500,profile:null},{unit:2.3,budget:0.19872}).exhausted,'第 1 天');
+assert.equal(monthly([2*GB,98*GB-1],{}, {1:{covered_s:DAY-0.000001}}).exhausted,null);
+assert.equal(monthly([2*GB,98*GB-1],{}, {1:{covered_s:DAY-0.000044}}).exhausted,'第 2 天');
+assert.equal(monthly([2*GB,98*GB,2*GB]).exhausted,'第 2 天');
+assert.equal(monthly([2*GB,98*GB-1]).exhausted,null);
+assert.equal(monthly([2*GB,98*GB-1,1]).exhausted,'第 3 天');
+assert.equal(monthly([2*GB,98*GB],{budget:230.000001}).exhausted,null);
+assert.equal(monthly([2*GB,49*GB],{free:2,scale:2}).exhausted,'第 2 天');
+assert.equal(monthly([2*GB,97*GB],{}, {1:{recovered_s:60,covered_s:DAY-60,recovered_bytes:'1000000000'}}).exhausted,'第 2 天');
+assert.equal(monthly([2*GB,96*GB],{}, {29:{covered_s:0}}).exhausted,'第 30 天');
+assert.equal(monthly([2*GB,98*GB],{unit:2.3e-8,budget:2.3e-6}).exhausted,'第 2 天');
 console.log('月费试算通过五种独立月费、按日预算、月界、实测优先、缺测补估、纯样本外推与 P95 检查。');

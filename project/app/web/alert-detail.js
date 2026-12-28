@@ -38,6 +38,9 @@ const fieldNames = {
   attack_source_identified:'已识别攻击来源', check_id:'端口检查编号', port:'端口', observed_state:'观测状态',
   metric_id:'性能样本编号', interface_id:'关联接口', threshold_pct:'利用率阈值（%）',
   in_util_pct:'入方向利用率（%）', out_util_pct:'出方向利用率（%）',
+  reference_speed_bps:'当前参考带宽（bit/s）',reference_source:'参考值来源',
+  previous_reference_bps:'变更前参考带宽（bit/s）',previous_reference_source:'变更前来源',
+  trigger_metric_ids:'触发样本编号',review_metric_ids:'复核样本编号',resolution_reason:'解除类型',
   consecutive_metric_ids:'连续满足规则的性能样本编号',
 };
 
@@ -145,11 +148,13 @@ function renderRecord(item) {
   };
   $('detail-notice').textContent = isEvent
     ? '下方展示已保存的采样证据。确认只标记为已知悉，不会改变系统判定。'
-    : riskNotes[label];
+    : item.evidence?.resolution_reason ? item.evidence.resolution : riskNotes[label];
   if (!isEvent) {
     renderTimeline(item.events);
     $('risk-evidence').hidden = false;
-    fields($('risk-evidence'), Object.entries(item.evidence || {}).map(([key, value]) => [fieldNames[key] || key, value]));
+    const reasons = {reference_reassessed:'按新带宽基准复核', utilization_below_threshold:'同一基准下利用率回落'};
+    fields($('risk-evidence'), Object.entries(item.evidence || {}).map(([key, value]) =>
+      [fieldNames[key] || key, key === 'resolution_reason' ? (reasons[value] || value) : value]));
     $('evidence-help').textContent = '按字段展示全部已保存证据；原始数据可在下方展开。';
     $('detail-raw').textContent = JSON.stringify(item, null, 2);
   }

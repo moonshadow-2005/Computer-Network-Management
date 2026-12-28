@@ -10,11 +10,11 @@ from app.modules.perf_accounting import UINT64_MAX, record_counter, traffic_repo
 
 
 PORT = "r-0-1:6"
-START = datetime(2026, 12, 7, 10, 8, 54, tzinfo=timezone.utc)
-END = datetime(2026, 12, 19, 14, 36, 36, tzinfo=timezone.utc)
+START = datetime(2027, 4, 7, 10, 0, tzinfo=timezone.utc)
+END = START + timedelta(days=12, hours=2)
 SPAN = int((END - START).total_seconds())
-TICKS = [3776721558, 3882009956]
-IDS = [6096886, 6097008]
+TICKS = [10000, 10000 + SPAN * 100 + 150]
+IDS = [101, 201]
 
 
 def at(seconds):
@@ -33,7 +33,7 @@ def db(tmp_path):
 
 @pytest.fixture
 def gap(db):
-    # Reproduce the December gap's endpoints, raw references and uptime using
+    # Use a fully synthetic multi-day gap with non-contiguous sample IDs and
     # synthetic counters, plus twenty adjacent short samples with one spike.
     with db.connect() as conn:
         conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('counter_samples',?)", (IDS[0] - 21,))
@@ -64,7 +64,7 @@ def test_recovery_only_changes_volume_fields(gap, direction, amount):
     }]
     assert sum(int(day["recovered_bytes"]) for day in result["days"]) == amount
     assert sum(day["recovered_s"] for day in result["days"]) == SPAN
-    assert result["days"][6]["recovered_s"] == 5 * 3600 + 51 * 60 + 6
+    assert result["days"][6]["recovered_s"] == 6 * 3600
     assert int(result["days"][6]["recovered_bytes"]) == amount * result["days"][6]["recovered_s"] // SPAN
     assert all(day["recovered_s"] == 86400 for day in result["days"][7:18])
     assert result["sample_covered_s"] == result["month_covered_s"] == 20
@@ -88,12 +88,12 @@ def test_recovery_only_changes_volume_fields(gap, direction, amount):
     ("invalid_reason='query_failed'", "unverified_pair"),
     ("interface_id='other'", "unverified_pair"),
     ("data_source='sample'", "unverified_pair"),
-    ("sampled_at='2026-12-19T14:36:37Z'", "unverified_pair"),
+    (f"sampled_at='{at(SPAN + 1)}'", "unverified_pair"),
     ("sys_uptime_ticks=NULL", "invalid_ticks"),
     ("sys_uptime_ticks='4294967296'", "invalid_ticks"),
     ("sys_uptime_ticks='2000'", "uptime_mismatch"),
-    ("sys_uptime_ticks='3776721558'", "uptime_mismatch"),
-    ("sys_uptime_ticks='3882100000'", "uptime_mismatch"),
+    (f"sys_uptime_ticks='{TICKS[0]}'", "uptime_mismatch"),
+    (f"sys_uptime_ticks='{TICKS[1]+1000000}'", "uptime_mismatch"),
     ("discontinuity_ticks='1'", "counter_discontinuity"),
     ("discontinuity_ticks=NULL", "invalid_ticks"),
     ("discontinuity_ticks='0.0'", "invalid_ticks"),
@@ -118,15 +118,15 @@ def test_both_raw_counters_and_ticks_must_be_sound_even_for_inbound(gap, assignm
     ("in_delta_bytes='0'", "invalid_gap"),
     ("out_rate_bps=0", "invalid_gap"),
     ("source_sample_ids='{'", "invalid_gap"),
-    ("source_sample_ids='[true,6097008]'", "invalid_gap"),
-    ("source_sample_ids='[6096886,9223372036854775808]'", "invalid_gap"),
-    ("source_sample_ids='[6097008,6096886]'", "invalid_gap"),
-    ("source_sample_ids='[6096886,6097007,6097008]'", "invalid_gap"),
-    ("source_sample_ids='[6096885,6097008]'", "unverified_pair"),
+    ("source_sample_ids='[true,201]'", "invalid_gap"),
+    ("source_sample_ids='[101,9223372036854775808]'", "invalid_gap"),
+    ("source_sample_ids='[201,101]'", "invalid_gap"),
+    ("source_sample_ids='[101,200,201]'", "invalid_gap"),
+    ("source_sample_ids='[100,201]'", "unverified_pair"),
     ("data_source='sample'", "source_mismatch"),
-    ("interval_start='2026-12-19T14:35:36Z'", "invalid_gap"),
-    ("interval_start='2026-12-19T14:35:34+00:00'", "invalid_gap"),
-    ("interval_start='2026-11-30T15:59:59Z'", "month_boundary"),
+    (f"interval_start='{at(SPAN - 60)}'", "invalid_gap"),
+    ("interval_start='2027-04-19T11:58:58+00:00'", "invalid_gap"),
+    ("interval_start='2027-03-31T15:59:59Z'", "month_boundary"),
 ])
 def test_metric_integrity(gap, assignment, reason):
     with gap.connect() as conn:

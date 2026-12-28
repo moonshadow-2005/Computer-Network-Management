@@ -35,7 +35,7 @@ from app.modules.assistant_provider import ProviderError, normalize_endpoint
 
 AUTH_PATH = "/api/v1/auth/status"
 LIMITS_PATH = "/api/v1/settings/write-limits"
-ADMIN_READS = {AUTH_PATH, LIMITS_PATH}
+ADMIN_READS = {AUTH_PATH, LIMITS_PATH, "/api/v1/interfaces/reference-history"}
 WRITE_PATHS = {
     "POST": re.compile(
         r"/api/v1/(?:collect|service-baselines|security/probe|tasks/iperf3"

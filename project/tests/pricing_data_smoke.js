@@ -148,6 +148,7 @@ async function main() {
     response:{...profile,sample_bytes:'9007199254740992',month_bytes:'9007199254741032',
       days:days.map((d,i)=>i===1?{bytes:'9007199254740992',covered_s:20}:d)}});
   assert.equal(huge.data.profile,null);
+  assert.equal(huge.data.sample_bytes,'9007199254740993');
   assert.equal(huge.data.samples.length,0);
 
   const failed = new Error('monthly profile unavailable');

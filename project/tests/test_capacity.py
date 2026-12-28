@@ -1,5 +1,6 @@
 """Use a private SQLite fixture and fake counter readings; no network or device writes."""
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -141,8 +142,19 @@ def test_risk_requires_three_consecutive_intervals_on_one_basis(database, first)
     capacity.configure(database, PORT, None)
     assert measure(6, None) == opened
     assert database.row("SELECT state FROM risks")["state"] == "open"
-    assert measure(7, 2_000_000) == opened
-    assert database.row("SELECT state FROM risks")["state"] == "resolved"
+    for index in (7, 8):
+        assert measure(index, 2_000_000) == opened
+        assert database.row("SELECT state FROM risks")["state"] == "open"
+    assert measure(9, 2_000_000) == opened
+    risk = database.row("SELECT state, evidence FROM risks")
+    assert risk["state"] == "resolved"
+    reason = decode(risk["evidence"])
+    assert reason["resolution_reason"] == "reference_reassessed"
+    assert reason["previous_reference_bps"] == 1_000_000
+    assert reason["reference_speed_bps"] == 2_000_000
+    assert reason["trigger_metric_ids"] == [4, 5, 6]
+    assert reason["review_metric_ids"] == [8, 9, 10]
+    assert "不能证明实际流量下降" in reason["resolution"]
 
 
 def test_incomplete_interval_breaks_streak(database):
@@ -193,3 +205,85 @@ def test_dev_fast_counters_use_setting_and_sample_source_isolated(database):
         record_counter(database, "dev:3", 0, i*1_125_000, at(i), i*1000, data_source="sample")
     assert database.row("SELECT out_util_pct FROM metric_samples WHERE valid=1 AND data_source='sample'") == {
         "out_util_pct": None}
+
+
+def test_history_is_admin_only_paginated_and_atomic(database):
+    from app.modules.write_limits import actor_id
+
+    async def check():
+        path = "/api/v1/interfaces/reference-history"
+        async with client(database) as api:
+            params = {"interface_id": PORT, "limit": 2}
+            assert (await api.get(path, params=params)).status_code == 401
+            assert (await api.get(path, params=params, headers={"X-Admin-Token": "invalid"})).status_code == 401
+            api.headers.update(AUTH)
+            for speed in (1, 1, 2, None, None):
+                assert (await api.put(URL, json={"interface_id": PORT, "mbps": speed})).status_code == 200
+            database.initialize()
+            response = await api.get(path, params=params)
+            assert AUTH["X-Admin-Token"] not in response.text
+            first = response.json()["data"]
+            second = (await api.get(path, params={**params, "before": first["next_before"]})).json()["data"]
+            assert len(first["items"]) == 2 and second["next_before"] is None
+            rows = first["items"] + second["items"]
+            assert [(r["action"], r["old_bps"], r["new_bps"]) for r in rows] == [
+                ("clear", 2_000_000, 100_000_000), ("update", 1_000_000, 2_000_000),
+                ("set", 100_000_000, 1_000_000)]
+            assert rows[0]["new_source"] == rows[-1]["old_source"] == "snmp"
+            assert all(row["actor"] == actor_id(AUTH["X-Admin-Token"]) for row in rows)
+            assert (await api.get(path, params={**params, "limit": 101})).status_code == 422
+            assert not (await api.get(path, params={"interface_id": "dev:3"})).json()["data"]["items"]
+    asyncio.run(check())
+    with database.connect() as db:
+        db.execute("""CREATE TRIGGER fail_audit BEFORE INSERT ON reference_changes
+                     BEGIN SELECT RAISE(ABORT, 'audit failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        capacity.configure(database, PORT, 1)
+    assert not database.rows("SELECT * FROM interface_references")
+
+
+def test_changed_basis_does_not_clear_on_one_sample_or_on_unknown(database):
+    def measure(i, speed=1_000_000):
+        sample = record_counter(database, PORT, i*1_125_000, 0, at(i), i*1000, reference_speed_bps=speed)
+        record_utilization_risk(database, "r-0-1", PORT, sample["metric_id"])
+        return database.row("SELECT state,evidence FROM risks")
+    for i in range(4):
+        measure(i)
+    with database.connect() as db:
+        db.execute("UPDATE risks SET state='acknowledged'")
+    capacity.configure(database, PORT, 2)
+    assert measure(4)["state"] == "acknowledged"
+    assert "等待连续" in decode(measure(5)["evidence"])["summary"]
+    capacity.configure(database, PORT, None)
+    assert measure(6, None)["state"] == "acknowledged"
+    capacity.configure(database, PORT, 3)
+    assert measure(7)["state"] == measure(8)["state"] == "acknowledged"
+    assert measure(9)["state"] == "resolved"
+    events = database.rows("SELECT action,note FROM risk_events ORDER BY event_id")
+    assert [e["action"] for e in events] == ["created", "resolved"]
+    assert "按新基准" in events[-1]["note"]
+
+
+def test_source_only_change_and_high_interval_restart_review(database):
+    counter = 0
+
+    def measure(i, high):
+        nonlocal counter
+        counter += 1_125_000 if high else 125_000
+        sample = record_counter(database, PORT, counter, 0, at(i), i*1000, reference_speed_bps=1_000_000)
+        for _ in range(2):  # A replay of a single measurement is not a second interval.
+            record_utilization_risk(database, "r-0-1", PORT, sample["metric_id"])
+        return database.row("SELECT state, evidence FROM risks")
+
+    for i in range(4):
+        measure(i, True)
+    capacity.configure(database, PORT, 1)  # Same numeric speed, different source.
+    for i in range(4, 9):
+        assert measure(i, i == 6)["state"] == "open"
+    resolved = measure(9, False)
+    assert resolved["state"] == "resolved"
+    evidence = decode(resolved["evidence"])
+    assert evidence["review_metric_ids"] == [8, 9, 10]
+    assert evidence["previous_reference_source"] == "snmp"
+    assert evidence["reference_source"] == "configured"
+    assert len(database.rows("SELECT * FROM risk_events WHERE action='resolved'")) == 1

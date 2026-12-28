@@ -75,7 +75,21 @@ def annotate_metrics(db, items):
                     reference_source=row["source"] if row else "legacy" if legacy else "unknown")
 
 
-def configure(database: Database, interface_id: str, mbps: float | int | None) -> dict:
+def changes(database: Database, interface_id: str, before: int | None, limit: int) -> dict:
+    # Keep old entries after clearing an override or removing an interface.
+    query = "SELECT * FROM reference_changes WHERE interface_id=?"
+    params = [interface_id]
+    if before is not None:
+        query += " AND change_id<?"
+        params.append(before)
+    with database.connect(read_only=True) as db:
+        rows = db.execute(query + " ORDER BY change_id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+    return {"interface_id": interface_id, "items": [dict(r) for r in rows[:limit]],
+            "next_before": rows[limit - 1]["change_id"] if len(rows) > limit else None}
+
+
+def configure(database: Database, interface_id: str, mbps: float | int | None,
+              *, actor: str = "system") -> dict:
     speed = _bps(mbps)
     with database.transaction() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -85,12 +99,24 @@ def configure(database: Database, interface_id: str, mbps: float | int | None) -
         iid, source = row["interface_id"], row["data_source"]
         if source not in ("live", "sample"):
             raise ValueError("接口来源不明确，无法设置参考带宽。")
+        previous = dict(row)
+        annotate_interfaces(db, [previous])
+        old = previous["configured_reference_bps"]
+        if old == speed:
+            return previous
+        changed_at = utc_now()
         if speed is None:
             db.execute("DELETE FROM interface_references WHERE interface_id=? AND data_source=?", (iid, source))
         else:
             db.execute("""INSERT INTO interface_references(interface_id,data_source,speed_bps,updated_at)
                 VALUES(?,?,?,?) ON CONFLICT(interface_id,data_source) DO UPDATE SET
-                speed_bps=excluded.speed_bps,updated_at=excluded.updated_at""", (iid, source, speed, utc_now()))
+                speed_bps=excluded.speed_bps,updated_at=excluded.updated_at""", (iid, source, speed, changed_at))
         updated = dict(row)
         annotate_interfaces(db, [updated])
+        action = "clear" if speed is None else "set" if old is None else "update"
+        db.execute("""INSERT INTO reference_changes
+            (interface_id,data_source,changed_at,actor,action,old_bps,old_source,new_bps,new_source)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (iid, source, changed_at, actor, action, previous["effective_reference_bps"],
+             previous["reference_source"], updated["effective_reference_bps"], updated["reference_source"]))
         return updated

@@ -179,7 +179,7 @@
     const total = usable ? volume(report.in_bytes, report.out_bytes, direction) : null;
     const sample = {interface_id:report.interface_id || params.get('interface_id'), from, to,
       direction, data_source:report.data_source, duration_s:duration > 0 ? duration : 0,
-      covered_s:usable ? covered : 0, bytes:total === null ? null : Number(total)};
+      covered_s:usable ? covered : 0, sample_bytes:total?.toString(), bytes:total === null ? null : Number(total)};
     const [rates, inventory] = await Promise.all([
       monthly(report,sample,direction,total).catch(() => null).then(async profile =>
         profile ? {profile} : {profile:null, samples:await samples(report,sample,direction,total).catch(() => [])}),

@@ -109,6 +109,7 @@ def test_gateway_settings_and_baseline_authorization(gateway):
     payload = b'{"global_enabled":true}'
     for method, path, body in [
         ("GET", settings, None),
+        ("GET", "/api/v1/interfaces/reference-history?interface_id=sample%3A1", None),
         ("PUT", settings, payload),
         ("DELETE", "/api/v1/service-baselines/host-1/5201", None),
     ]:
@@ -132,7 +133,7 @@ def test_gateway_rejects_wrong_method_or_missing_protection(gateway):
     settings = "/api/v1/settings/write-limits"
     baseline = "/api/v1/service-baselines/host-1/5201"
     headers = {"X-NMS-Local-Auth": "1", "Origin": server.origin}
-    for method, path in [("GET", settings), ("PUT", settings), ("DELETE", baseline)]:
+    for method, path in [("GET", "/api/v1/interfaces/reference-history"), ("GET", settings), ("PUT", settings), ("DELETE", baseline)]:
         assert request(path, method, {"Origin": server.origin})[0] == 403
         assert request(path, method, {**headers, "Origin": "https://other.example"})[0] == 403
         if method != "GET":

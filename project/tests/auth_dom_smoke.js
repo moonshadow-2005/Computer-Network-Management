@@ -36,7 +36,7 @@ async function check(authenticated, marker, unavailable = false) {
   }
   for (const [method, path] of [['POST', undefined], ['DELETE', '/service-baselines/host-1/5201'],
       ['put', '/settings/write-limits'], [undefined, '/settings/write-limits'],
-      ['GET', '/settings/write-limits?refresh=1']]) {
+      ['GET', '/settings/write-limits?refresh=1'], ['GET', '/interfaces/reference-history?interface_id=sample%3A1']]) {
     const input = {method, headers:{'X-Admin-Token':'manual-value','X-NMS-Actor':'client-input',
       'Content-Type':'application/json'}};
     if (available && !expected) {

@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS interface_references (
   data_source TEXT NOT NULL, speed_bps INTEGER NOT NULL CHECK(speed_bps>0),
   updated_at TEXT NOT NULL, PRIMARY KEY(interface_id,data_source)
 );
+CREATE TABLE IF NOT EXISTS reference_changes (
+  change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  interface_id TEXT NOT NULL, data_source TEXT NOT NULL,
+  changed_at TEXT NOT NULL, actor TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('set','update','clear')),
+  old_bps INTEGER, old_source TEXT NOT NULL, new_bps INTEGER, new_source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reference_change_history
+  ON reference_changes(interface_id, change_id DESC);
 CREATE TABLE IF NOT EXISTS metric_references (
   metric_id INTEGER PRIMARY KEY REFERENCES metric_samples(metric_id) ON DELETE CASCADE,
   speed_bps INTEGER NOT NULL CHECK(speed_bps>0), source TEXT NOT NULL

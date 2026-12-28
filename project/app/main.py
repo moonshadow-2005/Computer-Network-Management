@@ -44,7 +44,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.4"
+APP_VERSION = "0.13.5"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -534,10 +534,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             capacity.annotate_interfaces(db, data["items"])
         return reply(data)
 
-    @app.put("/api/v1/interfaces/reference-speed", dependencies=[Depends(write_guard("settings"))])
-    def set_reference_speed(body: ReferenceChange):
+    @app.get("/api/v1/interfaces/reference-history", dependencies=[Depends(require_admin)])
+    def reference_history(interface_id: str = Query(min_length=1, max_length=128),
+                          before: int | None = Query(None, ge=1, le=2**63-1),
+                          limit: int = Query(20, ge=1, le=100)):
+        return reply(capacity.changes(database, interface_id, before, limit), data_source="configured")
+
+    @app.put("/api/v1/interfaces/reference-speed")
+    def set_reference_speed(body: ReferenceChange, actor: str = Depends(write_guard("settings"))):
         try:
-            item = capacity.configure(database, body.interface_id, body.mbps)
+            item = capacity.configure(database, body.interface_id, body.mbps, actor=actor)
         except LookupError as exc:
             raise HTTPException(404, "接口不存在。") from exc
         except ValueError as exc:

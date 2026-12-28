@@ -279,6 +279,7 @@ def test_recovery_note_matches_single_low_utilization_sample(database):
     history = risk_events(database, risk_id)
     assert [e["action"] for e in history] == ["created", "resolved"]
     assert f"当前有效采样 #{sample['metric_id']}" in history[-1]["note"]
+    assert "同一参考带宽" in history[-1]["note"]
 
 
 def test_policy_uses_real_sensor_config_and_marks_stale_or_missing(database, monkeypatch):

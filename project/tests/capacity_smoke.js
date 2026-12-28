@@ -30,6 +30,12 @@ async function main() {
     NmsAnalytics:{openRate:(...args)=>history.push(args)},
     formatRate:value=>value/1e6 + ' Mbps', localTime:String, refresh:async()=>{},
     api:async(path,options)=>{
+      if(path.startsWith('/interfaces/reference-history?')){
+        assert.equal(options.headers['X-Admin-Token'],'fixture');
+        assert.equal(path,'/interfaces/reference-history?interface_id=dev%3A3');
+        return {interface_id:'dev:3',items:[{actor:'abc123',action:'set',old_bps:null,
+          old_source:'unknown',new_bps:12500000,new_source:'configured',changed_at:'2027-01-01T00:00:00Z'}]};
+      }
       const p = JSON.parse(options.body);
       assert.equal(path,'/interfaces/reference-speed');
       assert.equal(options.method,'PUT');
@@ -60,6 +66,8 @@ async function main() {
   assert.deepEqual(calls,[{interface_id:'dev:3',mbps:12.5}]);
   assert.match(root.textContent,/12.5 Mbps.*管理员设定.*2 \/ 2 已知/);
   assert.equal(panel.label({reference_source:'legacy'},true),'早期记录未存参考值');
+  await root.find('button','查看变更记录').onclick();
+  assert.match(root.textContent,/未知 → 12.5 Mbps（管理员设定） · 授权标识 abc123/);
   const stale = root.find('button','清除').onclick;
   panel.show(select.value='r-0-1:3');
   await stale();

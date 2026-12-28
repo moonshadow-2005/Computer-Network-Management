@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import socket
 
-from app.core.db import Database, encode, utc_now
+from app.core.db import Database, decode, encode, utc_now
 from app.modules.risk_audit import record_risk_event
 from app.modules.scan_detection import ScanPolicy
 
@@ -221,7 +221,7 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
         if current is None:
             raise LookupError("metric not found")
         opened = db.execute(
-            """SELECT risk_id,state FROM risks WHERE device_id=? AND rule_id=?
+            """SELECT risk_id,state,evidence FROM risks WHERE device_id=? AND rule_id=?
                AND data_source='live' AND state IN ('open','acknowledged')""",
             (device_id, rule),
         ).fetchone()
@@ -233,14 +233,13 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
                     "out_util_pct": current["out_util_pct"],
                     "reference_speed_bps": current["speed_bps"], "reference_source": current["reference_source"],
                     "basis": "interface utilization, not attribution of attack source"}
-        if not high:
-            if opened:
-                db.execute("UPDATE risks SET state='resolved',last_seen=?,resolved_at=?,evidence=? WHERE risk_id=?",
-                           (current["sampled_at"], current["sampled_at"], encode(evidence), opened["risk_id"]))
-                record_risk_event(db, opened["risk_id"], "resolved", opened["state"], "resolved",
-                                  "system", current["sampled_at"],
-                                  f"当前有效采样 #{metric_id} 的已知方向利用率均低于 {threshold_pct}%，风险状态解除")
-            return opened["risk_id"] if opened else None
+        prior = decode(opened["evidence"], {}) if opened else {}
+        if isinstance(prior.get("metric_id"), int) and metric_id <= prior["metric_id"]:
+            return opened["risk_id"]
+        changed = opened and (prior.get("reference_speed_bps"), prior.get("reference_source")) != (
+            current["speed_bps"], current["reference_source"])
+        if not high and not opened:
+            return None
         recent = db.execute(
             """SELECT m.*,r.speed_bps,r.source AS reference_source
                FROM metric_samples m LEFT JOIN metric_references r USING(metric_id)
@@ -248,13 +247,41 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
                ORDER BY m.sampled_at DESC,m.metric_id DESC LIMIT ?""",
             (interface_id, current["sampled_at"], metric_id, consecutive),
         ).fetchall()
-        sustained = len(recent) == consecutive and all(
-            usable(row) and
-            row["speed_bps"] == current["speed_bps"] and row["reference_source"] == current["reference_source"] and
-            max(row["in_util_pct"], row["out_util_pct"]) >= threshold_pct
-            for row in recent
+        # Preserve the last confirmed basis while the new one is still being checked.
+        continuous = len(recent) == consecutive and all(
+            usable(row) and row["speed_bps"] == current["speed_bps"]
+            and row["reference_source"] == current["reference_source"] for row in recent
         ) and all(newer["interval_start"] == older["sampled_at"] for newer, older in zip(recent, recent[1:]))
+        if not high:
+            if changed:
+                stable_low = continuous and all(
+                    max(row["in_util_pct"], row["out_util_pct"]) < threshold_pct for row in recent)
+                if not stable_low:
+                    prior["summary"] = (f"接口 {interface_id} 参考带宽或来源已变化，"
+                                        f"等待连续 {consecutive} 个有效低利用率区间复核。")
+                    db.execute("UPDATE risks SET evidence=? WHERE risk_id=?", (encode(prior), opened["risk_id"]))
+                    return opened["risk_id"]
+                evidence.update(previous_reference_bps=prior.get("reference_speed_bps"),
+                                previous_reference_source=prior.get("reference_source"),
+                                review_metric_ids=[row["metric_id"] for row in reversed(recent)],
+                                resolution_reason="reference_reassessed")
+                reason = (f"参考带宽或来源变化后，按新基准连续 {consecutive} 个有效区间低于 "
+                          f"{threshold_pct}%，解除风险。此结果不能证明实际流量下降。")
+            else:
+                evidence["resolution_reason"] = "utilization_below_threshold"
+                reason = f"同一参考带宽下，当前有效采样 #{metric_id} 的双向利用率均低于 {threshold_pct}%，风险解除。"
+            evidence.update(summary=f"接口 {interface_id} {reason}", resolution=reason,
+                            trigger_metric_ids=prior.get("consecutive_metric_ids", []))
+            db.execute("UPDATE risks SET state='resolved',last_seen=?,resolved_at=?,evidence=? WHERE risk_id=?",
+                       (current["sampled_at"], current["sampled_at"], encode(evidence), opened["risk_id"]))
+            record_risk_event(db, opened["risk_id"], "resolved", opened["state"], "resolved",
+                              "system", current["sampled_at"], reason)
+            return opened["risk_id"]
+        sustained = continuous and all(
+            max(row["in_util_pct"], row["out_util_pct"]) >= threshold_pct for row in recent)
         if not sustained:
+            if opened and prior.pop("summary", None):
+                db.execute("UPDATE risks SET evidence=? WHERE risk_id=?", (encode(prior), opened["risk_id"]))
             return opened["risk_id"] if opened else None
         evidence["consecutive_metric_ids"] = [row["metric_id"] for row in reversed(recent)]
         if opened:

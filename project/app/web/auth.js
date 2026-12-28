@@ -67,7 +67,8 @@
     get available() { return state.available; },
     async prepare(options, path = '') {
       const method = options.method?.toUpperCase() || 'GET';
-      const readSettings = method === 'GET' && path.split('?')[0] === '/settings/write-limits';
+      const readSettings = method === 'GET' &&
+        ['/settings/write-limits','/interfaces/reference-history'].includes(path.split('?')[0]);
       if (!isMutation(method) && !readSettings) return options;
       await ready;
       if (state.available && !state.local) throw new Error('本机授权暂不可用，请检查连接或更新本机加密凭据。');

@@ -645,7 +645,41 @@ const interfaceCapacity = (() => {
     form.append(field, submit, clear);
     editor.append(make('summary', '管理员设置 · ' + id), form, make('p',
       '仅使用设备规格或已核实的配置。保存后优先采用设定值，清除后恢复设备上报值。仅影响后续采样，不修改设备。'));
-    root.append(editor);
+    const review = make('details'), records = make('ol'), more = make('button', '查看变更记录', 'secondary');
+    more.type = 'button';
+    const feedback = make('p');
+    feedback.setAttribute('role', 'status');
+    review.append(make('summary', '参考带宽变更历史'), make('p',
+      '仅管理员可查看。授权标识用于区分不同令牌，共用令牌时无法区分个人。'), records, more, feedback);
+    root.append(editor, review);
+    let before = null;
+    more.onclick = async () => {
+      if (signature !== key || more.disabled) return;
+      more.disabled = true;
+      feedback.textContent = '正在读取变更记录…';
+      try {
+        let path = '/interfaces/reference-history?interface_id=' + encodeURIComponent(id);
+        if (before) path += '&before=' + before;
+        const page = await api(path, {headers:{'X-Admin-Token':$('admin-token').value}});
+        if (signature !== key || page.interface_id !== id) return;
+        for (const change of page.items) {
+          const action = {set:'设定',update:'修改',clear:'清除'}[change.action];
+          const value = (bps, origin) => valid(bps) ? formatRate(bps) + '（' + origins[origin] + '）' : '未知';
+          records.append(make('li', localTime(change.changed_at) + ' · ' +
+            (change.data_source === 'sample' ? '样例' : '实网') + ' · ' + action + ' · ' +
+            value(change.old_bps,change.old_source) + ' → ' + value(change.new_bps,change.new_source) +
+            ' · 授权标识 ' + change.actor));
+        }
+        before = page.next_before;
+        more.hidden = !before;
+        more.textContent = '查看更多';
+        feedback.textContent = records.children.length ? '' : '此接口暂无变更记录。';
+      } catch (error) {
+        feedback.textContent = '读取失败，' + error.message;
+      } finally {
+        more.disabled = false;
+      }
+    };
 
     async function write(mbps) {
       if (signature !== key || id !== $('metric-trend-interface').value) return;
