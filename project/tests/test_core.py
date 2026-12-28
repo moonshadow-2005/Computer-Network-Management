@@ -1535,7 +1535,8 @@ def test_database_refuses_migration_when_backup_permissions_are_ineffective(tmp_
     database.initialize()
     with database.connect() as db:
         db.execute("PRAGMA user_version=0")
-    monkeypatch.setattr("pathlib.Path.chmod", lambda *_args, **_kwargs: None)
+    # A no-op would still create a private file under umask 077.
+    monkeypatch.setattr("pathlib.Path.chmod", lambda path, mode: os.chmod(path, 0o640))
     with pytest.raises(PermissionError, match="does not enforce private backup permissions"):
         database.initialize()
     assert database.row("PRAGMA user_version")["user_version"] == 0
