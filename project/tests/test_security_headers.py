@@ -44,7 +44,8 @@ def test_security_headers_cache_and_compression(tmp_path):
                 assert missing.status_code == 404
                 assert missing.headers["x-content-type-options"] == "nosniff"
                 for document, assets in (
-                    (page, ("auth.js", "topology.js", "app.js", "views.js", "style.css", "assistant.js", "assistant.css")),
+                    (page, ("auth.js", "topology.js", "app.js", "views.js", "style.css", "assistant.js", "assistant.css",
+                            "accounting.js", "iperf-evidence.js", "iperf-evidence.css")),
                     (missing, ("auth.js", "alert-detail.js", "style.css")),
                 ):
                     for asset in assets:
