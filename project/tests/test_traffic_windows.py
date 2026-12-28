@@ -240,3 +240,32 @@ def test_impossible_zero_duration_not_counted(database):
     pairs = pair_traffic_report(database, at(0), at(5))
     assert pairs["items"] == []
     assert pairs["excluded_tasks"] == [{"task_id": "sample-iperf-1", "reason": "invalid_window"}]
+
+
+@pytest.mark.parametrize("value", [False, True, 0.5, "125", -1, 2**64])
+def test_raw_counter_rejects_non_integer_or_out_of_range_input(database, value):
+    with pytest.raises(ValueError, match="unsigned 64-bit"):
+        record_counter(database, PORT, value, 0, at(20), 2000, data_source="sample")
+
+
+@pytest.mark.parametrize("column, value", [
+    ("invalid_reason", "counter_reset_or_wrap"), ("in_octets", "bad"), ("out_octets", "-1"),
+    ("sys_uptime_ticks", "unknown"), ("discontinuity_ticks", "1.2"),
+])
+def test_bad_previous_reading_does_not_poison_future_intervals(database, column, value):
+    with database.connect() as db:
+        db.execute(f"UPDATE counter_samples SET {column}=? WHERE sample_id=2", (value,))
+    first = record_counter(database, PORT, 20, 30, at(20), 2000, data_source="sample")
+    assert first["invalid_reason"] == "first_or_previous_invalid_sample"
+    second = record_counter(database, PORT, 30, 35, at(30), 3000, data_source="sample")
+    assert second["valid"] and second["in_rate_bps"] == 8 and second["out_rate_bps"] == 4
+
+
+def test_overlong_interval_is_discarded_before_overlap_check(database):
+    item = record_counter(database, PORT, 25, 90, at(75), 8500, data_source="sample")
+    with database.connect() as db:
+        db.execute("""UPDATE metric_samples SET interval_start=?,valid=1,invalid_reason=NULL,
+                      in_delta_bytes='42',out_delta_bytes='84' WHERE metric_id=?""", (at(5), item["metric_id"]))
+    result = report(database, 0, 75)
+    assert result["invalid_intervals"] == [{"metric_id": item["metric_id"], "reason": "sample_gap"}]
+    assert result["covered_s"] == 10 and result["out_bytes"] == "250" and not result["complete"]

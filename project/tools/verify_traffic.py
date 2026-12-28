@@ -82,7 +82,8 @@ def uint(value):
 
 def invalid_reason(a, b, seconds):
     def usable(r):
-        return r and r["query_status"] == "ok" and r["in_octets"] is not None and r["out_octets"] is not None
+        return (r and r["query_status"] == "ok" and r["invalid_reason"] is None
+                and r["in_octets"] is not None and r["out_octets"] is not None)
 
     if not usable(b):
         return "query_failed"

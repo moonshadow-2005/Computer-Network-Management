@@ -23,8 +23,8 @@ def record_counter(
     query_status: str = "ok", reference_speed_bps: int | None = None,
 ) -> dict:
     """Store raw uint64 counters and derive a rate only from two sound samples."""
-    for value in (in_octets, out_octets):
-        if value is not None and not 0 <= value <= UINT64_MAX:
+    for value in (in_octets, out_octets, sys_uptime_ticks, discontinuity_ticks):
+        if value is not None and (type(value) is not int or not 0 <= value <= UINT64_MAX):
             raise ValueError("counter must be an unsigned 64-bit integer")
     with database.connect() as db:
         previous = db.execute(
@@ -47,7 +47,10 @@ def record_counter(
         seconds = _seconds(previous["sampled_at"], sampled_at) if previous else 0.0
         if query_status != "ok" or in_octets is None or out_octets is None:
             reason = "query_failed"
-        elif previous is None or previous["query_status"] != "ok" or previous["in_octets"] is None or previous["out_octets"] is None:
+        elif (previous is None or previous["query_status"] != "ok" or previous["invalid_reason"] is not None
+              or byte_count(previous["in_octets"]) is None or byte_count(previous["out_octets"]) is None
+              or any(previous[k] is not None and byte_count(previous[k]) is None
+                     for k in ("sys_uptime_ticks", "discontinuity_ticks"))):
             reason = "first_or_previous_invalid_sample"
         elif previous["data_source"] != data_source:
             reason = "source_changed"
@@ -143,14 +146,14 @@ def traffic_report(database: Database, interface_id: str, start: str, end: str, 
             if reason:
                 invalid.append({"metric_id": row["metric_id"], "reason": reason})
                 continue
-            if begin < previous_end:
-                # Summing overlapping durations could conceal an unrelated
-                # gap and even make a partial report look 100% complete.
-                raise ValueError("计数区间重叠，请核对接口原始样本。")
             duration = _seconds(begin, finish)
             if not 0 < duration <= MAX_GAP_S:
                 invalid.append({"metric_id": row["metric_id"], "reason": "sample_gap"})
                 continue
+            if begin < previous_end:
+                # Summing overlapping durations could conceal an unrelated
+                # gap and even make a partial report look 100% complete.
+                raise ValueError("计数区间重叠，请核对接口原始样本。")
             continuous &= begin == previous_end
             previous_end = finish
             covered += duration

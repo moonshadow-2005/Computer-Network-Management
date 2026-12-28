@@ -83,6 +83,8 @@ def test_legacy_single_direction_export(tmp_path, capsys):
 @pytest.mark.parametrize("name,change", [
     ("metrics", lambda d: d.update(offset=1)),
     ("counter-samples", lambda d: d.update(total=1000)),
+    ("counter-samples", lambda d: d["items"][-1].update(invalid_reason="counter_reset_or_wrap")),
+    ("counter-samples", lambda d: d["items"][-2].update(invalid_reason="query_failed")),
     ("counter-samples", lambda d: d["items"][-1].update(out_octets="9007199254741994")),
     ("counter-samples", lambda d: d["items"][-1].update(data_source="live")),
     ("metrics", lambda d: d["items"][-2].update(in_rate_bps=99.999)),
