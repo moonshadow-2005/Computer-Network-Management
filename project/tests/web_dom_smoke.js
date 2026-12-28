@@ -542,7 +542,7 @@ async function main() {
       }
       return reply({interface_id:'r-0-1:2', observation_point:'r-0-1:2', from:query.get('from'), to:query.get('to'),
         direction:query.get('direction'), in_bytes:null, out_bytes:'400', coverage_pct:100, complete:true,
-        invalid_intervals:[], covered_s:10, uncovered_s:0, out_avg_bps:320, data_source:'sample', note:'sample fixture'});
+        metric_sample_ids:[3], invalid_intervals:[], covered_s:10, uncovered_s:0, out_avg_bps:320, data_source:'sample', note:'sample fixture'});
     }
     if (path.endsWith('/settings/write-limits')) {
       if (options.method === 'PUT') {
@@ -804,6 +804,8 @@ async function main() {
   await elements.get('traffic-form').handlers.submit({preventDefault() {}});
   assert.equal(state.trafficRequest.direction, 'out');
   assert.match(elements.get('traffic-csv').href, /direction=out/);
+  assert.equal(elements.get('traffic-evidence').hidden, false);
+  assert.equal(elements.get('traffic-evidence').href, elements.get('traffic-csv').href.replace('export.csv','evidence.zip'));
   assert.equal(new URL(elements.get('traffic-csv').href, 'http://local').searchParams.get('from'), '2026-10-13T10:00:00.000Z');
   assert.match(elements.get('traffic-result').textContent, /观测接口：r-0-1:2[\s\S]*方向：仅出方向[\s\S]*400 byte/);
   assert.match(elements.get('traffic-result').textContent,/已覆盖 10 秒，未覆盖 0 秒.*\n有效时段平均速率　出 320 bit\/s/);
@@ -838,6 +840,7 @@ async function main() {
   assert.match(elements.get('traffic-result').textContent, /请填写有效/);
   assert.equal(elements.get('traffic-csv').hidden,true);
   assert.equal(elements.get('pair-traffic-csv').hidden,true);
+  assert.equal(elements.get('traffic-evidence').hidden,true);
 
   document.getElementById('baseline-device').value = 'host-1';
   document.getElementById('baseline-port').value = '22';

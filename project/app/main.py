@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
 from app.modules.accounting import Accounting
-from app.modules import iperf_evidence
+from app.modules import iperf_evidence, traffic_export
 from app.modules.iperf_drill import ReceiverExercise, ExerciseStep
 from app.modules.remediation import Center, Reject
 from app.modules.remediation_routes import register_remediation
@@ -682,14 +682,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["source_sample_ids"] = decode(item["source_sample_ids"], [])
         return reply(data)
 
-    def interface_report(interface_id, from_time, to_time, direction):
+    def interface_report(interface_id, from_time, to_time, direction, *, snapshot=None):
         start, end = _window(from_time, to_time)
         if direction not in ("in", "out", "both"):
             raise HTTPException(422, "direction must be in, out or both")
         if not database.row("SELECT interface_id FROM interfaces WHERE interface_id=?", (interface_id,)):
             raise HTTPException(404, "interface not found")
         try:
-            report = traffic_report(database, interface_id, start, end)
+            report = traffic_report(database, interface_id, start, end, snapshot=snapshot)
         except ValueError as exc:
             raise HTTPException(503, "计数区间重叠或数据异常，请核对接口原始样本。") from exc
         report["direction"] = direction
@@ -710,22 +710,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def traffic_csv(interface_id: str, from_time: str = Query(alias="from"),
                     to_time: str = Query(alias="to"), direction: str = "both"):
         report = interface_report(interface_id, from_time, to_time, direction)
-        file = io.StringIO()
-        writer = csv.writer(file)
-        attribution = report["attribution"]
-        writer.writerow(["interface_id", "from", "to", "direction", "bytes", "coverage_pct", "complete", "data_source",
-                         "device_id", "networks", "mapping_status", "exact_host_pair",
-                         "covered_s", "uncovered_s", "valid_intervals", "invalid_intervals", "avg_bps"])
-        for selected in (("in", "out") if direction == "both" else (direction,)):
-            writer.writerow([interface_id, report["from"], report["to"], selected, report[f"{selected}_bytes"],
-                             report["coverage_pct"], report["complete"], report["data_source"],
-                             attribution["device_id"], ";".join(attribution["networks"]),
-                             attribution["mapping_status"], attribution["exact_host_pair"],
-                             report["covered_s"], report["uncovered_s"],
-                             len(report["metric_sample_ids"]), len(report["invalid_intervals"]),
-                             report[f"{selected}_avg_bps"]])
-        return Response("\ufeff" + file.getvalue(), media_type="text/csv; charset=utf-8",
+        return Response(traffic_export.csv_bytes(report), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": "attachment; filename=traffic-report.csv"})
+
+    @app.get("/api/v1/traffic/evidence.zip")
+    def traffic_evidence(interface_id: str, from_time: str = Query(alias="from"),
+                         to_time: str = Query(alias="to"), direction: str = "both"):
+        start, end = _window(from_time, to_time)
+        try:
+            with database.transaction(read_only=True) as db:
+                pages = traffic_export.sample_pages(db, interface_id, start, end)
+                report = interface_report(interface_id, start, end, direction, snapshot=db)
+            payload = traffic_export.bundle(report, pages, reply)
+        except traffic_export.ExportLimit as exc:
+            raise HTTPException(422, "核对包最多含 4096 个区间、解压后不超过 16 MiB，请缩短查询窗口。") from exc
+        except ValueError as exc:
+            raise HTTPException(422, "无法生成核对包，请核对数据来源和样本格式。") from exc
+        return Response(payload, media_type="application/zip",
+                        headers={"Content-Disposition": "attachment; filename=traffic-evidence.zip"})
 
     @app.get("/api/v1/traffic/pairs")
     def traffic_pairs(from_time: str = Query(alias="from"), to_time: str = Query(alias="to")):

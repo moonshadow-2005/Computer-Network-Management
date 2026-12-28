@@ -1564,6 +1564,7 @@ $('traffic-form').addEventListener('submit', async event => {
   const requestId = ++trafficRequestId;
   const isCurrent = () => requestId === trafficRequestId;
   event.preventDefault(); $('traffic-csv').hidden = true;
+  $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = true;
   const pairsOnly = $('traffic-interface').disabled;
   const direction = $('traffic-direction').value;
   $('pair-traffic-csv').hidden = true;
@@ -1600,6 +1601,10 @@ $('traffic-form').addEventListener('submit', async event => {
       const mapping = a ? `\n观测设备：${show(a.device_id)}\n子网：${a.networks.join('、') || '未确认'}（${named(a.mapping_status)}）\n入方向：${a.in_direction}；出方向：${a.out_direction}\n${a.note}` : '';
       $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}${details}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
       $('traffic-csv').href = base + '/traffic/export.csv?' + params; $('traffic-csv').hidden = false;
+      if (['sample','live'].includes(x.data_source) && x.metric_sample_ids?.length + x.invalid_intervals.length <= 4096) {
+        $('traffic-evidence').href = base + '/traffic/evidence.zip?' + params;
+        $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = false;
+      }
     } catch (error) { if (!isCurrent()) return; $('traffic-result').textContent = `统计失败：${error.message}`; }
   }
   $('pair-traffic-csv').hidden = true;

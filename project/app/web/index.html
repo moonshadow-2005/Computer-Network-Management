@@ -340,7 +340,11 @@
         <h3>接口方向流量</h3>
         <p class="footer-note">核对单个接口的收发字节和覆盖率。比较设备之间的流量请看<a href="#accounting/matrix">流量矩阵</a>，按天、周、月估算费用请看<a href="#accounting/bills">模拟账单</a>。</p>
         <div id="traffic-result" class="result">请选择接口和时间范围。</div>
-        <a id="traffic-csv" hidden>下载相同窗口的 CSV</a>
+        <div class="an-tools">
+          <a id="traffic-csv" hidden>下载相同窗口的 CSV</a>
+          <a id="traffic-evidence" hidden>下载核对包 ZIP</a>
+        </div>
+        <p class="footer-note" id="traffic-evidence-note" hidden>核对包包含原始双向计数、速率、报表与 CSV。只保存在本地，最多 4,096 个区间。</p>
       </div>
       <div id="accounting-tab-pairs" class="subpage" hidden>
         <h3>受控测试的网元对传输量</h3>

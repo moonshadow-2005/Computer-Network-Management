@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 
 from app.core.db import Database, decode, encode
@@ -115,7 +116,7 @@ def byte_count(value) -> int | None:
     return None
 
 
-def traffic_report(database: Database, interface_id: str, start: str, end: str) -> dict:
+def traffic_report(database: Database, interface_id: str, start: str, end: str, *, snapshot=None) -> dict:
     window_s = _seconds(start, end)
     if window_s <= 0:
         raise ValueError("from must precede to")
@@ -126,7 +127,7 @@ def traffic_report(database: Database, interface_id: str, start: str, end: str) 
     covered = 0.0
     previous_end = start
     continuous = True
-    with database.transaction(read_only=True) as db:
+    with (nullcontext(snapshot) if snapshot is not None else database.transaction(read_only=True)) as db:
         for row in _window_metrics(db, interface_id, start, end):
             begin, finish = row["interval_start"], row["sampled_at"]
             reason = row["invalid_reason"]
