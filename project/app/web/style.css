@@ -765,3 +765,41 @@ summary { cursor: pointer; color: #096f92; font-weight: 600; }
 }
 #fault-tab-reliability p { max-width:none; }
 @media(min-width:1080px) { .pulse-nodes { grid-template-columns:repeat(6,minmax(0,1fr)); } }
+
+/* Reference bandwidth stays visually separate from measured traffic. */
+#interface-capacity {
+  --capacity-ink:#076b60; --capacity-tint:#effaf7; --capacity-line:#b1ded7;
+  background:var(--capacity-tint);border:1px solid var(--capacity-line);border-radius:14px;
+  margin:10px 0 14px;padding:16px 18px 12px;color:#203d57;overflow-wrap:anywhere;
+  font-size:13px;font-variant-numeric:tabular-nums;
+}
+#interface-capacity.capacity-unknown {
+  --capacity-ink:#8b4b03;--capacity-tint:#fffaef;--capacity-line:#edd5a5;
+}
+.capacity-head {display:flex;align-items:center;flex-wrap:wrap;gap:12px 32px}
+.capacity-head span {display:block;color:#4b6077;font-size:12px;font-weight:550;margin-bottom:4px}
+.capacity-head strong {color:var(--capacity-ink);font-size:20px;line-height:1.2}
+.capacity-head b {font-size:15px}
+#interface-capacity .capacity-head button {margin-left:auto;color:#344d76;background:white;
+  border:1px solid #c7d5e2;border-radius:8px;box-shadow:none}
+#interface-capacity .capacity-head button:hover {color:#2a227c;border-color:#706bce}
+#interface-capacity p {color:#45596d;line-height:1.65;margin:10px 0;max-width:none}
+#interface-capacity details {padding-top:8px;border-top:1px solid var(--capacity-line);margin:0}
+#interface-capacity summary {color:var(--capacity-ink);cursor:pointer;font-weight:650}
+.capacity-result:not(:empty) {margin:6px 0 10px;color:var(--capacity-ink);font-weight:600}
+.capacity-form {display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px;margin-top:12px}
+.capacity-form label {display:grid;gap:5px}
+.capacity-form input {min-width:0;width:210px;max-width:100%;background:white}
+#interfaces button.capacity-link {background:transparent;color:#3c4797;border:0;box-shadow:none;
+  font-size:13px;text-align:left;padding:3px 0}
+#interfaces button.capacity-link:hover {text-decoration:underline}
+#performance-map .pm-options button.pm-choice {flex-direction:column;gap:2px}
+.pm-options .pm-speed,.pm-options .pm-speed-missing {font-size:11px;font-weight:600}
+.pm-options .pm-speed {color:#006858}
+.pm-options .pm-speed-missing {color:#895209}
+@media(max-width:640px) {
+  #interface-capacity {padding:12px}
+  .capacity-head {gap:12px 18px}
+  #interface-capacity .capacity-head button {margin:0}
+  .capacity-form label,.capacity-form input {width:100%}
+}

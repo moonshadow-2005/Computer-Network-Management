@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from fractions import Fraction
 
 from app.core.db import Database
+from app.modules.counter_recovery import CounterRecovery
 from app.modules.perf_accounting import _seconds, check_interval
 
 
@@ -55,7 +56,8 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
         raise ValueError("请选择不超过 62 天的有效样本时段。")
     boundaries = _month(end)
     month_start, month_end = boundaries[0], boundaries[-1]
-    days = [{"bytes": 0, "ticks": 0} for _ in boundaries[1:]]
+    days = [{"bytes": 0, "ticks": 0, "recovered_bytes": 0, "recovered_s": 0} for _ in boundaries[1:]]
+    recovery = CounterRecovery(boundaries)
     day = 0
     sample_bytes = sample_time = sample_count = 0
     month_bytes = month_time = month_count = 0
@@ -67,7 +69,12 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
         if not db.execute("SELECT 1 FROM interfaces WHERE interface_id=?", (interface_id,)).fetchone():
             raise UnknownInterface("interface not found")
         rows = db.execute("""
-            SELECT interval_start,sampled_at,valid,invalid_reason,in_delta_bytes,out_delta_bytes,data_source
+            SELECT interval_start,sampled_at,valid,invalid_reason,in_delta_bytes,out_delta_bytes,data_source,
+                   CASE WHEN invalid_reason='sample_gap' AND valid=0
+                        AND in_delta_bytes IS NULL AND out_delta_bytes IS NULL
+                        AND in_rate_bps IS NULL AND out_rate_bps IS NULL
+                        AND in_util_pct IS NULL AND out_util_pct IS NULL
+                        THEN source_sample_ids END AS gap_ids
             FROM metric_samples WHERE interface_id=? AND sampled_at>? AND sampled_at<=?
             ORDER BY sampled_at,metric_id LIMIT ?
         """, (interface_id, first, month_end, _MAX_ROWS + 1))
@@ -75,6 +82,10 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
             if index == _MAX_ROWS:
                 raise ValueError("样本数量超过月度统计上限，请缩短所选时段。")
             begin, finish = row["interval_start"], row["sampled_at"]
+            if row["invalid_reason"] == "sample_gap":
+                if finish > month_start:
+                    recovery.pending.append(row)
+                continue
             if not begin:
                 continue
             sampled = start <= begin and finish <= end
@@ -84,6 +95,8 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
             checked = check_interval(row, first, month_end, previous)
             if isinstance(checked, str):
                 continue
+            if recovery.pending:
+                recovery.between(previous, begin)
             previous = finish
             if source is None:
                 source = row["data_source"]
@@ -119,8 +132,12 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
                     amount -= partial
                 days[day]["bytes"] += amount
                 days[day]["ticks"] += ticks
-    if not sample_count:
-        raise ValueError("所选时段没有完整有效的采样区间。")
+        if not sample_count:
+            raise ValueError("所选时段没有完整有效的采样区间。")
+        recovery.between(previous, month_end)
+        extra = recovery.resolve(db, interface_id, source, direction, days)
+    # Recovered counters establish volume only. Keep the independent bandwidth
+    # model based solely on intervals with measured rates.
     missing = len(days) * _DAY * _US - month_time
     contributors = unique if missing else month_count
     peak, p95, excess = _rates(weights, contributors, sample_time, month_time, missing)
@@ -131,5 +148,8 @@ def monthly_profile(database: Database, interface_id: str, start: str, end: str,
         "month_from": month_start, "month_to": month_end, "month_bytes": str(month_bytes),
         "month_covered_s": month_time / _US, "month_intervals": month_count,
         "peak_bps": peak, "p95_bps": p95, "excess_bytes": excess,
-        "days": [{"bytes": str(item["bytes"]), "covered_s": item["ticks"] / _US} for item in days],
+        **extra,
+        "days": [{"bytes": str(item["bytes"]), "covered_s": item["ticks"] / _US,
+                  "recovered_bytes": str(item["recovered_bytes"]), "recovered_s": item["recovered_s"]}
+                 for item in days],
     }

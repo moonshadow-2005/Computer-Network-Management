@@ -95,17 +95,78 @@
         !Array.isArray(p.days) || p.days.length !== month.days ||
         !nonnegative(p.peak_bps) || !(p.p95_bps === null && p.excess_bytes === null ||
           nonnegative(p.p95_bps) && p.p95_bps <= p.peak_bps && nonnegative(p.excess_bytes))) return null;
-    let bytes = 0n, seconds = 0;
+    const recovered = ['recovered_bytes','recovered_s','recovered_intervals','recovery_evidence','recovery_rejections']
+      .some(key=>key in p);
+    if (recovered && (!nonnegative(p.recovered_s) || !Number.isSafeInteger(p.recovered_intervals) ||
+        p.recovered_intervals < 0 || (p.recovered_s === 0) !== (p.recovered_intervals === 0) ||
+        (p.recovered_intervals && p.recovered_s <= p.recovered_intervals*60) ||
+        p.recovered_s + p.month_covered_s > month.seconds ||
+        !Array.isArray(p.recovery_evidence) || p.recovery_evidence.length !== Math.min(5,p.recovered_intervals) ||
+        !p.recovery_rejections || typeof p.recovery_rejections !== 'object' ||
+        !Object.values(p.recovery_rejections).every(v=>Number.isSafeInteger(v) && v>=0))) return null;
+    let bytes = 0n, seconds = 0, recoveredBytes = 0n, recoveredTime = 0;
     for (const day of p.days) {
       const amount = count(day.bytes);
       if (amount === null || !nonnegative(day.covered_s) || day.covered_s > 86400 ||
           (day.covered_s === 0 && amount !== 0n)) return null;
+      if (recovered || 'recovered_bytes' in day || 'recovered_s' in day) {
+        const extra = count(day.recovered_bytes);
+        if (!recovered || extra === null || !nonnegative(day.recovered_s) ||
+            day.recovered_s + day.covered_s > 86400 || (day.recovered_s === 0 && extra !== 0n)) return null;
+        recoveredBytes += extra;
+        recoveredTime += day.recovered_s;
+      }
       bytes += amount;
       seconds += day.covered_s;
     }
+    if (recovered && (recoveredBytes !== count(p.recovered_bytes) || recoveredTime !== p.recovered_s ||
+        !validGaps(p,month,direction,recoveredBytes))) return null;
     if (Date.parse(from) >= month.start && (seconds < sample.covered_s || bytes < total ||
         p.month_intervals < p.sample_intervals)) return null;
     return bytes === count(p.month_bytes) && Math.abs(seconds-p.month_covered_s) < 1e-6 ? p : null;
+  }
+
+  function validGaps(profile, month, direction, total) {
+    let amount = 0n, time = 0;
+    const ranges = [], stamps = new Map();
+    const daily = profile.days.map(()=>({seconds:0,bytes:0n}));
+    for (const gap of profile.recovery_evidence) {
+      const a = Date.parse(gap.interval_start), b = Date.parse(gap.sampled_at);
+      const bytes = volume(gap.in_bytes,gap.out_bytes,direction);
+      if (![gap.in_bytes,gap.out_bytes].every(n=>count(n)!==null && count(n)<2n**64n)) return false;
+      const pair = x => Array.isArray(x) && x.length===2 && x.every(n=>Number.isSafeInteger(n) && n>=0);
+      if (!Number.isSafeInteger(gap.seconds) || a<month.start || b>month.stop || gap.seconds!==(b-a)/1000 || gap.seconds<=60 ||
+          ranges.some(([start,end])=>a<end && b>start) || bytes===null || count(gap.bytes)!==bytes ||
+          !pair(gap.source_sample_ids) || !gap.source_sample_ids[0] || gap.source_sample_ids[0]>=gap.source_sample_ids[1] ||
+          !pair(gap.uptime_ticks) || gap.uptime_ticks[0]>=gap.uptime_ticks[1] ||
+          gap.uptime_ticks[1]>=2**32 ||
+          Math.abs(gap.uptime_ticks[1]-gap.uptime_ticks[0]-100*gap.seconds)*20 > 10000+gap.seconds ||
+          !pair(gap.discontinuity_ticks) || gap.discontinuity_ticks[0]>gap.uptime_ticks[0] ||
+          gap.discontinuity_ticks[0]!==gap.discontinuity_ticks[1]) return false;
+      for (const [i,t] of [a,b].entries()) {
+        const id=gap.source_sample_ids[i];
+        if (stamps.has(id) && stamps.get(id)!==t) return false;
+        stamps.set(id,t);
+      }
+      let allocated=0n;
+      for (let left=a; left<b;) {
+        const index=Math.floor((left-month.start)/86400000);
+        const right=Math.min(b,month.start+(index+1)*86400000);
+        const portion=bytes*BigInt(right-a)/BigInt(b-a);
+        daily[index].seconds+=(right-left)/1000;
+        daily[index].bytes+=portion-allocated;
+        allocated=portion;
+        left=right;
+      }
+      ranges.push([a,b]);
+      amount += bytes;
+      time += gap.seconds;
+    }
+    if (daily.some((min,i)=>min.seconds>profile.days[i].recovered_s ||
+        min.bytes>count(profile.days[i].recovered_bytes))) return false;
+    const omitted=profile.recovered_intervals-ranges.length;
+    return omitted ? amount <= total && profile.recovered_s-time >= omitted*61
+      : amount === total && time === profile.recovered_s;
   }
 
   async function load(report, params) {

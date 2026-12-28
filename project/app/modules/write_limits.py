@@ -41,7 +41,8 @@ SCOPES: dict[str, dict[str, Any]] = {
     "probe": {"label": "服务探测", "note": "POST /security/probe", "limit": 6, "window_s": 60},
     "iperf": {"label": "测速任务", "note": "创建与取消 iperf3 任务", "limit": 6, "window_s": 60},
     "collect": {"label": "手动采集", "note": "POST /collect", "limit": 6, "window_s": 60},
-    "settings": {"label": "修改限流配置", "note": "PUT /settings/write-limits", "limit": 10, "window_s": 60},
+    "settings": {"label": "修改限流与接口参考带宽", "note": "PUT /settings/write-limits 和 /interfaces/reference-speed",
+                 "limit": 10, "window_s": 60},
 }
 
 METADATA_KEY = "write_rate_limits"

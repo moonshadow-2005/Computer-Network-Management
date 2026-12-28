@@ -63,6 +63,31 @@ async function main() {
   assert.ok(Math.abs(ok.result.volumeGB-(250+210*(seconds-30)/20)/1e9)<1e-12);
   assert.equal(ok.result.spikeGB,profile.excess_bytes/1e9);
 
+  const gap = {interval_start:time(30),sampled_at:time(130),seconds:100,bytes:'350',
+    in_bytes:'300',out_bytes:'50',source_sample_ids:[25,31],uptime_ticks:[8000,18000],discontinuity_ticks:[0,0]};
+  const recovered = {...profile,recovered_bytes:'350',recovered_s:100,recovered_intervals:1,
+    recovery_evidence:[gap],recovery_rejections:{counter_discontinuity:1},
+    days:days.map((d,i)=>({...d,recovered_bytes:i===1?'350':'0',recovered_s:i===1?100:0}))};
+  const fixed = await run({response:recovered});
+  assert.equal(fixed.result.observedSeconds,30);
+  assert.equal(fixed.result.recoveredSeconds,100);
+  assert.equal(fixed.result.missingSeconds,seconds-130);
+  assert.equal(fixed.result.recoveredGB,350/1e9);
+  assert.ok(Math.abs(fixed.result.volumeGB-(600+210*(seconds-130)/20)/1e9)<1e-12);
+  for(const changes of [
+    {recovered_bytes:'400'}, {recovered_s:0}, {recovered_s:seconds}, {recovered_intervals:2},
+    {days:recovered.days.map((d,i)=>({...d,recovered_bytes:i===0?'350':'0',recovered_s:i===0?100:0}))},
+    {days}, {recovery_evidence:[]}, {recovery_evidence:null}, {recovery_rejections:{bad:-1}},
+    ...[{uptime_ticks:[1,2]}, {uptime_ticks:[2**32,2**32+10000]}, {bytes:'349'}, {in_bytes:'301'},
+      {out_bytes:'50.2'}, {source_sample_ids:[31,31]}, {discontinuity_ticks:[1,2]},
+      {discontinuity_ticks:[9000,9000]}, {seconds:10}, {sampled_at:time(141)}]
+      .map(edit=>({recovery_evidence:[{...gap,...edit}]}))
+  ]){
+    const rejected=await run({response:{...recovered,...changes}});
+    assert.equal(rejected.data.profile,null,JSON.stringify(changes));
+    assert.equal(rejected.result.recoveredGB,0);
+  }
+
   // A measured zero is valid evidence. An exact midnight end still belongs
   // to December, even though its UTC date and Beijing date differ.
   const zero = {...report,from:'2026-12-31T15:59:50Z',to:month_to,covered_s:10,

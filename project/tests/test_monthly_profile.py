@@ -116,7 +116,10 @@ def test_scan_ceiling_is_explicit_even_when_some_rows_are_invalid(db, monkeypatc
 def test_midnight_split_keeps_integer_remainder_and_daily_coverage(db):
     seed(db, [(DAY - 2, DAY + 3, 11, 0)])
     result = profile(db, DAY - 2, DAY + 3)
-    assert result["days"][:2] == [{"bytes": "4", "covered_s": 2}, {"bytes": "7", "covered_s": 3}]
+    assert result["days"][:2] == [
+        {"bytes": "4", "covered_s": 2, "recovered_bytes": "0", "recovered_s": 0},
+        {"bytes": "7", "covered_s": 3, "recovered_bytes": "0", "recovered_s": 0},
+    ]
     assert sum(int(day["bytes"]) for day in result["days"]) == int(result["month_bytes"])
     assert sum(day["covered_s"] for day in result["days"]) == result["month_covered_s"]
 
@@ -130,7 +133,9 @@ def test_fully_observed_leap_month_ignores_prior_sample_spike(db):
     assert result["month_covered_s"] == MONTH and result["month_bytes"] == str(MONTH)
     assert result["peak_bps"] == result["p95_bps"] == 8
     assert result["excess_bytes"] == 0
-    assert result["days"] == [{"bytes": str(DAY), "covered_s": DAY}] * 29
+    assert result["days"] == [
+        {"bytes": str(DAY), "covered_s": DAY, "recovered_bytes": "0", "recovered_s": 0}
+    ] * 29
 
 
 def test_http_contract_and_snapshot(db, monkeypatch):

@@ -10,7 +10,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from app.collectors import ping
+from app.collectors import local, ping
 from app.collectors.snmp import InventoryMeter, SnmpClient, SnmpError
 from app.core.config import Settings
 from app.core.db import Database, utc_now
@@ -95,6 +95,8 @@ class CollectorService:
         if not (self.settings.enable_live and self.settings.snmp_community and self.settings.poll_interval_s > 0):
             return
         snapshot = AlarmSnapshot(self.database)
+        if not self._stop.is_set() and snapshot.inventory_ok("dev"):
+            self._sample_local(snapshot)
         client = SnmpClient(self.settings.snmp_community, min(self.settings.snmp_timeout_s, 1.5))
         for node in snapshot.nodes:
             if self._stop.is_set():
@@ -134,6 +136,30 @@ class CollectorService:
                     for n, idx in enumerate(indices):
                         incoming, outgoing, change = (v.value for v in values[1+3*n:4+3*n])
                         self._save_counter(ports[idx], at, values[0].value, incoming, outgoing, change, fast=True)
+
+    def _sample_local(self, snapshot: AlarmSnapshot):
+        """Revalidate DEV on every read. A missing local reader must not stop SNMP."""
+        device = snapshot.devices.get("dev", {})
+        try:
+            rows = local.interfaces(device)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        iface = snapshot.interfaces.get(f"dev:{row['ifindex']}")
+        if (not fresh(iface, snapshot.now) or iface["device_id"] != "dev"
+                or iface["if_index"] != row["ifindex"] or iface["description"] != row["ifname"]
+                or iface["query_status"] != "ok" or iface["oper_status"] != "up"
+                or iface["admin_status"] != "up" or not any(
+                    a["interface_id"] == iface["interface_id"] and a["address"] == device["address"]
+                    and fresh(a, snapshot.now) for a in snapshot.addresses.get("dev", []))):
+            return
+        values = local.counters(row)
+        at = utc_now() if values else None
+        if values:
+            with self.database.transaction():
+                self._save_counter(iface, at, *values, None, fast=True)
 
     def _save_counter(self, iface, at, uptime, incoming, outgoing, change, *, fast=False):
         """Both writers use the same serialized transaction and monotonic sample order."""
@@ -291,11 +317,10 @@ class CollectorService:
 
     def _local_interfaces(self, device: dict) -> bool:
         # The DEV interface is inspected locally, without requiring SNMP or root.
-        raw = subprocess.run(["ip", "-j", "address", "show"], capture_output=True, text=True,
-                             timeout=3, check=True)
+        rows = local.interfaces(device) if self.settings.enable_live else []
         addresses = []
         sampled_at = utc_now()
-        for iface in json.loads(raw.stdout):
+        for iface in rows:
             relevant = [a for a in iface.get("addr_info", []) if a.get("family") == "inet" and
                         a.get("local") == device["address"]]
             if not relevant:
@@ -311,10 +336,15 @@ class CollectorService:
                     admin_status,oper_status,query_status,sampled_at,data_source) VALUES (?,?,?,?,?,?,?,?, 'live')
                     ON CONFLICT(interface_id) DO UPDATE SET description=excluded.description,
                     admin_status=excluded.admin_status,oper_status=excluded.oper_status,
-                    query_status=excluded.query_status,sampled_at=excluded.sampled_at,data_source='live'""",
+                    reference_speed_bps=NULL, query_status=excluded.query_status,sampled_at=excluded.sampled_at,data_source='live'""",
                     (iid,device["device_id"],index,iface["ifname"],admin,oper,"ok" if oper else "unknown",sampled_at))
             record_interface_status(self.database,iid,device["device_id"],sampled_at,admin,oper,
                                     "ok" if oper else "unknown",self.settings.fault_threshold)
+            values = local.counters(iface) if len(rows) == 1 else None
+            if values:
+                port = {"interface_id": iid, "device_id": device["device_id"], "reference_speed_bps": None}
+                with self.database.transaction():
+                    self._save_counter(port, sampled_at, *values, None)
             for addr in relevant:
                 net = ipaddress.ip_network(f"{addr['local']}/{addr['prefixlen']}",strict=False)
                 addresses.append({"interface_id":iid,"if_index":index,"address":addr["local"],
@@ -375,12 +405,13 @@ class CollectorService:
                         fields[name] = None
                         if name in {"admin_status", "oper_status", "in_octets", "out_octets"}:
                             problems.append(f"interface {if_index}: {name} unavailable")
-            speed = (int(fields["high_speed"]) * 1_000_000
-                     if isinstance(fields["high_speed"], int) and fields["high_speed"] > 0 else None)
+            speed = (fields["high_speed"] * 1_000_000
+                     if type(fields["high_speed"]) is int and 0 < fields["high_speed"] < 2**32 else None)
             if speed is None:
                 try:
                     raw_speed = snmp.get(address, f"{IF_SPEED}.{if_index}").value
-                    speed = raw_speed if isinstance(raw_speed, int) and raw_speed > 0 else None
+                    # ifSpeed's maximum is a sentinel when the actual value does not fit.
+                    speed = raw_speed if type(raw_speed) is int and 0 < raw_speed < 2**32 - 1 else None
                 except SnmpError:
                     pass
             interface_id = f"{device_id}:{if_index}"

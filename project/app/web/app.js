@@ -151,15 +151,35 @@ function riskSummary(item) {
   if (evidence.port) return `TCP/${evidence.port} 观测状态：${evidence.observed_state || '未知'}；依据服务基线检查`;
   return evidence.basis || '规则触发记录；完整证据见详情';
 }
+// Only the local inbound SYN addresses configured for live collectors are in scope.
+function passiveScope(live) {
+  const targets = new Set(), online = new Set();
+  for (const item of live) {
+    for (const address of item.config?.target_addresses || []) {
+      targets.add(address);
+      if (item.effective_state === 'running' && !item.stale) online.add(address);
+    }
+  }
+  const host = live.every(item => item.device_id === 'dev') ? 'DEV' : '监听主机';
+  return `仅 ${host} 入站 TCP SYN · ${targets.size ? online.size + '/' + targets.size + ' 个目标地址正常监听' : '目标地址未知'}`;
+}
 function renderScanStatus(data) {
   const states = {starting:'启动中',running:'监听中',degraded:'采集有丢失或中断',stale:'心跳过期',stopped:'已停止',error:'监听失败'};
   const live = data.items.filter(item => item.data_source === 'live');
-  const healthy = live.filter(item => item.effective_state === 'running');
+  const healthy = live.filter(item => item.effective_state === 'running' && !item.stale);
   const summary = !live.length ? '尚未接入扫描监听，无法判断是否存在外部扫描。'
     : `真实监听 ${healthy.length}/${live.length} 个在线且无近期已知采集缺口。` +
       (healthy.length < live.length ? '部分或全部监听异常，无法排除外部扫描。' : '');
   $('scan-summary').textContent = summary + (data.note || '') +
     (live.length < data.items.length ? '演示样例不代表现场观测。' : '');
+  if (live.length) {
+    const scope = badge(passiveScope(live));
+    scope.className = 'badge partial';
+    scope.style.whiteSpace = 'normal';
+    const note = document.createElement('span');
+    note.textContent = ' 只统计表中配置的本机目标地址。其他节点、UDP、无 SYN 的探测和低于阈值的流量不在判断范围内。';
+    $('scan-summary').append(scope, note);
+  }
   table('scan-sensors', ['监听点 / 来源','状态','覆盖地址','内部网段','阈值','最近心跳','最近 SYN','观测 / 丢失'], data.items.map(item => {
     const c = item.config || {}, counts = item.counters || {};
     return [`${item.device_id} · ${item.sensor_id} · ${named(item.data_source)}`,
@@ -212,8 +232,8 @@ function scanStatusLine(scan) {
   if (!scan.items.length) return '尚未接入，无法判断是否被扫描';
   const liveSensors = scan.items.filter(item => item.data_source === 'live');
   if (!liveSensors.length) return '仅有演示传感器，未接入真实监听';
-  const healthy = liveSensors.filter(item => item.effective_state === 'running').length;
-  return `真实监听 ${healthy}/${liveSensors.length} 个在线`;
+  const healthy = liveSensors.filter(item => item.effective_state === 'running' && !item.stale).length;
+  return `真实监听 ${healthy}/${liveSensors.length} 个在线 · ${passiveScope(liveSensors)}`;
 }
 function renderDashboard({health, overview, scan, devices, events, risks, unknownMachines}) {
   const status = $('dash-status');
@@ -343,7 +363,7 @@ function renderPolicy(data) {
     ['风险级别', data.risk_level_note || '所有线索固定为警告级；只表示需要核实，不代表已验证漏洞。'],
     ['被动扫描阈值', `${scan.source_note || ''}${duration(scan.fast_window_seconds)}内 ≥${scan.fast_port_threshold} 个 TCP 端口，或 ${duration(scan.slow_window_seconds)}内 ≥${scan.slow_port_threshold} 个端口且跨至少 ${scan.slow_active_minutes} 个分钟。连续正常监听且 ${duration(scan.quiet_seconds)}未再命中才解除。${scan.limitations || ''}`],
     ['主动端口检查', `协议 ${data.service_probe.protocols.join('、')}；超时 ${data.service_probe.timeout_s} 秒；先保存基线才能检查；每次检查写入 ${data.service_probe.writes_history.join('、')}。`],
-    ['高利用率', `接口最近 ${data.utilization.consecutive_samples} 条真实样本均 ≥${data.utilization.threshold_pct}% 才提示；只表示链路饱和，不归属攻击来源。`],
+    ['高利用率', `接口最近 ${data.utilization.consecutive_samples} 条连续有效实网样本采用同一参考带宽，且每条至少一个方向 ≥${data.utilization.threshold_pct}% 才提示。高负载不能证明拥塞或攻击。`],
     ['状态写入方', `actor 记录 ${data.actors.map(x => `${x}`).join('、')}：${data.actor_note}`],
   ];
   for (const [title, text] of cards) {
@@ -389,6 +409,23 @@ function syncBaselineForm() {
     : baselineCatalogComplete
       ? `${deviceId}:${port || '未选端口'} 尚无已保存基线；请核对预期状态后保存。`
       : '当前列表不完整，未能核对所选端口的基线。保存前请先核实已有配置。';
+}
+function describeRegistrations({items, total}) {
+  const note = $('config-tab-devices')?.querySelector?.('.footer-note');
+  if (!note) return;
+  if (!items.length || items.length < total || items.some(d => !d.node_id)) {
+    note.textContent = '登记标识保留每个管理地址和测试角色。概览按逻辑节点归并。';
+    return;
+  }
+  const groups = new Map();
+  for (const {node_id, device_id} of items) {
+    if (!groups.has(node_id)) groups.set(node_id, []);
+    groups.get(node_id).push(device_id);
+  }
+  const aliases = [...groups].filter(([,ids]) => ids.length > 1)
+    .map(([node,ids]) => ids.join('、') + ' 归入 ' + node + '。');
+  note.textContent = items.length + ' 个登记标识 · ' + groups.size + ' 个逻辑节点。' +
+    aliases.join('') + '此处保留各地址与测试角色，概览按逻辑节点计数。';
 }
 function renderResource(result, name, id, headers, rows, failures) {
   if (result.status === 'rejected') {
@@ -509,6 +546,147 @@ function rateLabel(bps) {
   if (Number.isFinite(bps) && bps >= 0) label.title = bps + ' bit/s';
   return label;
 }
+// Inventory references, administrator settings and recorded denominators are
+// different facts. A changed setting never relabels a historical percentage.
+const interfaceCapacity = (() => {
+  const origins = {configured:'管理员设定', snmp:'SNMP 上报', local:'本机上报', sample:'样例预设',
+    legacy:'早期记录', unknown:'未知'};
+  const valid = n => Number.isSafeInteger(n) && n > 0;
+  function speed(row) {
+    return Object.hasOwn(row, 'effective_reference_bps') ? row.effective_reference_bps : row.reference_speed_bps;
+  }
+  function label(row, historical = false) {
+    const value = historical ? row.reference_speed_bps : speed(row);
+    if (!valid(value)) return row.reference_source === 'legacy' ? '早期记录未存参考值' : '参考带宽未知';
+    const origin = origins[row.reference_source] || (row.data_source === 'sample' ? '样例预设' : '设备上报');
+    return formatRate(value) + ' · ' + origin;
+  }
+  const make = (tag, text, cls) => {
+    const element = document.createElement(tag);
+    if (text) element.textContent = text;
+    if (cls) element.className = cls;
+    return element;
+  };
+  function jump(id) {
+    const select = $('metric-trend-interface');
+    if (!currentInterfaces.some(row => row.interface_id === id)) return;
+    select.value = id;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+    location.hash = '#performance/rates';
+  }
+  function link(row) {
+    const button = make('button', label(row), 'capacity-link');
+    button.type = 'button';
+    button.setAttribute('aria-label', row.interface_id + ' · ' + label(row) + '，查看接口速率');
+    button.onclick = () => jump(row.interface_id);
+    return button;
+  }
+
+  let ports = [], key = '', saved = null, busy = false;
+  function inventory(graph, rows) {
+    const linked = new Set((graph?.edges || []).flatMap(edge =>
+      (edge.endpoints || []).filter(end => !/^127[.]/.test(end.address || '')).map(end => end.interface_id)));
+    ports = rows.filter(row => linked.has(row.interface_id) &&
+      !/^(?:lo\d*|loopback\d*)(?:\s|$)/i.test(row.description || ''));
+  }
+  function show(id) {
+    const root = $('interface-capacity');
+    if (!root) return;
+    const row = currentInterfaces.find(item => item.interface_id === id);
+    root.hidden = !row;
+    if (!row) { root.replaceChildren(); key = ''; return; }
+    const known = valid(speed(row));
+    const configured = valid(row.configured_reference_bps);
+    const available = ports.filter(p => valid(speed(p))).length;
+    const selected = ports.some(p => p.interface_id === id);
+    const signature = JSON.stringify([id, row.data_source, row.reference_speed_bps, speed(row),
+      row.reference_source, row.reference_updated_at, ports.length, available, selected]);
+    if (key === signature) return; // Preserve an open editor during background refresh.
+    key = signature;
+    if (saved?.id !== id) saved = null;
+    root.className = known ? 'capacity-known' : 'capacity-unknown';
+    const header = make('div', '', 'capacity-head'), main = make('div'), counts = make('div');
+    main.append(make('span', '参考带宽 · ' + id), make('strong', known ? label(row) : '未知'));
+    const countTitle = row.data_source === 'sample' ? '样例接口' : '拓扑关联接口 · 不含回环';
+    counts.append(make('span', countTitle), make('b', row.data_source === 'sample' ? '构造数据' :
+      ports.length ? available + ' / ' + ports.length + ' 已知 · ' + (ports.length - available) + ' 未知' :
+      '暂无接口映射'));
+    const compare = make('button', '查看历史速率偏离 →', 'secondary');
+    compare.type = 'button';
+    compare.onclick = () => {
+      if (globalThis.NmsAnalytics?.openRate) globalThis.NmsAnalytics.openRate(id, row.data_source);
+      else location.hash = '#performance/history';
+    };
+    header.append(main, counts, compare);
+    const explanation = make('p', known ?
+      '采样时按入、出方向分别计算利用率。历史百分比保留当时的参考值。' :
+      '保留实测速率，暂停计算利用率和持续高利用率告警。可对比历史波动，不能据此判断链路饱和。');
+    if (configured) explanation.textContent += ' 设备原值' +
+      (valid(row.reference_speed_bps) ? ' ' + formatRate(row.reference_speed_bps) : '未知') +
+      '，设定于 ' + localTime(row.reference_updated_at) + '（北京）。';
+    const status = make('div', saved?.message, 'capacity-result');
+    status.setAttribute('role', 'status');
+    root.replaceChildren(header, explanation, status);
+    if (!Object.hasOwn(row, 'effective_reference_bps')) return;
+    const editor = make('details'), form = make('form', '', 'capacity-form');
+    const input = make('input'), field = make('label', '参考带宽（Mbps）');
+    input.required = true;
+    input.type = 'number';
+    input.min = '0.000001';
+    input.max = '4294967295';
+    input.step = '0.000001';
+    input.placeholder = '请填写已核实的值';
+    if (configured) input.value = String(row.configured_reference_bps / 1000000);
+    field.append(input);
+    const submit = make('button', '保存参考值'), clear = make('button', '清除设定', 'secondary');
+    submit.type = 'submit';
+    clear.type = 'button';
+    clear.hidden = !configured;
+    form.append(field, submit, clear);
+    editor.append(make('summary', '管理员设置 · ' + id), form, make('p',
+      '仅使用设备规格或已核实的配置。保存后优先采用设定值，清除后恢复设备上报值。仅影响后续采样，不修改设备。'));
+    root.append(editor);
+
+    async function write(mbps) {
+      if (signature !== key || id !== $('metric-trend-interface').value) return;
+      if (busy) { status.textContent = '正在保存，请稍后再试。'; return; }
+      busy = true;
+      status.textContent = '正在保存…';
+      submit.disabled = clear.disabled = input.disabled = true;
+      try {
+        const result = await api('/interfaces/reference-speed', {
+          method:'PUT', headers:{'Content-Type':'application/json','X-Admin-Token':$('admin-token').value},
+          body:JSON.stringify({interface_id:id, mbps}),
+        });
+        if (result.interface_id !== id) throw new Error('接口返回不一致，请刷新核对。');
+        if ($('metric-trend-interface').value === id) {
+          saved = {id, message:(mbps === null ? '已清除设定' : '已保存参考值') + '，历史样本保持不变。'};
+          Object.assign(row, result);
+          key = '';
+          show(id);
+        }
+        refresh();
+      } catch (error) {
+        status.textContent = '保存失败，' + error.message;
+      } finally {
+        busy = false;
+        submit.disabled = clear.disabled = input.disabled = false;
+      }
+    }
+    form.onsubmit = event => {
+      event.preventDefault();
+      const mbps = Number(input.value);
+      if (!Number.isFinite(mbps) || mbps < 0.000001 || mbps > 4294967295) {
+        status.textContent = '请输入有效的正数，最小单位为 1 bit/s。';
+        return;
+      }
+      return write(mbps);
+    };
+    clear.onclick = () => write(null);
+  }
+  return {inventory, show, label, link};
+})();
+
 function formatAxisValue(value, unit) {
   if (unit === 'ms' && value < 1) return `${value.toFixed(3)} ms`;
   if (unit === 'bit/s') return formatRate(value);
@@ -832,7 +1010,8 @@ const metricEvidence = (() => {
     }
     if (comparison.match) {
       const detail = document.createElement('p');
-      detail.textContent = '入 / 出利用率（记录值）　' + utilization([item.in_util_pct,item.out_util_pct]);
+      detail.textContent = '入 / 出利用率（记录值）　' + utilization([item.in_util_pct,item.out_util_pct]) +
+        '　采样参考带宽 · ' + interfaceCapacity.label(item, true);
       body.append(detail);
     }
     const cards = document.createElement('div');
@@ -869,11 +1048,11 @@ function trendHistory(ping, samples) {
       span.title = metricEvidence.utilization(values);
       return span;
     };
-    table('metrics', ['速率编号', '接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
+    table('metrics', ['速率编号', '接口', '时间', '入速率', '出速率', '入/出利用率', '采样参考带宽', '有效性', '来源'], rows.map(item => {
       const [incoming, outgoing] = rateSeries.map(series => trendValue(item,series));
       return [metricEvidence.button(item), item.interface_id, stamp(item), rateLabel(incoming), rateLabel(outgoing),
         utilization([incoming === null ? null : item.in_util_pct, outgoing === null ? null : item.out_util_pct]),
-        incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
+        interfaceCapacity.label(item, true), incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
     }));
   }
 }
@@ -927,6 +1106,7 @@ function createTrend(prefix) {
     summary.textContent = notes.join(' · ');
   }
   async function load(id) {
+    if (!ping) interfaceCapacity.show(id);
     const request = ++requestId;
     if (!id) {
       if (!ping) metricEvidence.close();
@@ -1010,6 +1190,14 @@ function createTrend(prefix) {
 const loadPingTrend = createTrend('ping');
 const loadMetricTrend = createTrend('metric');
 
+// Label existing observations only. A bridge carrying a course network can
+// still have a confirmed alarm, and a name alone does not prove non-use.
+function virtualBridgeObservation(item) {
+  return item.state === 'active' && item.alarm_state === 'observation' &&
+    item.type === 'interface_oper_down' && item.data_source === 'live' &&
+    item.interface_context?.data_source === 'live' && item.interface_context.description === 'virbr0';
+}
+
 async function loadFaultHistory(deviceId, allDiagnostics) {
   const requestId = ++faultHistoryRequestId;
   const summary = $('fault-filter-summary');
@@ -1062,7 +1250,7 @@ async function loadFaultHistory(deviceId, allDiagnostics) {
       const count = item.evidence_count ?? ids.length;
       const preview = count ? `共 ${count} 条；编号 ${ids.slice(0, 3).join('、')}${count > 3 ? '…' : ''}` : '暂无关联样本';
       const types = {ping_unreachable:'连续丢包', interface_oper_down:'接口运行关闭'};
-      const state = badge(label);
+      const state = badge(virtualBridgeObservation(item) ? '虚拟桥观察' : label);
       state.className = 'badge ' + tone;
       return [item.event_id, item.interface_id ? `${item.interface_id} · ${item.interface_context?.description || '接口名称未取得'}` : item.device_id,
         types[item.type] || item.type, state, alertSummary(item.alarm_reason || '详见关联样本'), localTime(item.last_seen),
@@ -1079,8 +1267,13 @@ async function loadFaultHistory(deviceId, allDiagnostics) {
       (alarm ? confirmed : observations).push(item);
     }
     renderEvents('events', 'confirmed-total', confirmed, '故障告警', 'active');
-    renderEvents('event-observations', 'observation-total', observations, '观察记录', 'neutral');
+    const bridges = observations.filter(virtualBridgeObservation);
+    const other = observations.filter(item => !virtualBridgeObservation(item));
+    renderEvents('event-observations', 'observation-total', [...other, ...bridges], '观察记录', 'neutral');
     eventCount = `${confirmed.length} 条故障告警，${observations.length} 条观察记录`;
+    if (bridges.length) {
+      eventCount += `（其中 virbr0 虚拟桥 ${bridges.length} 条，其他 ${other.length} 条）`;
+    }
     if (total > items.length) eventCount += `（仅统计已读取的 ${items.length} / ${total} 条）`;
   } else {
     for (const id of ['events','event-observations']) failed(id, eventResult.reason);
@@ -1290,6 +1483,7 @@ async function refresh(background = false) {
     }
     const devices = renderResource(devicesResult, '设备', 'devices', ['机器', '登记标识', '地址', '管理角色', '身份', '来源'],
       items => items.map(x => [x.node_label || x.device_id, x.device_id, x.address, named(x.role), named(x.identity_status), badge(x.data_source)]), failures);
+    describeRegistrations(devices);
     deviceNames = new Map(devices.items.map(x => [x.device_id, x.node_id]));
     if (devicesResult.status === 'fulfilled') setOptions($('risk-filter-device'), [{value:'',label:'全部设备'}, ...devices.items.map(item => ({
       value:item.device_id, label:`${deviceName(item.device_id)} · ${item.address}`}))], $('risk-filter-device').value, item => item.label);
@@ -1324,11 +1518,12 @@ async function refresh(background = false) {
       $('metric-trend-interface').value ? null : api('/metrics?limit=240')
     ]);
     if (!isCurrent()) return;
-    const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考速率', '采样时间', '状态', '来源'],
+    const interfaces = renderResource(interfacesResult, '接口', 'interfaces', ['接口', '描述', '管理/运行', '参考带宽 · 查看速率', '采样时间', '状态', '来源'],
       items => items.map(x => [x.interface_id, x.description,
-      `${named(x.admin_status)} / ${named(x.oper_status)}`, x.reference_speed_bps ? rateLabel(x.reference_speed_bps) : '未知',
+      `${named(x.admin_status)} / ${named(x.oper_status)}`, interfaceCapacity.link(x),
       localTime(x.sampled_at), badge(x.query_status), badge(x.data_source)]), failures);
     currentInterfaces = interfaces.items;
+    interfaceCapacity.inventory(topologyResult.value?.machine_graph, currentInterfaces);
     renderResource(routesResult, '路由', 'routes', ['对象', '目的/掩码', '下一跳', '接口', '采样时间', '来源'],
       items => items.map(x => [x.device_id, `${x.destination} / ${show(x.mask)}`, x.next_hop, x.interface_id,
         localTime(x.sampled_at), badge(x.data_source)]), failures);
@@ -1513,7 +1708,8 @@ async function refresh(background = false) {
     for (const x of interfaces.items) { const option = document.createElement('option'); option.value = x.interface_id; option.textContent = `${x.interface_id} · ${x.description || '未命名接口'}`; select.append(option); }
     select.value = interfaces.items.some(x => x.interface_id === current) ? current : preferredObservation(interfaces.items) || '';
     if(current && select.value!==current) invalidateInterfaceReport();
-    globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items);
+    globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items,
+      interfaceCapacity.label);
     $('view-updated').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}${failures.length ? ' · 部分失败' : ''}`;
     await loadWriteLimits(isCurrent);
     if (!isCurrent()) return;

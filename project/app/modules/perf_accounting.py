@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime
 
 from app.core.db import Database, decode, encode
+from app.modules.capacity import for_counter
 from app.modules.discovery import traffic_attribution
 
 
@@ -70,7 +71,7 @@ def record_counter(
         out_delta = out_octets - int(previous["out_octets"]) if reason is None else None
         in_rate = 8 * in_delta / seconds if in_delta is not None else None
         out_rate = 8 * out_delta / seconds if out_delta is not None else None
-        speed = reference_speed_bps if reference_speed_bps and reference_speed_bps > 0 else None
+        speed, source = for_counter(db, interface_id, data_source, reference_speed_bps)
         evidence = [previous["sample_id"], sample_id] if previous else [sample_id]
         cursor = db.execute(
             """INSERT INTO metric_samples
@@ -85,6 +86,9 @@ def record_counter(
              100 * out_rate / speed if speed and out_rate is not None else None,
              int(reason is None), reason, encode(evidence), data_source),
         )
+        if reason is None and speed is not None:
+            db.execute("INSERT INTO metric_references(metric_id,speed_bps,source) VALUES(?,?,?)",
+                       (cursor.lastrowid, speed, source))
         return {"sample_id": sample_id, "metric_id": cursor.lastrowid,
                 "valid": reason is None, "invalid_reason": reason,
                 "in_rate_bps": in_rate, "out_rate_bps": out_rate}

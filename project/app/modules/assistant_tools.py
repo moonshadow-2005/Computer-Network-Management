@@ -922,8 +922,9 @@ def history_evidence(data, query, targets, event_id=None):
             obs = {}
             if peak:
                 obs = {k:_number(peak.get(k)) for k in ("baseline","threshold","value","consecutive")}
-                obs["metric"] = _choice(peak.get("metric"), ("loss","rtt","util","rate"))
-                obs["at"] = _stamp(_date(data["start"]) + timedelta(seconds=_int(peak["slot"])*_int(data["step"])))
+                obs["metric"] = _choice(peak.get("metric"), ("loss","rtt","util","rate","rx","tx"))
+                obs["at"] = _stamp(_date(peak["sampled_at"]) if peak.get("sampled_at") else
+                                   _date(data["start"]) + timedelta(seconds=_int(peak["slot"])*_int(data["step"])))
             # Bound the time series sent to the provider. The browser fetches all points.
             keys = ("rtt","loss") if kind=="pings" else ("rate","util")
             peaks = {}

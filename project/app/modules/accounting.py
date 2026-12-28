@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 
-from app.core.network_inventory import registered_nodes
+from app.core.network_inventory import NODES, registered_nodes
 from app.modules.alarm_status import course_network
 from app.modules.analytics import ByteSum, epoch, stamp
 from app.modules.flow_archive import archive_report
@@ -279,19 +279,62 @@ def _inventory(db, start, end):
         replies=sum(r["replies"] for r in totals), recent=[dict(r) for r in recent]))
 
 
+_VIRTUAL_PORT = re.compile(
+    r"(?:lo|(?:in)?loopback|null|virbr|virtual[- ]?(?:template|access|ethernet)|tunnel|vlanif)\s*\d*(?:[./:]\d+)*",
+    re.ASCII | re.IGNORECASE)
+
+
+def _coverage_exclusion(db, iface, totals, start, end, source):
+    """Only the device coverage denominator changes. Never discard bytes."""
+    if totals["rx"] not in (None, "0") or totals["tx"] not in (None, "0"):
+        return None
+    name = iface["description"]
+    if isinstance(name, str) and _VIRTUAL_PORT.fullmatch(name.strip()):
+        return "idle_virtual"
+    # A current inventory snapshot cannot establish historical status. Keep
+    # unknown ports and admin-up / oper-down faults in the denominator.
+    disabled = db.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM interface_status_samples
+            WHERE interface_id=?1 AND data_source=?2 AND sampled_at>=?3 AND sampled_at<?4
+        ) AND NOT EXISTS (
+            SELECT 1 FROM interface_status_samples
+            WHERE interface_id=?1 AND data_source=?2 AND sampled_at>=?3 AND sampled_at<?4
+              AND (query_status!='ok' OR admin_status IS NOT 'down' OR oper_status IS NOT 'down')
+        )
+    """, (iface["interface_id"], source, start, end)).fetchone()[0]
+    return "admin_down" if disabled else None
+
+
 def _interfaces(db, by_device, start, end, source):
     duration = epoch(end) - epoch(start)
     rows = []
-    for iface in db.execute("""SELECT interface_id, device_id, description FROM interfaces
+    # by_device contains only identities matched by registered_nodes. The
+    # reviewed port list is a reporting scope, never a claim of current state.
+    course_indices = {}
+    if source == "live":
+        for node in NODES:
+            if by_device.get(node["device_id"]) != node["node_id"]:
+                continue
+            indices = sorted({a["if_index"] for a in node["addresses"] if a["if_index"]})
+            if indices:
+                course_indices[node["node_id"]] = indices
+    for iface in db.execute("""SELECT interface_id, device_id, if_index, description FROM interfaces
                                WHERE data_source=? ORDER BY device_id, if_index""", (source,)):
         if iface["device_id"] not in by_device:
             continue
         totals = _totals(db, iface["interface_id"], source, start, end)
         seconds = totals["covered"] or 0
-        rows.append(dict(device=by_device[iface["device_id"]], interface=iface["interface_id"],
+        device = by_device[iface["device_id"]]
+        if device in course_indices:
+            exclusion = None if iface["if_index"] in course_indices[device] else "not_mapped"
+        else:
+            exclusion = _coverage_exclusion(db, iface, totals, start, end, source)
+        rows.append(dict(device=device, interface=iface["interface_id"], if_index=iface["if_index"],
                          description=iface["description"], inbound=totals["rx"], outbound=totals["tx"],
+                         device_coverage_exclusion=exclusion,
                          samples=totals["samples"], covered=seconds, coverage_pct=round(100 * seconds / duration, 2)))
-    return dict(items=rows)
+    return dict(items=rows, course_indices=course_indices)
 
 
 _FLOW_TIME = re.compile(

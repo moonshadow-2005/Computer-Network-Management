@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import socket
 
 from app.core.db import Database, encode, utc_now
@@ -202,13 +203,21 @@ def record_service_check(database: Database, device_id: str, port: int,
 def record_utilization_risk(database: Database, device_id: str, interface_id: str,
                             metric_id: int, threshold_pct: float = 80.0,
                             consecutive: int = 3) -> int | None:
-    """Flag sustained interface saturation; unknown samples never imply safety or attack."""
+    """Flag sustained high utilization on a single recorded reference basis."""
     if not 0 < threshold_pct <= 100 or consecutive < 2:
         raise ValueError("invalid utilization rule configuration")
+
+    def usable(row):
+        return (row["valid"] == 1 and not row["invalid_reason"] and row["data_source"] == "live"
+                and row["speed_bps"] is not None and all(
+                    isinstance(x, (int, float)) and math.isfinite(x) and x >= 0
+                    for x in (row["in_util_pct"], row["out_util_pct"])))
+
     rule = f"high_utilization_{interface_id}"
     with database.connect() as db:
-        current = db.execute("SELECT * FROM metric_samples WHERE metric_id=? AND interface_id=?",
-                             (metric_id, interface_id)).fetchone()
+        current = db.execute("""SELECT m.*,r.speed_bps,r.source AS reference_source
+            FROM metric_samples m LEFT JOIN metric_references r USING(metric_id)
+            WHERE m.metric_id=? AND m.interface_id=?""", (metric_id, interface_id)).fetchone()
         if current is None:
             raise LookupError("metric not found")
         opened = db.execute(
@@ -216,14 +225,13 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
                AND data_source='live' AND state IN ('open','acknowledged')""",
             (device_id, rule),
         ).fetchone()
-        if not current["valid"] or current["data_source"] != "live" or (
-            current["in_util_pct"] is None and current["out_util_pct"] is None
-        ):
+        if not usable(current):
             return opened["risk_id"] if opened else None
-        high = max(x for x in (current["in_util_pct"], current["out_util_pct"]) if x is not None) >= threshold_pct
+        high = max(current["in_util_pct"], current["out_util_pct"]) >= threshold_pct
         evidence = {"metric_id": metric_id, "interface_id": interface_id,
                     "threshold_pct": threshold_pct, "in_util_pct": current["in_util_pct"],
                     "out_util_pct": current["out_util_pct"],
+                    "reference_speed_bps": current["speed_bps"], "reference_source": current["reference_source"],
                     "basis": "interface utilization, not attribution of attack source"}
         if not high:
             if opened:
@@ -234,15 +242,18 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
                                   f"当前有效采样 #{metric_id} 的已知方向利用率均低于 {threshold_pct}%，风险状态解除")
             return opened["risk_id"] if opened else None
         recent = db.execute(
-            """SELECT * FROM metric_samples WHERE interface_id=? AND metric_id<=?
-               ORDER BY metric_id DESC LIMIT ?""", (interface_id, metric_id, consecutive),
+            """SELECT m.*,r.speed_bps,r.source AS reference_source
+               FROM metric_samples m LEFT JOIN metric_references r USING(metric_id)
+               WHERE m.interface_id=? AND m.sampled_at<=? AND m.metric_id<=?
+               ORDER BY m.sampled_at DESC,m.metric_id DESC LIMIT ?""",
+            (interface_id, current["sampled_at"], metric_id, consecutive),
         ).fetchall()
         sustained = len(recent) == consecutive and all(
-            row["valid"] and row["data_source"] == "live" and
-            any(value is not None and value >= threshold_pct
-                for value in (row["in_util_pct"], row["out_util_pct"]))
+            usable(row) and
+            row["speed_bps"] == current["speed_bps"] and row["reference_source"] == current["reference_source"] and
+            max(row["in_util_pct"], row["out_util_pct"]) >= threshold_pct
             for row in recent
-        )
+        ) and all(newer["interval_start"] == older["sampled_at"] for newer, older in zip(recent, recent[1:]))
         if not sustained:
             return opened["risk_id"] if opened else None
         evidence["consecutive_metric_ids"] = [row["metric_id"] for row in reversed(recent)]
@@ -257,5 +268,5 @@ def record_utilization_risk(database: Database, device_id: str, interface_id: st
         ).lastrowid
         record_risk_event(db, risk_id, "created", None, "open", "system", current["sampled_at"],
                           f"接口 {interface_id} 连续 {consecutive} 个有效采样利用率达到 {threshold_pct}%；"
-                          "只表示链路饱和，不归属攻击来源")
+                          "仅表示相对于参考带宽的高负载，不能据此确认拥塞或攻击来源")
         return risk_id

@@ -13,6 +13,36 @@
   };
   const seconds=v=>v==null?'—':v+' 秒';
   const stamp=v=>v?localTime(v):'—';
+  function witnessPanel(data,open){
+    const h=data.heartbeat,fresh=['ok','partial'].includes(h.state);
+    const ready=data.witness==='ready',count=Object.keys(data.peers||{}).length;
+    const scope=ready?(fresh?'已对照 '+count+' / '+Object.keys(h.nodes).length+' 个节点':'本地心跳异常，暂停对照'):
+      (peer[data.witness]||'状态未知');
+    const panel=el('div','','pulse-tip');
+    panel.append(el('span','第二观测点 · '+scope,'badge '+(ready&&fresh?'ok':'partial')));
+    if(ready&&fresh){
+      panel.append(el('p','只对有同期证据的节点作双点判断。其余节点仍以 DEV 单点观测为准。','footer-note'));
+      return panel;
+    }
+    const message={
+      unconfigured:'当前仅有 DEV 单点观测，无法区分本地路径异常和目标失联。',
+      unavailable:'检查快照是否为可读的本机普通文件，并使用绝对路径。',
+      invalid:'核对心跳 JSON、观测标识和格式，文件不能超过 16 KiB。',
+      same_site:'双方观测标识相同。转发 DEV 自身的心跳不能提供第二份证据。',
+      stale:'核对时钟与快照更新时间。只采用最近 45 秒内的有效心跳。',
+      no_overlap:'检查两端是否有共同节点，且同一节点的记录相差不超过 30 秒。'
+    };
+    panel.append(el('p',message[data.witness]||'先恢复本地采样，再核对双点证据。','footer-note'));
+    const steps=el('details','','witness-steps');
+    steps.open=Boolean(open);
+    steps.append(el('summary','如何接入另一台已授权主机'));
+    const list=el('ol');
+    list.append(el('li','确认另一台已授权主机独立采样相同节点，并校准两端时钟。'),
+      el('li','用 tools.reliability_watch 的 --export 导出该实例的心跳，通过受信渠道持续同步到 DEV 的专用文件。'),
+      el('li','管理员将 NMS_WITNESS_FILE 设为该普通文件的绝对路径，重启服务。检查最近 45 秒内的快照及节点记录，两端同节点采样应相差不超过 30 秒。'));
+    steps.append(list);panel.append(steps);
+    return panel;
+  }
   function card(caption,value,note,tone=''){
     const box=el('div','','pulse-card '+tone);
     box.append(el('span',caption),el('strong',value),el('small',note));return box;
@@ -104,14 +134,15 @@
   function show(data){
     const h=data.heartbeat;
     const previous=detail.querySelector('.incident-groups')||el('div','','incident-groups');
+    const expanded=detail.querySelector('.witness-steps')?.open;
     detail.replaceChildren();
     if(h.state==='disabled')return;
     const fresh=['ok','partial'].includes(h.state);
-    detail.append(el('h4','关联诊断'));
+    detail.append(witnessPanel(data,expanded),el('h4','关联诊断'));
     if(!data.groups.length)detail.append(el('p',fresh?'暂未发现达到连续丢包门槛的可达性事件。':'监控证据不足，暂停判断当前故障。','pulse-tip'));
     cases(previous,data);detail.append(previous);
-    detail.append(el('h4','观测点对照 · '+peer[data.witness]),
-      el('p','仅合并 60 秒内先后失联、对照证据相同的事件。第二观测点须来自另一台已授权主机，缺失时只显示 DEV 判断。','footer-note'));
+    detail.append(el('h4','观测点对照'),
+      el('p','仅合并 60 秒内先后失联、对照证据相同的事件。横线表示没有可比较的第二点记录。','footer-note'));
     const matrix=el('div','','pulse-nodes');
     for(const [name,n] of Object.entries(h.nodes)){
       const other=data.peers[name];

@@ -595,6 +595,7 @@ async function main() {
       const query = new URL(url, 'http://local').searchParams;
       state.faultFilters.push({kind:'events', device_id:query.get('device_id')});
       if (query.get('state')==='recovered') return reply({items:[{...faultEvent,event_id:11,state:'recovered',alarm_state:'recovered'}], total:1});
+      if (state.bridgeEvents) return reply({items:state.bridgeEvents,total:state.bridgeEvents.length});
       return reply({items:[{...faultEvent,event_id:31,alarm_state:'observation',alarm_reason:'不属于课程网络'}, {...faultEvent,
         evidence_sample_ids:faultEvent.evidence_sample_ids.slice(0, Number(query.get('evidence_limit') || 5000)),
         evidence_count:5000,
@@ -679,6 +680,18 @@ async function main() {
   assert.equal(elements.get('save-write-limits').disabled, false);
   assert.equal(elements.get('reset-write-limits').disabled, false);
   assert.match(elements.get('write-limit-rows').textContent,/events_ack/);
+  const bridge = {...faultEvent,type:'interface_oper_down',interface_id:'r-0-2:12',
+    interface_context:{description:'virbr0',data_source:'live'},alarm_state:'observation'};
+  state.bridgeEvents = [bridge,{...bridge,event_id:51,alarm_state:'confirmed'},
+    {...bridge,event_id:52,data_source:'sample'},{...bridge,event_id:53,interface_context:null}];
+  await context.loadFaultHistory('');
+  assert.equal(elements.get('confirmed-total').textContent,'1');
+  assert.equal(elements.get('observation-total').textContent,'3');
+  assert.match(elements.get('fault-filter-summary').textContent,/virbr0 虚拟桥 1 条，其他 2 条/);
+  assert.match(elements.get('event-observations').textContent,/虚拟桥观察/);
+  assert.match(elements.get('events').textContent,/virbr0.*故障告警/);
+  assert.doesNotMatch(elements.get('events').textContent,/虚拟桥观察/);
+  state.bridgeEvents = null;
   state.scanSensors = [{sensor_id:'demo-sensor',device_id:'dev',data_source:'sample',effective_state:'running',
     config:{target_addresses:['192.168.0.100'],internal_networks:[],fast_port_threshold:8,slow_port_threshold:20,slow_active_minutes:3},
     counters:{syn_packets:8,kernel_drops:0,capacity_drops:0,clock_gaps:0},updated_at:'2026-11-15T01:00:06Z',last_packet_at:null}];
@@ -689,6 +702,14 @@ async function main() {
   assert.match(elements.get('scan-sensors').textContent,/心跳过期/);
   assert.match(elements.get('scan-summary').textContent,/真实监听 0\/1/);
   assert.match(elements.get('scan-summary').textContent,/无法排除外部扫描/);
+  assert.match(elements.get('scan-summary').textContent,/仅 DEV 入站 TCP SYN.*0\/1 个目标地址/);
+  state.scanSensors.push({...state.scanSensors[0],sensor_id:'second',effective_state:'running'});
+  await elements.get('refresh').handlers.click();
+  assert.match(elements.get('scan-summary').textContent,/真实监听 1\/2.*1\/1 个目标地址正常监听.*UDP/);
+  assert.match(elements.get('dash-status').textContent,/仅 DEV 入站 TCP SYN/);
+  state.scanSensors.push({...state.scanSensors[1],device_id:'host-2',config:{target_addresses:['192.0.2.10']}});
+  await elements.get('refresh').handlers.click();
+  assert.match(elements.get('scan-summary').textContent,/仅 监听主机 入站 TCP SYN.*2\/2 个目标地址/);
   state.failScan=true;
   await elements.get('refresh').handlers.click();
   assert.match(elements.get('scan-summary').textContent,/状态未知.*不能据此判断没有扫描/);

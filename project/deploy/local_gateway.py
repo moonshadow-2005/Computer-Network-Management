@@ -43,7 +43,7 @@ WRITE_PATHS = {
         r"|events/[0-9]+/acknowledge|risks/[0-9]+/acknowledge|tasks/[a-zA-Z0-9-]+/cancel"
         r"|assistant/(?:status|test|ask|openai-key))"
     ),
-    "PUT": re.compile(re.escape(LIMITS_PATH)),
+    "PUT": re.compile(r"/api/v1/(?:settings/write-limits|interfaces/reference-speed)"),
     "DELETE": re.compile(r"/api/v1/service-baselines/[a-zA-Z0-9_-]+/([1-9][0-9]{0,4})"),
 }
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",

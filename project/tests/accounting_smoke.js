@@ -67,3 +67,40 @@ assert.deepEqual(matchPair(traffic,'DEV',''),traffic);
 assert.deepEqual(matchPair(traffic,'R1','R2'),[]);
 assert.match(comparison({comparison:'aligned',difference_bytes:'-10'}),/-10 B/);
 assert.doesNotMatch(comparison({comparison:'unaligned',difference_bytes:'72'}),/72/);
+
+// Device coverage uses reviewed course ifIndices, while the all-interface
+// denominator and volume retain even unmapped interfaces and aliases.
+const {billGroups,averageCoverage,deviceCoverageNote}=require('../app/web/accounting.js');
+const port=(i,covered,inbound='0',outbound='0',device_coverage_exclusion=null)=>({
+  device:'R1',interface:'r-0-1:'+i,if_index:i,covered,inbound,outbound,device_coverage_exclusion
+});
+const ports={kind:'interfaces',course_indices:{R1:[3,4,6]},items:[
+  port(2,10,'29965','0','not_mapped'),port(3,60,'4','5'),port(4,30,'0','9007199254740993'),
+  {...port(4,10),interface:'host-1:4'},port(7,10),port(8,0,null,null)
+]};
+const [device]=billGroups(ports,'device','both');
+assert.equal(device.eligible,3);assert.equal(device.n,6);
+assert.equal(averageCoverage(device,60),'50.00%'); // max(30,10) for alias, missing ifIndex 6 contributes zero
+assert.equal(averageCoverage(device,60,true),'33.33%');
+assert.equal(device.bytes,9007199254740993n+29965n+4n+5n);
+assert.equal(billGroups(ports,'device','in')[0].bytes,29969n);
+assert.equal(billGroups(ports,'device','out')[0].bytes,9007199254740998n);
+assert.match(deviceCoverageNote([device]),/2026-11-17/);
+const perPort=billGroups(ports,'port','both');
+assert.equal(perPort.length,6);
+assert.equal(averageCoverage(perPort.find(r=>r.name==='r-0-1:2'),60),'16.67%');
+const unknown={kind:'interfaces',items:[
+  port(2,60,'0','0','idle_virtual'),port(5,0,null,null,'admin_down'),
+  port(8,0,null,null),port(9,30,'14','0'),port(10,60,'0','0')
+]};
+const [fallback]=billGroups(unknown,'device','out');
+assert.equal(averageCoverage(fallback,60),'50.00%');
+assert.equal(averageCoverage(fallback,60,true),'50.00%');
+assert.equal(fallback.eligible,3);
+assert.equal(fallback.virtual,1);assert.equal(fallback.down,1);
+assert.match(deviceCoverageNote([fallback]),/缺测接口按零秒/);
+const [noPorts]=billGroups({...unknown,items:unknown.items.slice(0,2)},'device','out');
+assert.equal(averageCoverage(noPorts,60),'无适用接口');
+assert.equal(noPorts.good,1);assert.equal(noPorts.bytes,0n);
+const [link]=billGroups({kind:'links',items:[{src:'R1',bytes:'12',covered:30},{src:'R1',bytes:null}]},'device','out');
+assert.equal(averageCoverage(link,60),'25.00%');assert.equal(link.bytes,12n);

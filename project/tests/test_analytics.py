@@ -127,7 +127,7 @@ def test_inconsistent_intervals_remain_in_history_but_never_in_totals(db, field,
     assert rate["points"][0]["good"] == 0 and not rate["observations"]
 
 
-def test_history_keeps_sample_means_and_includes_exactly_sixty_seconds(db):
+def test_history_weights_by_valid_duration_and_includes_exactly_sixty_seconds(db):
     # Demo has a 10-second interval at 100 / 200 bit/s. Add one longer
     # interval with zero inbound traffic and no reference speed.
     end = "2026-10-13T09:01:10Z"
@@ -135,9 +135,13 @@ def test_history_keeps_sample_means_and_includes_exactly_sixty_seconds(db):
         c.execute("""INSERT INTO metric_samples(interface_id,interval_start,sampled_at,valid,
             in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,source_sample_ids,data_source)
             VALUES ('sample-router:1',?,?,1,'0','3000',0,400,'[]','sample')""", (END, end))
-    now = Analysis(db).read(START, end, "sample", 2)["rates"][0]["now"]
-    assert (now["good"], now["covered"], now["inbound"], now["outbound"]) == (2, 70, "125", "3250")
-    assert (now["rx"], now["tx"], now["rate"], now["util"]) == (50, 300, 350, 0.0002)
+    analysis = Analysis(db)
+    now = analysis.read(START, end, "sample", 2)["rates"][0]["now"]
+    bucket = analysis.read(START, end, "sample", 1)["rates"][0]["points"][0]
+    previous = analysis.read(end, "2026-10-13T09:02:20Z", "sample", 2)["rates"][0]["previous"]
+    for item in (now, bucket, previous):
+        assert (item["good"], item["covered"], item["inbound"], item["outbound"]) == (2, 70, "125", "3250")
+        assert (item["rx"], item["tx"], item["rate"], item["util"]) == (1000/70, 26000/70, 27000/70, 0.0002)
     assert now["util_count"] == 1
 
 

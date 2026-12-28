@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
 from app.modules.accounting import Accounting
-from app.modules import iperf_evidence, traffic_export
+from app.modules import capacity, iperf_evidence, traffic_export
 from app.modules.iperf_drill import ReceiverExercise, ExerciseStep
 from app.modules.remediation import Center, Reject
 from app.modules.remediation_routes import register_remediation
@@ -44,7 +44,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.3"
+APP_VERSION = "0.13.4"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -164,6 +164,12 @@ class ProbeRequest(BaseModel):
     device_id: str
     port: int = Field(ge=1, le=65535)
     protocol: str = "tcp"
+
+
+class ReferenceChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    interface_id: str = Field(min_length=1, max_length=128)
+    mbps: int | float | None  # Required. Only an explicit null removes a setting.
 
 
 class IperfRequest(BaseModel):
@@ -523,7 +529,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/interfaces")
     async def interfaces(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
                    offset: int = Query(0, ge=0)):
-        return reply(_list(database, "interfaces", {"device_id": device_id}, limit, offset, "device_id,if_index"))
+        with database.transaction(read_only=True) as db:
+            data = _list(database, "interfaces", {"device_id": device_id}, limit, offset, "device_id,if_index")
+            capacity.annotate_interfaces(db, data["items"])
+        return reply(data)
+
+    @app.put("/api/v1/interfaces/reference-speed", dependencies=[Depends(write_guard("settings"))])
+    def set_reference_speed(body: ReferenceChange):
+        try:
+            item = capacity.configure(database, body.interface_id, body.mbps)
+        except LookupError as exc:
+            raise HTTPException(404, "接口不存在。") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return reply(item, data_source=item["data_source"])
 
     @app.get("/api/v1/routes")
     async def routes(device_id: str | None = None, limit: int = Query(100, ge=1, le=500),
@@ -700,8 +719,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if kind not in (None, "interface_rate"):
             raise HTTPException(422, "metric kind must be interface_rate")
         start, end = _window(from_time, to_time)
-        data = _list(database, "metric_samples", {"interface_id": interface_id, "metric_id": metric_id}, limit, offset,
-                     "metric_id DESC", time_column="sampled_at", start=start, end=end)
+        with database.transaction(read_only=True) as db:
+            data = _list(database, "metric_samples", {"interface_id": interface_id, "metric_id": metric_id},
+                         limit, offset, "metric_id DESC", time_column="sampled_at", start=start, end=end)
+            capacity.annotate_metrics(db, data["items"])
         for item in data["items"]:
             item["valid"] = bool(item["valid"])
             item["source_sample_ids"] = decode(item["source_sample_ids"], [])

@@ -456,3 +456,71 @@ def test_inventory_whole_windows_missing_replies_and_limited_detail(database):
         ("DEV", "R1"): str(29*175), ("R1", "DEV"): str(29*85), ("DEV", "R2"): "40", ("R2", "DEV"): None}
     assert reports.read(START, END, "live", "flows")["configured"] is False
     assert not reports.read(START, END, "live", "links")["items"]
+
+
+def test_course_port_scope_keeps_missing_indices_and_all_bytes(database):
+    with database.connect() as db:
+        db.execute("""INSERT INTO interfaces(interface_id,device_id,if_index,description,query_status,data_source)
+                      VALUES ('r-0-1:2','r-0-1',2,'ens3','ok','live')""")
+    metric(database, L, 0, 60, 23)
+    metric(database, "r-0-1:2", 0, 10, 0, 29965)
+    result = Accounting(database).read(START, END, "live", "interfaces")
+    assert result["course_indices"]["R1"] == [3, 4, 6]  # 3 and 4 have no samples or inventory
+    assert "DEV" not in result["course_indices"]  # reviewed address has no verified ifIndex
+    ports = {r["interface"]: r for r in result["items"]}
+    assert ports[L]["if_index"] == 6 and ports[L]["device_coverage_exclusion"] is None
+    assert ports["r-0-1:2"]["device_coverage_exclusion"] == "not_mapped"
+    assert ports["r-0-1:2"]["inbound"] == "29965" and ports["r-0-1:2"]["covered"] == 10
+    assert Accounting(database).read(START, END, "sample", "interfaces")["course_indices"] == {}
+
+
+def test_unverified_identity_retains_missing_ports_and_uses_period_status(database):
+    with database.connect() as db:
+        # A reused device ID does not prove a course identity.
+        db.execute("UPDATE devices SET address='192.168.0.199' WHERE device_id='r-0-1'")
+        db.execute("""UPDATE interfaces SET description='ens7', admin_status='down',oper_status='down'
+                      WHERE interface_id=?""", (L,))
+        db.executemany("""INSERT INTO interface_status_samples
+            (interface_id,sampled_at,admin_status,oper_status,query_status,data_source) VALUES (?,?,?,?,?,?)""",
+            [(L, at(-1), "down", "down", "ok", "live"),
+             (L, END, "down", "down", "ok", "live"),
+             (L, START, "down", "down", "ok", "sample")])
+
+    def reason():
+        report = Accounting(database).read(START, END, "live", "interfaces")
+        assert "R1" not in report["course_indices"]
+        return next(r["device_coverage_exclusion"] for r in report["items"] if r["interface"] == L)
+
+    assert reason() is None  # No in-window live evidence. Do not drop a missing port.
+    with database.connect() as db:
+        db.execute("""INSERT INTO interface_status_samples
+            (interface_id,sampled_at,admin_status,oper_status,query_status,data_source)
+            VALUES (?,?,'down','down','ok','live')""", (L, START))
+    assert reason() == "admin_down"
+    with database.connect() as db:
+        db.execute("""INSERT INTO interface_status_samples
+            (interface_id,sampled_at,admin_status,oper_status,query_status,data_source)
+            VALUES (?,?,'up','down','ok','live')""", (L, at(10)))
+    assert reason() is None  # admin-up / oper-down is a fault
+    with database.connect() as db:
+        db.execute("UPDATE interface_status_samples SET admin_status='down',query_status='failed' WHERE sampled_at=?",
+                   (at(10),))
+    assert reason() is None
+
+
+@pytest.mark.parametrize("label", ["lo", "Loopback0", "virbr0", "NULL0", "Virtual-Template1"])
+def test_unmapped_virtual_ports_with_any_traffic_stay_in_scope(database, label):
+    with database.connect() as db:
+        db.execute("UPDATE devices SET address='192.168.0.199' WHERE device_id='r-0-1'")
+        db.execute("UPDATE interfaces SET description=? WHERE interface_id=?", (label, L))
+
+    def port():
+        rows = Accounting(database).read(START, END, "live", "interfaces")["items"]
+        return next(row for row in rows if row["interface"] == L)
+
+    metric(database, L, 0, 10, 0)
+    assert port()["device_coverage_exclusion"] == "idle_virtual"
+    assert port()["covered"] == 10 and port()["inbound"] == "0"
+    metric(database, L, 10, 20, 0, 1)
+    assert port()["device_coverage_exclusion"] is None
+    assert port()["covered"] == 20 and port()["inbound"] == "1"

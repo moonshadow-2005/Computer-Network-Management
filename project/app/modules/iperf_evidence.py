@@ -212,6 +212,39 @@ def _observation(db, interface_id, role, task):
                 out_bytes=str(sum(int(p["out_bytes"]) for p in parts)))
 
 
+def _mark_other_tests(db, task, observations, hosts):
+    """Match retained transfers to the full counter intervals, not just the task clock."""
+    usable = []
+    for obs in observations:
+        obs["overlapping_task_ids"] = None
+        for interval in obs["intervals"]:
+            interval["overlapping_task_ids"] = None
+        if not obs["reason"]:
+            usable.append(obs)
+    if not usable:
+        return []
+    start = min(o["start"] for o in usable)
+    end = max(o["end"] for o in usable)
+    others = []
+    for row in db.execute("""SELECT * FROM tasks WHERE type='iperf3' AND task_state='succeeded'
+            AND data_source=? AND task_id<>? AND started_at<? AND finished_at>?
+            ORDER BY started_at,task_id""", (task["data_source"], task["task_id"], end, start)):
+        endpoints = {row["client_device_id"], row["server_device_id"]}
+        if len(endpoints) != 2 or not endpoints.issubset(hosts) or _task(row)["reason"]:
+            continue
+        others.append({k: row[k] for k in ("task_id", "client_device_id", "server_device_id",
+                                            "started_at", "finished_at")})
+    for obs in usable:
+        ids = {}
+        for interval in obs["intervals"]:
+            matches = [t["task_id"] for t in others
+                       if t["started_at"] < interval["end"] and t["finished_at"] > interval["start"]]
+            interval["overlapping_task_ids"] = matches
+            ids.update(dict.fromkeys(matches))
+        obs["overlapping_task_ids"] = list(ids)
+    return others
+
+
 def evidence(database: Database, task_id: str) -> dict | None:
     with database.transaction(read_only=True) as db:
         row = db.execute("""SELECT * FROM tasks WHERE task_id=? AND type='iperf3'
@@ -221,9 +254,10 @@ def evidence(database: Database, task_id: str) -> dict | None:
         task = _task(row)
         devices = [dict(d) for d in db.execute("SELECT * FROM devices")]
         endpoints = {task["client_device_id"], task["server_device_id"]}
-        if len(endpoints) != 2 or not endpoints.issubset(_hosts(devices, task["data_source"])):
+        hosts = set(_hosts(devices, task["data_source"]))
+        if len(endpoints) != 2 or not endpoints.issubset(hosts):
             return None
-        result = dict(task=task, observations=[], network_total_available=False)
+        result = dict(task=task, observations=[], overlapping_tasks=[], network_total_available=False)
         if task["reason"]:
             return result
         nodes = registered_nodes(devices)
@@ -240,4 +274,5 @@ def evidence(database: Database, task_id: str) -> dict | None:
                 role = "reference"
             if role:
                 result["observations"].append(_observation(db, interface["interface_id"], role, task))
+        result["overlapping_tasks"] = _mark_other_tests(db, task, result["observations"], hosts)
         return result

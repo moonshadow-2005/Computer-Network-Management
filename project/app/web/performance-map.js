@@ -24,6 +24,7 @@
   const latest = new Map();
   const small = matchMedia('(max-width:640px)');
   let graph, ports, devices, panel, title, subtitle, board, list, mode, selectedLink;
+  let capacityLabel;
   const isRate = () => mode === speed;
   const activePort = () => ports.find(p => p.interface_id === speed.value);
   function owner(id) {
@@ -167,6 +168,17 @@
     b.onclick=()=>choose(value,link);
     return b;
   }
+  function portOption(port, name, edge) {
+    const b = option(port.interface_id, name, edge);
+    if (capacityLabel) {
+      const row = ports.find(item => item.interface_id === port.interface_id);
+      if (row) {
+        const known = row.effective_reference_bps > 0;
+        b.append(el('small', capacityLabel(row), known ? 'pm-speed' : 'pm-speed-missing'));
+      }
+    }
+    return b;
+  }
   function loading(prefix) {
     const target=prefix==='ping'?ping:speed;
     latest.delete(target);
@@ -210,7 +222,7 @@
       if(edge) {
         const endpoints=ends(edge);
         const group=el('div',null,'pm-options');
-        for (const end of endpoints) group.append(option(end.interface_id,end.node_id+' · '+end.interface_id,edge));
+        for (const end of endpoints) group.append(portOption(end,end.node_id+' · '+end.interface_id,edge));
         panel.append(group);
         const chosen=endpoints.find(e=>e.interface_id===p.interface_id);
         panel.append(el('span',chosen?.address||'地址未知','pm-caption'));
@@ -221,7 +233,7 @@
           const more=el('details');
           more.append(el('summary',node.label+' 的其他接口 · '+choices.length));
           const group=el('div',null,'pm-options');
-          for(const item of choices)group.append(option(item.interface_id,item.interface_id+' · '+(item.description||'—')));
+          for(const item of choices)group.append(portOption(item,item.interface_id+' · '+(item.description||'—')));
           more.append(group);panel.append(more);
         }
       }
@@ -358,8 +370,9 @@
     refreshFilters();
     ping.parentElement.hidden=false;speed.parentElement.hidden=false;
   }
-  function render(data, interfaces, inventory) {
+  function render(data, interfaces, inventory, formatCapacity) {
     if(!data?.nodes?.length)return clear();
+    capacityLabel = formatCapacity;
     inventoryGraph=graph=data; ports=interfaces; devices=inventory;
     if(interfaces.length && interfaces.every(p=>p.data_source==='sample')) {
       const nodes=inventory.filter(d=>d.data_source==='sample').map(d=>({

@@ -28,15 +28,39 @@
   }
   function observationRows({task:t,observations}) {
     return [['task_id','source','client','server','task_start_utc','task_end_utc','received_bytes','role',
-      'interface_id','interval_start_utc','interval_end_utc','in_bytes','out_bytes','reason','metric_ids','counter_ids'],
+      'interface_id','interval_start_utc','interval_end_utc','in_bytes','out_bytes','reason','metric_ids','counter_ids',
+      'other_verified_task_count','overlapping_task_ids'],
       ...observations.map(o=>[t.task_id,t.data_source,t.client_device_id,t.server_device_id,t.started_at,
         t.finished_at,t.received_bytes,o.role,o.interface_id,o.start,o.end,o.in_bytes,o.out_bytes,o.reason,
-        o.intervals.map(p=>p.metric_id).join(';'),[...new Set(o.intervals.flatMap(p=>p.source_sample_ids))].join(';')])];
+        o.intervals.map(p=>p.metric_id).join(';'),[...new Set(o.intervals.flatMap(p=>p.source_sample_ids))].join(';'),
+        o.overlapping_task_ids?.length,o.overlapping_task_ids?.join(';')])];
   }
   function button(task) {
     const b=btn('核对数据',()=>inspect(task),'an-link');
     b.setAttribute('aria-label','核对测速任务 '+task.task_id);
     return b;
+  }
+  function lookup(){
+    const box=div('an-tools'), label=el('label','早期任务编号'), input=el('input'), status=note('');
+    input.type='text';input.autocomplete='off';input.placeholder='粘贴网元对流量中的完整编号';
+    label.append(input);
+    function check(){
+      const id=input.value.trim();
+      const valid=source.value==='live'
+        ? /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)
+        : source.value==='sample' && /^sample-iperf-[0-9]{1,8}$/.test(id);
+      if(!valid){
+        status.textContent='请核对来源并填写完整任务编号。';
+        return;
+      }
+      status.textContent='';
+      return inspect({task_id:id.toLowerCase(),data_source:source.value});
+    }
+    input.addEventListener('keydown',e=>{
+      if(e.key==='Enter'&&!e.isComposing){e.preventDefault();check();}
+    });
+    box.append(label,btn('按编号核对',check),status);
+    return box;
   }
   async function coverage(keepDetail=false) {
     const id=++summaryId;
@@ -61,6 +85,7 @@
       });
       summary.replaceChildren(note(`${named(d.data_source)} · ${d.covered} / ${d.total} 个方向有有效结果。按历史普通任务统计，当前配置仅反映开关与名单。未测方向的性能未知。`),
         table(['方向','最近成功','接收速率','成功','失败','当前配置','最近状态','成功时间（北京）','取消','未完成','待核'],rows));
+      summary.append(lookup());
       if(d.excluded) summary.append(note('另有 '+d.excluded+' 条记录与登记的主机对不符，已排除。'));
       download.hidden=false;
       download.onclick=()=>csv('测速方向-'+d.data_source,coverageRows(d));
@@ -121,6 +146,14 @@
     wrap.append(table(['接口','方向','前一区间','任务所在区间','后一区间'],readings));
     return wrap;
   }
+  function overlap(item){
+    const ids=item.overlapping_task_ids;
+    if(!Array.isArray(ids))return '无法核对';
+    if(!ids.length)return '未见重叠';
+    const label=el('strong','重叠 '+ids.length+' 项','iperf-overlap');
+    label.title=ids.join('、');
+    return label;
+  }
   function render(data) {
     const {task:t,observations}=data;
     const actions=div('an-tools');
@@ -133,12 +166,25 @@
       ['接收吞吐量',formatRate(t.received_bps)],['发送字节',bytes(t.sent_bytes)],['接收字节',bytes(t.received_bytes)]]),
       note((t.server_bytes==null?'没有独立的服务端接收记录':'两端接收统计一致')+
         '。'+(t.block_bytes?'TCP 写入长度为 '+bytes(t.block_bytes)+'。':'')+
-        (t.retransmits==null?'未记录重传次数。':'TCP 重传 '+t.retransmits+' 次。')+'收发字节差不能折算为丢包率，限速结果不能推断链路容量。'));
+        (t.retransmits==null?'未记录重传次数。':'TCP 重传 '+t.retransmits+' 次。')+'收发字节差不能折算为丢包率。目标速率用于限制发送，接收吞吐量反映本次受控传输，不能推断链路最大带宽。'));
     if(!observations.length) {detail.append(note('没有可核对的同源接口。'));return;}
     actions.prepend(btn('导出接口 CSV',()=>csv('测速接口-'+t.task_id,observationRows(data))));
     const ok=observations.filter(o=>!o.reason);
     detail.append(el('h4',`同期接口 · ${ok.length} / ${observations.length} 个观测点完整覆盖`),
       note('只取与任务重叠的完整采样区间。每行包含背景流量，接口彼此独立，不能相加或据此判定传输路径。'));
+    if(ok.length){
+      const other=data.overlapping_tasks||[];
+      const hits=ok.filter(o=>o.overlapping_task_ids?.length);
+      if(hits.length){
+        const warning=div('iperf-overlap-note');
+        warning.append(el('strong',hits.length+' 个接口的采样区间还与其他测速任务重叠'),
+          note('采样区间可能比测速更长。下列任务与这些区间有时间交集，无法仅凭计数器拆分各次测速与背景流量。'),
+          table(['其他测速方向','任务起止（北京）','任务编号'],other.map(t=>[
+            t.client_device_id+' → '+t.server_device_id,span(t.started_at,t.finished_at),t.task_id])));
+        detail.append(warning);
+      }
+      detail.append(note('重叠检查只比较同来源、结果可核实的成功测速任务，含准备和结束时间。未见重叠也不能排除其他流量。'));
+    }
     if(observations.some(o=>o.role==='reference')) detail.append(note('样例参考点是独立的构造路由器，与测速端点无已知路径关系。'));
     const rows=observations.slice().sort((a,b)=>{
       const weight=o=>BigInt((o.role==='server'?o.in_bytes:o.out_bytes)??-1);
@@ -148,14 +194,14 @@
     if(chart) detail.append(chart);
     const comparison=comparisons(rows);
     if(comparison) detail.append(comparison);
-    detail.append(table(['接口','入方向','出方向','核对结果','观测点','区间（北京）','指标编号'],
-      rows.map(o=>[o.interface_id,bytes(o.in_bytes),bytes(o.out_bytes),o.reason?why(o.reason):'差分一致',
+    detail.append(table(['接口','入方向','出方向','其他测速','核对结果','观测点','区间（北京）','指标编号'],
+      rows.map(o=>[o.interface_id,bytes(o.in_bytes),bytes(o.out_bytes),overlap(o),o.reason?why(o.reason):'差分一致',
         roles[o.role],span(o.start,o.end),o.intervals.map(p=>'#'+p.metric_id).join('、')||'—'])));
     const parts=rows.flatMap(o=>o.intervals.map(p=>[o.interface_id,'#'+p.metric_id,span(p.start,p.end),
-      p.source_sample_ids.join(' → ')||'—',bytes(p.in_bytes),bytes(p.out_bytes),p.reason?why(p.reason):'差分一致']));
+      p.source_sample_ids.join(' → ')||'—',bytes(p.in_bytes),bytes(p.out_bytes),overlap(p),p.reason?why(p.reason):'差分一致']));
     if(parts.length) {
       const box=el('details');
-      box.append(el('summary','采样区间与原始计数器编号'),table(['接口','指标','区间（北京）','计数样本','入增量','出增量','状态'],parts));
+      box.append(el('summary','采样区间与原始计数器编号'),table(['接口','指标','区间（北京）','计数样本','入增量','出增量','其他测速','状态'],parts));
       detail.append(box);
     }
   }
@@ -169,6 +215,10 @@
     try {
       const d=await api('/tasks/'+encodeURIComponent(task.task_id)+'/evidence');
       if(id!==detailId) return;
+      if(d.task?.task_id!==task.task_id || d.task.data_source!==source.value){
+        detail.replaceChildren(note('任务编号或来源不匹配，请核对当前选择。'));
+        return;
+      }
       render(d);
     } catch(e) {
       if(id!==detailId) return;

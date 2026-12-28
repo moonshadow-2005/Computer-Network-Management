@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {calculate, monthBounds} = require('../app/web/pricing-model.js');
+const {calculate, monthBounds,scenario,scenarios,tariffPreset} = require('../app/web/pricing-model.js');
 const DAY=86400, GB=1e9;
 const prices = result => Object.fromEntries(result.plans.map(p=>[p.id,p.cost]));
 const close = (a,b)=>assert.ok(Math.abs(a-b)<1e-8, String(a)+' != '+String(b));
@@ -8,7 +8,7 @@ const data = {
   from:'2024-01-31T15:30:00Z', to:'2024-01-31T16:30:00Z',
   samples:[...Array.from({length:19},()=>({bps:4e6,seconds:180})),{bps:12e6,seconds:180}]
 };
-const settings = {unit:2,free:1,tier:.5,first:1,extra:3,budget:100};
+const settings = {peak:10,p95:8,unit:2,free:1,tier:.5,first:1,extra:3,budget:100};
 
 // Exclusive midnight belongs to the preceding Beijing calendar month.
 assert.equal(monthBounds('2024-01-31T16:00:00Z').days,31);
@@ -37,7 +37,7 @@ close(scaled.spikeGB,result.spikeGB*2);
 assert.equal(scaled.overheadCost,0);
 assert.equal(calculate({...data,overhead_bytes:3e9},settings).overheadCost,4);
 assert.equal(calculate({...data,bytes:null,overhead_bytes:3e9},settings).overheadCost,4);
-assert.equal(calculate({...data,bytes:0,overhead_bytes:3e9},{...settings,scale:2}).overheadCost,10);
+assert.equal(calculate({...data,bytes:0,overhead_bytes:3e9},{...settings,scale:2}).overheadCost,4);
 assert.equal(calculate(data,{free:1500}).spikeCost,0);
 
 // 100 GB measured in 20 days, a 2 GB/day sample, ten missing days.
@@ -52,7 +52,7 @@ assert.equal(partial.observedGB,100);
 assert.equal(partial.estimatedGB,20);
 assert.equal(partial.volumeGB,120);
 assert.equal(partial.exhausted,'第 21 天');
-assert.deepEqual(prices(partial),{flat:50,usage:120,tiered:175,peak:90,p95:40});
+assert.deepEqual(prices(partial),{flat:50,usage:120,tiered:69,peak:1890,p95:1500});
 assert.equal(partial.spikeGB,1);
 assert.equal(partial.spikeCost,1);
 assert.equal(calculate(june,{budget:5}).exhausted,'第 1 天');
@@ -62,10 +62,10 @@ assert.equal(calculate(june,{budget:121}).exhausted,null);
 assert.equal(calculate(june,{budget:0}).exhausted,null);
 assert.equal(calculate(june,{free:119.5}).spikeCost,.5);
 assert.deepEqual(prices(calculate(june,{free:100,tier:12,first:.5,extra:2})),
-  {flat:50,usage:20,tiered:22,peak:90,p95:40});
+  {flat:50,usage:20,tiered:22,peak:1890,p95:1500});
 assert.deepEqual(prices(calculate(june,{scale:2,flat:123})),
-  {flat:123,usage:240,tiered:355,peak:180,p95:80});
-assert.deepEqual(calculate(june,{flat:40}).cheapest,['flat','p95']);
+  {flat:123,usage:240,tiered:129,peak:3780,p95:3000});
+assert.deepEqual(calculate(june,{flat:40,p95:8}).cheapest,['flat','p95']);
 assert.equal(calculate(june,{flat:0}).forecast,120);
 assert.equal(calculate(june,{unit:0}).exhausted,null);
 const complete={...june,profile:{...profile,month_covered_s:30*DAY,
@@ -99,4 +99,36 @@ for(const invalid of [{covered_s:0},{from:null},{to:'invalid'},{duration_s:7200}
   assert.deepEqual(calculate({...data,...invalid}).cheapest,[]);
 }
 assert.equal(calculate({...data,bytes:0,samples:[]}).forecast,0);
+// Each demonstration is a complete trace, never a set of pre-selected prices.
+assert.deepEqual(tariffPreset(),{price:'1',free:'0',limit:'',extra:'',budget:'100'});
+assert.deepEqual(tariffPreset(true),{price:'1.4',free:'0',limit:'10',extra:'0.5',budget:'100'});
+const winners = {light:'usage',steady:'peak',burst:'p95',day:'tiered',heavy:'flat'};
+for (const to of ['2025-02-15','2024-02-15','2026-06-15','2026-12-15']){
+  for (const key of Object.keys(scenarios)){
+    const simulated = scenario({...june,to},key);
+    assert.equal(simulated.profile,undefined);
+    const r = calculate(simulated);
+    assert.equal(r.overheadCost,null);
+    assert.deepEqual(r.cheapest,[winners[key]]);
+    assert.equal(calculate(simulated,{flat:0}).cheapest[0],'flat');
+  }
+}
+close(calculate(scenario({to:'2026-12-10'},'heavy')).volumeGB,334.8);
+assert.equal(scenario(data,''),data);
+assert.throws(()=>scenario(data,'__proto__'));
+// Six days (30 GB) known only by counters, four days projected at 2 GB/day.
+const repaired={...june,profile:{...profile,recovered_bytes:'30000000000',recovered_s:6*DAY,
+  days:profile.days.map((d,i)=>i>=20&&i<26?{...d,recovered_s:DAY,recovered_bytes:String(5*GB)}:d)}};
+const r=calculate(repaired,{budget:107});
+assert.equal(r.observedSeconds,20*DAY);
+assert.equal(r.missingSeconds,4*DAY);
+assert.equal(r.recoveredGB,30);
+assert.equal(r.estimatedGB,8);
+assert.equal(r.volumeGB,138);
+assert.equal(r.peakMbps,9);
+assert.equal(r.p95Mbps,5);
+assert.equal(r.exhausted,'第 22 天');
+assert.equal(calculate(repaired,{scale:2}).volumeGB,276);
+assert.equal(calculate(repaired,{budget:106,free:30}).exhausted,'第 29 天');
+assert.equal(calculate(repaired,{scale:4}).overheadCost,r.overheadCost);
 console.log('月费试算通过五种独立月费、按日预算、月界、实测优先、缺测补估、纯样本外推与 P95 检查。');

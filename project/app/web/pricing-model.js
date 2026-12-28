@@ -2,7 +2,30 @@
 (() => {
   'use strict';
   const GB = 1e9, DAY = 86400, BEIJING = 8 * 3600000;
-  const defaults = Object.freeze({scale:1, free:0, unit:1, flat:50, tier:10, first:1, extra:1.5, peak:10, p95:8, budget:100});
+  const defaults = Object.freeze({scale:1, free:0, unit:1, flat:50, tier:10, first:1.4, extra:.5, peak:210, p95:300, budget:100});
+  // Illustrative duty cycles, in bit/s. No simulated values enter the traffic report.
+  const scenarios = Object.freeze({
+    light:  {name:'轻量间歇', low:3000,   high:80000,   active:10},
+    steady: {name:'平稳传输', low:100000, high:100000,  active:100},
+    burst:  {name:'短时突发', low:10000,  high:1000000, active:4},
+    day:    {name:'日间业务', low:5000,   high:240000,  active:50},
+    heavy:  {name:'持续高负载', low:1000000, high:1000000, active:100}
+  });
+  function scenario(data, key) {
+    if (!key) return data;
+    const spec = scenarios[key];
+    if (!Object.hasOwn(scenarios,key)) throw Error('未知模拟场景');
+    const samples = Array.from({length:100}, (_,i) =>
+      ({bps:i < spec.active ? spec.high : spec.low, seconds:36}));
+    return {scenario:spec, data_source:'simulation', to:data.to,
+      from:new Date(Date.parse(data.to)-3600000).toISOString(), covered_s:3600, duration_s:3600,
+      bytes:samples.reduce((sum,r)=>sum+r.bps*r.seconds/8,0), samples, overhead_bytes:null};
+  }
+  function tariffPreset(tiered = false) {
+    const {unit, first, free, tier, extra, budget} = defaults;
+    return {price:String(tiered ? first : unit),free:String(free),limit:tiered ? String(tier) : '',
+      extra:tiered ? String(extra) : '',budget:String(budget)};
+  }
   const valid = x => Number.isFinite(x) && x >= 0;
   const known = x => valid(x) ? x : null;
 
@@ -42,11 +65,13 @@
     const profile = usable ? data.profile : null;
     const sampleGB = usable ? bytes / GB : null;
     const observedSeconds = profile?.month_covered_s ?? 0;
-    const missingSeconds = usable ? month.seconds - observedSeconds : null;
+    const recoveredSeconds = profile?.recovered_s ?? 0;
+    const recoveredGB = Number(profile?.recovered_bytes ?? 0) / GB;
+    const missingSeconds = usable ? month.seconds - observedSeconds - recoveredSeconds : null;
     // The observed sum already contains the sample wherever they overlap.
     const observedGB = profile ? Number(profile.month_bytes) / GB : null;
     const estimatedGB = usable ? known(sampleGB * (missingSeconds/covered)) : null;
-    const volumeGB = estimatedGB === null ? null : known(((observedGB ?? 0) + estimatedGB) * s.scale);
+    const volumeGB = estimatedGB === null ? null : known(((observedGB ?? 0) + recoveredGB + estimatedGB) * s.scale);
     const usage = gb => valid(s.free) && valid(s.unit) && valid(gb)
       ? known(Math.max(0,gb-s.free)*s.unit) : null;
     const charge = usage(volumeGB);
@@ -61,7 +86,7 @@
     const spikeGB = scaled(rates.excess_bytes,GB);
     const spikeCost = charge !== null && valid(spikeGB) ? Math.min(charge, spikeGB*s.unit) : null;
     // Network-wide inventory is a separate sample-window estimate, never an interface charge.
-    const overheadCost = usage(scaled(overhead,GB));
+    const overheadCost = valid(overhead) ? usage(overhead/GB) : null;
     const bandwidth = (mbps,price) => valid(mbps) && valid(price) ? known(mbps*price) : null;
     const plans = [
       {id:'flat',name:'固定包月',cost:volumeGB === null ? null : known(s.flat)},
@@ -80,8 +105,8 @@
       let bytesSoFar = 0, coveredSoFar = 0;
       for (let i = 0; i < month.days; i++) {
         const day = profile?.days[i];
-        bytesSoFar += Number(day?.bytes ?? 0);
-        coveredSoFar += day?.covered_s ?? 0;
+        bytesSoFar += Number(day?.bytes ?? 0) + Number(day?.recovered_bytes ?? 0);
+        coveredSoFar += (day?.covered_s ?? 0) + (day?.recovered_s ?? 0);
         const gaps = (i+1)*DAY - coveredSoFar;
         const cost = usage((bytesSoFar/GB + sampleGB*(gaps/covered))*s.scale);
         if (cost >= s.budget || i+1 === month.days) {
@@ -90,11 +115,11 @@
         }
       }
     }
-    return {month, sampleGB, observedGB, observedSeconds, estimatedGB, missingSeconds,
+    return {month, sampleGB, observedGB, observedSeconds, recoveredGB, recoveredSeconds, estimatedGB, missingSeconds,
       volumeGB, peakMbps, p95Mbps, spikeGB, spikeCost, overheadCost, plans, cheapest,
       minimum:known(minimum), forecast:charge, exhausted};
   }
-  const model = {calculate, monthBounds, defaults};
+  const model = {calculate, monthBounds, defaults, scenarios, scenario, tariffPreset};
   if (typeof window !== 'undefined') window.NmsPricing = model;
   if (typeof module !== 'undefined' && module.exports) module.exports = model;
 })();

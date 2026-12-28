@@ -16,6 +16,13 @@
     return num(v,' '+['B','KB','MB','GB','TB','PB'][i]);
   };
   const labels={rtt:'往返时延',loss:'丢包率',rate:'双向速率',rx:'入速率',tx:'出速率',util:'利用率',bytes:'接口流量'};
+  const isRate=k=>['rx','tx','rate'].includes(k);
+  const objectName=r=>[r.label!==r.id&&r.label,r.description,r.id].filter(Boolean).join(' · ');
+  const levels={high:'强烈偏离',medium:'明显偏离',low:'轻度偏离'};
+  const excess=a=>(a.value-a.baseline)/(a.threshold-a.baseline);
+  const matchMetric=(a,key)=>!key||a.metric===key?a:key==='rate'&&a.combined?
+    {...a,...a.combined,metric:key,combined:null}:null;
+  const slotEnd=(d,i)=>Math.min(at(d,i+1),Date.parse(d.end));
   function show(k,v){
     if(v==null)return '—';
     if(k==='rtt')return num(v,' ms');
@@ -110,10 +117,27 @@
     const W=740,H=235,L=108,R=718,B=192;
     const x=i=>L+i*(R-L)/Math.max(1,d.slots-1);
     const values=rows.flatMap(s=>s.points.map(p=>value(p,k))).filter(v=>v!=null).map(Number);
-    if(!values.length){box.append(note('此时段没有可绘制的有效值。可换指标、调整时间或查看采集覆盖。'));return;}
-    const max=Math.max(...values)||1;
+    if(!values.length){
+      if(rows.length===1&&isRate(k)){
+        const strip=div('an-gaps');strip.append(el('span','','empty'));box.append(strip);
+        box.append(note(objectName(rows[0])+' · 此时段无有效区间，无法计算均速。已读 '+rows[0].now.n+' 条记录。'));
+      }else box.append(note('此时段没有可绘制的有效值。可换指标、调整时间或查看采集覆盖。'));
+      return;
+    }
+    const flags=rows.map(r=>new Map(r.observations.flatMap(a=>{
+      const match=matchMetric(a,k);
+      return match?[[a.slot,match]]:[];
+    })));
+    const peaks=isRate(k)?flags.flatMap(f=>[...f.values()].filter(a=>a.basis==='interval')):[];
+    const max=Math.max(...values,...peaks.map(a=>a.value))||1;
     const y=v=>B-Number(v)/max*164;
     const graph=svg('svg',{viewBox:'0 0 '+W+' '+H,role:'img','aria-label':labels[k]+'分段趋势'});
+    for(let i=0;i<d.slots;i++){
+      if(rows.every(r=>value(r.points[i],k)==null)){
+        const start=i?(x(i-1)+x(i))/2:L,end=i+1===d.slots?R:(x(i+1)+x(i))/2;
+        graph.append(svg('rect',{x:start,y:24,width:end-start,height:B-24,fill:'#e6ebf3'}));
+      }
+    }
     for(let i=0;i<=4;i++){
       const v=max*i/4;
       graph.append(svg('path',{d:'M'+L+' '+y(v)+'H'+R,stroke:'#dce5ef'}),
@@ -125,15 +149,21 @@
     }
     const legend=div('an-legend');
     rows.forEach((r,j)=>{
-      const color=colors[j%colors.length],swatch=el('span','● '+r.id);swatch.style.color=color;legend.append(swatch);
+      const color=colors[j%colors.length],swatch=el('span','● '+objectName(r));swatch.style.color=color;legend.append(swatch);
       let line='',connected=false;
       const points=[];
       for(const [i,p] of r.points.entries()){
         const v=value(p,k);
         if(v==null){connected=false;continue;}
-        line+=(connected?'L':'M')+x(i)+' '+y(v);connected=true;
-        const flag=r.observations.some(a=>a.slot===i&&a.metric===k);
-        const dot=svg('circle',{cx:x(i),cy:y(v),r:flag?4.5:2.6,fill:flag?'#d46512':color});
+        line+=(connected&&!p.break_before?'L':'M')+x(i)+' '+y(v);connected=true;
+        const flag=flags[j].get(i),spike=flag?.basis==='interval';
+        if(spike){
+          const top=y(flag.value);
+          const mark=svg('path',{d:'M'+x(i)+' '+(top-6)+'l6 10h-12Z',fill:'#b54f0c'});
+          mark.append(svg('title',{},objectName(r)+' · '+time(flag.sampled_at)+' · 区间 '+show(k,flag.value)));
+          points.push(svg('path',{d:'M'+x(i)+' '+y(v)+'V'+top,stroke:'#b54f0c','stroke-dasharray':'3 3'}),mark);
+        }
+        const dot=svg('circle',{cx:x(i),cy:y(v),r:flag&&!spike?4.5:2.6,fill:flag&&!spike?'#d46512':color});
         dot.append(svg('title',{},r.id+' · '+time(at(d,i))+' · '+show(k,v)+' · 有效 '+validCount(p,k)+'/'+p.n));
         points.push(dot);
       }
@@ -146,9 +176,27 @@
       const px=(e.clientX-graph.getBoundingClientRect().left)/graph.getBoundingClientRect().width*W;
       const i=Math.max(0,Math.min(d.slots-1,Math.round((px-L)/(R-L)*(d.slots-1))));
       cursor.setAttribute('d','M'+x(i)+' 22V195');
-      detail.textContent=time(at(d,i))+' 起 · '+rows.map(r=>r.id+' '+show(k,value(r.points[i],k))).join('  /  ');
+      detail.textContent=time(at(d,i))+' 起 · '+rows.map((r,j)=>{
+        const peak=flags[j].get(i);
+        return r.id+' '+show(k,value(r.points[i],k))+(peak?.basis==='interval'?
+          ' · 区间 '+show(k,peak.value)+'（'+time(peak.sampled_at).slice(11)+' 止）':'');
+      }).join('  /  ');
     };
+    if(peaks.length)legend.append(el('span','▲ 超阈值区间速率','an-spike-key'));
     box.append(legend,graph,detail);
+    if(isRate(k))box.append(note('折线按区间终点分段，用有效字节 × 8 ÷ 有效秒数计算均速。灰底表示没有有效区间结束，空白不补零。'));
+    if(rows.length===1&&isRate(k)&&rows[0].points.some(p=>p.gap_s!=null)){
+      const row=rows[0],bar=div('an-gaps');
+      let gaps=0;
+      for(const [i,p] of row.points.entries()){
+        const span=(slotEnd(d,i)-at(d,i))/1000;
+        gaps+=p.gap_s;
+        const cell=el('span','',p.gap_s===span?'empty':p.gap_s?'part':'full');
+        cell.title=time(at(d,i))+' · 缺测 '+p.gap_s+' / '+span+' 秒';
+        bar.append(cell);
+      }
+      box.append(bar,note('实际时间覆盖 · 绿为完整，黄为部分，灰为缺测。合计缺测 '+gaps.toLocaleString('zh-CN')+' 秒。'));
+    }
   }
   function change(v,prev){
     if(v==null||prev==null||!Number(prev))return '—';
@@ -162,10 +210,11 @@
       const isPing=['rtt','loss'].includes(metric.value);
       const list=isPing?d.pings:d.rates;
       const chosen=list.filter(r=>opts.targets?.some(t=>t===r.id||(!r.device||!t.includes(':'))&&t.split(':')[0]===(r.device||r.id)));
-      const options=[['','有效对象对比'],...list.map(r=>[r.id,r.id])];
+      const options=[['','有效对象对比'],...list.map(r=>[r.id,objectName(r)])];
       if(opts.targets?.length)options.unshift(['*','指定对象 · '+chosen.length]);
+      const previous=filter.value;
       filter.replaceChildren(...Array.from(select(options).children));
-      filter.value=opts.targets?.length?'*':'';
+      filter.value=list.some(r=>r.id===previous)?previous:opts.targets?.length?'*':'';
       draw();
     }
     function draw(){
@@ -182,7 +231,7 @@
       if(rows.length>6&&k!=='bytes')body.append(note('图中显示均值最高的 6 项，下表列出全部匹配项。'));
       const list=rows.map(r=>{
         const v=value(r.now,k),prev=value(r.previous,k);
-        const name=d.source==='live'?btn(r.id,()=>inspect(r.id),'an-link'):r.id;
+        const name=d.source==='live'?btn(objectName(r),()=>inspect(r.id),'an-link'):objectName(r);
         return [name,show(k,v),show(k,prev),change(v,prev),validCount(r.now,k,r.points)+'/'+r.now.n,...(r.device?[num(100*r.now.covered/(Date.parse(d.end)/1000-d.origin),'%')]:[])];
       });
       body.append(table(['对象',labels[k],'上期','环比','有效 / 总数',...(rows[0].device?['速率时间覆盖']:[])],list));
@@ -199,19 +248,92 @@
         actions.append(btn('拓扑定位 '+focus,()=>inspect(focus)));
       }
     }
-    metric.onchange=populate;filter.onchange=draw;
+    metric.onchange=populate;
+    filter.onchange=draw;
     control.append(field('指标',metric),field('对象',filter));box.append(control,body,actions);populate();
   }
   const period=d=>(d.source==='live'?'实网':'构造样例')+' · 北京时间 '+time(d.start)+' 至 '+time(d.end);
-  function observations(box,d){
-    const rows=[...d.pings,...d.rates].flatMap(r=>r.observations.map(a=>({...a,id:r.id})))
-      .sort((a,b)=>b.consecutive-a.consecutive||b.slot-a.slot);
-    box.append(el('h3','偏离历史基线'),note('按前 8–24 个完整有效分段的中位数对比。橙点表示明显升高，连续 3 段标记为持续偏离，均只作观察。缺测会中断连续计数。'));
-    if(!rows.length){box.append(note('尚无满足条件的偏离，样本不足时无法判断。'));return;}
-    box.append(table(['对象','时段起点','指标','基线','观测','连续'],rows.slice(0,30).map(a=>[
-      d.source==='live'?btn(a.id,()=>inspect(a.id),'an-link'):a.id,time(at(d,a.slot)),labels[a.metric],
-      show(a.metric,a.baseline),show(a.metric,a.value),a.consecutive+' 段'+(a.consecutive>=3?' · 持续偏离':'')])));
-    if(rows.length>30)box.append(note('按持续时间显示前 30 项，共 '+rows.length+' 项。'));
+  function evidence(d,r,a){
+    const dialog=el('dialog','','analytics an-enlarge an-evidence'),body=div('an-body');
+    const k=a.metric,raw=a.basis==='interval',unit=raw?'区间':'分段';
+    const score=excess(a);
+    const heading=labels[k]+' · '+objectName(r);
+    dialog.setAttribute('aria-label',heading);
+    const header=div('an-evidence-head');
+    header.append(el('h3',heading),btn('关闭',()=>dialog.close()));
+    dialog.append(header,note((d.source==='live'?'实网':'构造样例')+' · 北京时间 '+
+      time(raw?a.interval_start:at(d,a.slot))+' 至 '+time(raw?a.sampled_at:slotEnd(d,a.slot))),
+      stats([['基线中位数',show(k,a.baseline)],['阈值',show(k,a.threshold)],[unit+'观测',show(k,a.value)],
+        ['超过基线的幅度',num(score,' 倍阈值增量')]]));
+    const explain=div('an-reason');
+    explain.append(el('strong',levels[a.severity]||'偏离基线'),
+      note('此前 '+(a.history_count||'8–24')+' 个有效'+unit+'的中位数为基线。阈值增量取基线的 50%、'+
+        (raw?'绝对偏差中位数的 6 倍、2 kbps':'绝对偏差中位数的 4 倍、'+({util:'10 个百分点',loss:'5 个百分点',rtt:'2 ms'}[k]||'最低增量'))+
+        ' 中的最大值。偏离幅度达到增量的 2 倍、4 倍时分别标记明显、强烈。'));
+    if(raw){
+      const seconds=(Date.parse(a.sampled_at)-Date.parse(a.interval_start))/1000;
+      const delta=k==='rx'?a.inbound:k==='tx'?a.outbound:amount(a);
+      explain.append(note('指标 #'+a.metric_id+' · '+delta+' B × 8 ÷ '+seconds+' s = '+num(a.value,' bit/s')+
+        '。同一分段的加权均速为 '+show(k,value(r.points[a.slot],k))+'。'));
+      if(a.combined)explain.append(note('同一区间的双向速率 '+show('rate',a.combined.value)+
+        ' 也超过阈值 '+show('rate',a.combined.threshold)+'，合并展示。'));
+    }
+    explain.append(note('连续 '+a.consecutive+' 个'+unit+'偏离。仅用于历史复查，无法据此判断原因或确认故障。'));
+    dialog.append(explain,body);
+    document.body.append(dialog);
+    dialog.onclose=()=>dialog.remove();
+    plot(body,d,[r],k,a.slot);
+    dialog.showModal();
+  }
+  function observations(box,d,targets){
+    const rows=[...d.pings,...d.rates].flatMap(r=>r.observations.map(a=>({a,r})));
+    const section=el('section','','an-observations'),heading=el('h3','偏离历史基线');
+    section.append(heading,note('入、出和双向速率逐区间比较，橙色三角标出偏离峰值。各方向每段保留最高偏离速率，同一区间的双向重复项合并。时延、丢包和利用率按完整有效分段比较。缺测中断连续计数。'));
+    if(!rows.length){section.append(note('没有发现满足条件的偏离。少于 8 个历史有效值时无法建立基线。'));box.append(section);return;}
+    const objects=new Map([...d.pings,...d.rates].map(r=>[r.id,objectName(r)]));
+    const focus=targets?.length===1?targets[0]:'';
+    if(focus&&!objects.has(focus))objects.set(focus,focus);
+    const target=select([['','全部对象'],...objects],focus);
+    const metric=select([['','全部指标'],...Object.entries(labels).filter(([k])=>k!=='bytes')],'');
+    const control=div('an-tools'),body=div('an-body');
+    control.append(field('偏离对象',target),field('偏离指标',metric));
+    const detail=el('span','','an-note');detail.setAttribute('aria-live','polite');control.append(detail);
+    const pageSize=12;
+    function draw(offset=0){
+      const items=rows.filter(({r})=>!target.value||target.value===r.id)
+        .map(({a,r})=>({a:matchMetric(a,metric.value),r})).filter(item=>item.a)
+        .sort((x,y)=>excess(y.a)-excess(x.a)||y.a.consecutive-x.a.consecutive||y.a.slot-x.a.slot);
+      detail.textContent='按偏离幅度排序 · 共 '+items.length+' 项';
+      const cards=div('an-deviations');
+      for(const {a,r} of items.slice(offset,offset+pageSize)){
+        const raw=a.basis==='interval';
+        const card=div('an-deviation'),title=div('an-evidence-head'),text=div('an-severity '+a.severity);
+        text.textContent=levels[a.severity]||'偏离基线';
+        title.append(text,el('b',labels[a.metric]));
+        const reading=div('an-reading');
+        reading.append(el('strong',show(a.metric,a.value)),el('span','阈值 '+show(a.metric,a.threshold)));
+        const action=btn('查看依据',()=>evidence(d,r,a),'an-link');
+        action.setAttribute('aria-label',objectName(r)+' '+labels[a.metric]+' 查看依据');
+        const foot=div('an-evidence-head');
+        foot.append(el('span','基线 '+show(a.metric,a.baseline)),action);
+        card.append(title,el('strong',objectName(r)),note(time(raw?a.sampled_at:at(d,a.slot))+
+          (raw?' 止':' 起')+' · 连续 '+a.consecutive+(raw?' 区间':' 段')+(a.consecutive>=3?' · 持续偏离':'')),reading,foot);
+        cards.append(card);
+      }
+      body.replaceChildren(items.length?cards:note('所选对象与指标没有偏离记录。'));
+      if(items.length>pageSize){
+        const page=div('an-tools');
+        const back=btn('上一页',()=>draw(offset-pageSize)),forward=btn('下一页',()=>draw(offset+pageSize));
+        back.disabled=!offset;forward.disabled=offset+pageSize>=items.length;
+        page.append(back,el('span',(offset/pageSize+1)+' / '+Math.ceil(items.length/pageSize)),forward);
+        body.append(page);
+      }
+    }
+    target.onchange=metric.onchange=()=>draw();
+    section.append(control,body);draw();
+    box.append(section);
+    const jump=btn('查看 '+rows.length+' 项历史偏离 ↓',()=>section.scrollIntoView({block:'start'}),'an-link');
+    box.querySelector('.an-stats')?.after(jump);
   }
   function ranking(box,d){
     const group=select([['id','接口'],['device','设备登记'],['network','子网']]);
@@ -311,6 +433,13 @@
     if(!Number.isFinite(a+b))return;
     next={query:{from:utc(local(a-300000)),to:utc(local(b+300000)),source:'live'},exercise:true};
     if(location.hash==='#fault/replay')navigate();else location.hash='#fault/replay';
+  }
+  function openRate(interfaceId,source){
+    const sample=source==='sample';
+    const to=sample?Date.parse('2026-10-13T09:00:45Z'):now();
+    next={metric:'rate',targets:[interfaceId],query:{source:sample?'sample':'live',
+      from:utc(local(to-(sample?60000:day))),to:utc(local(to))}};
+    if(location.hash==='#performance/history')navigate();else location.hash='#performance/history';
   }
   function openEvent(event){
     const start=Date.parse(event.first_seen),sample=event.data_source==='sample';
@@ -458,7 +587,7 @@
           const valid=d.pings.filter(r=>r.now.good).length;
           out.append(stats([['有 Ping 数据',valid+' / '+d.pings.length],['有接口速率',d.rates.filter(r=>r.now.good).length+' / '+d.rates.length],
             ['关联事件',d.events.length],['配置变化',d.configs.reduce((n,c)=>n+c.diffs.length,0)]]));
-          chart(out,d,initial||{});observations(out,d);
+          chart(out,d,initial||{});observations(out,d,initial?.targets);
         }
         report(out,d);
       }catch(e){if(token===generation)out.replaceChildren(note(e.message));}
@@ -510,6 +639,16 @@
       ['健康接口往返',num(h?.ms,' ms')],['数据库逻辑大小',bytes(m?.database_bytes)],
       ['被动监听心跳',sensors.value?.items?.map(i=>i.stale?'已过期':i.effective_state).join('、')||(sensors.value?'未接入':'读取失败')]]));
     if(!m){content.append(note('采集统计读取失败。'));return;}
+    if(m.storage){
+      const s=m.storage;
+      const title={low:'备份空间偏低',ok:'备份空间充足',unknown:'存储信息不完整'}[s.state]||'空间待核对';
+      content.append(stats([['所在分区可用',bytes(s.free_bytes)],['预写日志 WAL',bytes(s.wal_bytes)],
+        ['库内可复用',bytes(s.reusable_bytes)],['建议预留',bytes(s.reserve_bytes)]]));
+      const info=note(title+'。按一份升级备份、一份回退副本及当前 WAL 估算。'+
+        (s.state==='low'?'升级前请先核对空间，归档并验证旧备份。':'')+'保留采集历史，系统不会自动清理。');
+      if(s.state==='low')info.classList.add('pulse-tip','caution');
+      content.append(info);
+    }
     const replied=m.devices.filter(r=>r.status==='有响应').length;
     content.append(stats([['完成轮次成功率',m.runs?num(100*m.successes/m.runs,'%'):'—'],['平均耗时',num(m.mean_seconds,' 秒')],
       ['近期有响应',replied+' / '+m.devices.length],['最近完成',time(m.last_finished)]]),
@@ -540,7 +679,7 @@
     else if(!root.children.length||next)historyPage(hash,root,next);
     next=null;
   }
-  window.NmsAnalytics={range,usage,inline,suggest,openEvent,openExercise,signalLabels,ui:{
+  window.NmsAnalytics={range,usage,inline,suggest,openEvent,openRate,openExercise,signalLabels,ui:{
     btn,field,select,input,el,div,stats,table,note,csv,save,local,time,utc,now,bytes,day,offset
   }};
   window.addEventListener('hashchange',navigate);

@@ -85,3 +85,28 @@ dialog.an-enlarge{width:min(1050px,94vw);max-width:95vw;max-height:90dvh;overflo
 .incident-card summary{cursor:pointer;color:#42547c}
 .incident-tools{display:flex;flex-wrap:wrap;gap:8px}
 .incident-tools button{min-height:34px;font-size:13px}
+
+/* Separate the counter interval from the weighted chart point. */
+.an-spike-key{color:#a84c0b}
+.an-gaps{display:flex;gap:1px;margin-top:12px;overflow:hidden;border-radius:5px}
+.an-gaps span{flex:1;min-width:0;height:9px;background:#158477}
+.an-gaps .part{background:#dea243}
+.an-gaps .empty{background:#c7d2df}
+.an-observations{scroll-margin-top:80px}
+.an-observations select{max-width:min(370px,100%)}
+.an-deviations{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(272px,100%),1fr));gap:12px}
+.an-deviation,.an-reason{background:#f8fbfd;border:1px solid #d8e4ee;border-radius:12px;padding:14px;overflow-wrap:anywhere}
+.an-deviation{font-size:14px;font-variant-numeric:tabular-nums;break-inside:avoid}
+.an-evidence-head,.an-reading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+.an-evidence-head{color:#475d73}
+.an-evidence-head:first-child{margin-bottom:10px}
+.an-deviation .an-note{margin:3px 0;color:#51647a}
+.an-reading{margin:11px 0 6px;padding-top:10px;border-top:1px solid #d9e4ef;color:#51647a}
+.an-reading strong{color:#123d57;font-size:19px}
+.an-severity{font-size:12px;font-weight:700;color:#046359;background:#d6f4ec;border-radius:6px;padding:3px 8px}
+.an-severity.medium{color:#875311;background:#feebc3}
+.an-severity.high{color:#963711;background:#ffdfce}
+.an-evidence .an-evidence-head h3{margin:0;font-size:18px;overflow-wrap:anywhere}
+.an-evidence .an-stat strong{font-size:17px}
+.an-evidence .an-reason{border-left:4px solid #24877e}
+.an-evidence .an-reason p:last-child{margin-bottom:0}

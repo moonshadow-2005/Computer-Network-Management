@@ -120,6 +120,48 @@
   function matchPair(rows,first,second){
     return rows.filter(r=>(!first||r.src===first||r.dst===first)&&(!second||r.src===second||r.dst===second));
   }
+  function billGroups(d,group,way){
+    const interfaces=d.kind==='interfaces',byDevice=interfaces&&group==='device',by=new Map();
+    for(const r of d.items){
+      const name=interfaces?(group==='port'?r.interface:r.device):r.src;
+      if(!by.has(name)){
+        const indices=byDevice&&d.course_indices?.[name];
+        const mapped=Array.isArray(indices)&&indices.length?new Map(indices.map(i=>[i,0])):null;
+        by.set(name,{name,mapped,bytes:0n,n:0,good:0,covered:0,allCovered:0,eligible:0,virtual:0,down:0});
+      }
+      const g=by.get(name), seconds=r.covered||0;
+      g.n++;g.allCovered+=seconds;
+      if(g.mapped){
+        // The same ifIndex can appear under multiple registered aliases.
+        // Keep the longest individual observation, never add their durations.
+        if(g.mapped.has(r.if_index))g.mapped.set(r.if_index,Math.max(g.mapped.get(r.if_index),seconds));
+      }else{
+        const reason=byDevice&&!BigInt(r.inbound??0)&&!BigInt(r.outbound??0)?r.device_coverage_exclusion:null;
+        if(reason==='idle_virtual')g.virtual++;
+        else if(reason==='admin_down')g.down++;
+        else {g.eligible++;g.covered+=seconds;}
+      }
+      if(interfaces? r.outbound==null||r.inbound==null : r.bytes==null)continue;
+      g.bytes+=interfaces?((way==='in'?0n:BigInt(r.outbound))+(way==='out'?0n:BigInt(r.inbound))):BigInt(r.bytes);
+      g.good++;
+    }
+    for(const g of by.values())if(g.mapped){
+      g.eligible=g.mapped.size;
+      for(const seconds of g.mapped.values())g.covered+=seconds;
+    }
+    return [...by.values()].sort(descending);
+  }
+  function averageCoverage(row,duration,all=false){
+    const n=all?row.n:row.eligible,covered=all?row.allCovered:row.covered;
+    return n?(100*covered/(n*duration)).toFixed(2)+'%':'无适用接口';
+  }
+  function deviceCoverageNote(rows){
+    const notes=[];
+    if(rows.some(r=>r.mapped))notes.push('课程口按 2026-11-17 核对的接口编号平均，缺测按零秒计，同编号多条记录取最长覆盖。');
+    if(rows.some(r=>!r.mapped))notes.push('无课程口映射时，从平均值中排除未观测到收发流量的回环或虚拟口（'+
+      sum(rows,'virtual')+' 个）和期内状态记录均为管理、运行关闭的接口（'+sum(rows,'down')+' 个）。其他缺测接口按零秒计。');
+    return notes.join('')+'全口覆盖和观测用量均保留全部接口。';
+  }
   function comparison(row){
     if(row.comparison==='aligned'&&row.difference_bytes!=null)
       return '两端时段一致，发送减接收为 '+row.difference_bytes+' B。计数差不能直接换算丢包率。';
@@ -135,7 +177,8 @@
     return parts;
   }
   if(typeof module!=='undefined'&&module.exports){
-    module.exports={tariff,money,estimate,period,billingWindow,localFlows,directions,archiveLines,matchPair,comparison};return;
+    module.exports={tariff,money,estimate,period,billingWindow,localFlows,directions,archiveLines,matchPair,comparison,
+      billGroups,averageCoverage,deviceCoverageNote};return;
   }
   const {btn,field,select,input,el,div,stats,table,note,csv,save,local,time,now,bytes}=window.NmsAnalytics.ui;
   const stamp=t=>time(t).slice(0,19);
@@ -224,6 +267,28 @@
     matrix.classList.add('ac-matrix');
     return matrix;
   }
+  function flowStatus(d){
+    const panel=div('ac-archive');
+    if(d.configured===false){
+      panel.append(el('span','实网 NetFlow / IPFIX · 未接入','badge partial'),
+        note('本期缺少授权的业务流记录，无法计算端到端业务用量。接口计数器和 SNMP 盘点各自独立统计。'));
+      const steps=el('details');
+      steps.append(el('summary','如何接入授权导出'));
+      const list=el('ol');
+      list.append(el('li','先确认导出授权、唯一观测边界、节点名单及未采样条件。'),
+        el('li','由管理员用 tools.import_flows 离线导入 NetFlow v5、v9 或 IPFIX 报文，将 NMS_FLOW_ARCHIVE 指向独立归档的绝对路径。'),
+        el('li','也可通过 NMS_FLOW_CSV 指定规范化导出。归档优先，两者不叠加。重启服务后选择导出时段，核对来源和有效记录数。'));
+      steps.append(list);panel.append(steps);
+    }else if(d.configured===true){
+      panel.append(el('span',(d.archive?'实网流归档':'实网流记录 CSV')+
+        (d.items.length?' · 本期有记录':' · 本期无可用记录'),'badge '+(d.items.length?'ok':'partial')),
+        note('统计范围取决于授权导出和文件更新时间。服务只读取已导入的数据，不持续监听流报文。'));
+    }else{
+      panel.append(el('span','实网流记录 · 状态未知','badge partial'),
+        note('本次未能确认导出状态。请先核对查询时段、服务连接和授权导出文件。'));
+    }
+    return panel;
+  }
   function archiveInfo(d){
     const a=d.archive, panel=div('ac-archive'+(d.kind==='replay'?' ac-replay':''));
     const [batch,formats]=archiveLines(a);
@@ -269,7 +334,6 @@
     if(d.items.some(r=>r.bytes==null))notes.append(note('有 '+d.items.filter(r=>r.bytes==null).length+' 个方向缺少有效发送样本，已跳过。'));
     if(empty){
       box.append(notes,note('这个时段没有可统计的方向，不能据此判断流量为零。'));
-      if(d.kind==='flows'&&!d.configured)box.append(note('想查本项目已测到的双向通信，请切换到「网管通信 · SNMP」。'));
       const a=el('a',d.kind==='tests'?'查看测速记录':'查看接口统计');
       a.href=d.kind==='tests'?'#performance/iperf':'#accounting/interfaces';box.append(a);return;
     }
@@ -349,7 +413,7 @@
   }
 
   // Tier allowance and warning threshold are per selected billing object.
-  const rates={price:'',free:'0',limit:'',extra:'',budget:''};
+  const rates=globalThis.NmsPricing?.tariffPreset?.() ?? {price:'',free:'0',limit:'',extra:'',budget:''};
   function bills(box,d){
     const archived=d.kind==='flows'||d.kind==='replay';
     const interfaces=d.kind==='interfaces', grouped=select(interfaces?[['device','每台设备'],['port','每个接口']]:[['device','每个发送端']]);
@@ -374,32 +438,26 @@
       (d.has_ids?'已排除重复 '+d.counts.duplicate+' 条。':'未提供 flow_id，需在导出端去重。')));
     if(!d.items.length){box.append(note('没有可计费的观测，请核对来源和时段。'));return;}
     const tools=div('an-tools');
-    tools.append(btn('试用示例费率',()=>{
-      Object.assign(rates,{price:'1',free:'0.01',limit:'0.1',extra:'1.5',budget:'0.5'});
+    function preset(tiered){
+      Object.assign(rates,globalThis.NmsPricing.tariffPreset(tiered));
       for(const [key,n] of Object.entries(fields))n.value=rates[key];
       draw();
-    }),btn('清空费率',()=>{
+    }
+    if(typeof globalThis.NmsPricing?.tariffPreset==='function')
+      tools.append(btn('按流量示例',()=>preset(false)),btn('阶梯示例',()=>preset(true)));
+    tools.append(btn('清空费率',()=>{
       for(const [key,n] of Object.entries(fields))rates[key]=n.value='';
       draw();
     }));
     const map=div('ac-filter-map');
-    box.append(bar,map,form,tools,note('模拟单价仅在本页保留。统计不补算缺测时段，费用不作真实结算。'),out);
+    box.append(bar,map,form,tools,note('示例费率与月费对比一致。此处只计所选时段的实测用量，按对象应用一次额度和预算，未补估整月。'),out);
     let groups;
     function regroup(){
-      const by=new Map();
-      for(const r of d.items){
-        const name=interfaces?(grouped.value==='port'?r.interface:r.device):r.src;
-        const g=by.get(name)||{name,bytes:0n,n:0,good:0,covered:0};
-        by.set(name,g);g.n++;
-        if(interfaces? r.outbound==null||r.inbound==null : r.bytes==null)continue;
-        g.bytes+=interfaces?((way.value==='in'?0n:BigInt(r.outbound))+(way.value==='out'?0n:BigInt(r.inbound))):BigInt(r.bytes);
-        g.good++;g.covered+=r.covered||0;
-      }
-      groups=[...by.values()].sort(descending);
+      groups=billGroups(d,grouped.value,way.value);
       const chosen=filter.value;
       filter.replaceChildren(new Option('全部对象',''));
       for(const g of groups)filter.add(new Option(g.name,g.name));
-      filter.value=by.has(chosen)?chosen:'';
+      filter.value=groups.some(g=>g.name===chosen)?chosen:'';
       draw();
     }
     function draw(){
@@ -407,9 +465,12 @@
       let calculator;
       if(rates.price){
         try{calculator=tariff(rates);}catch(error){out.append(note(error.message));return;}
-      }else out.append(note('填写基础单价即可估算费用，或点击“试用示例费率”。'));
+      }else out.append(note('填写基础单价或选择按流量、阶梯示例。'));
       const selected=groups.filter(g=>!filter.value||g.name===filter.value);
       const rows=selected.filter(g=>g.good).map(g=>({...g,bill:calculator?.(g.bytes)}));
+      const byDevice=interfaces&&grouped.value==='device';
+      const scopeNote=byDevice?deviceCoverageNote(selected):'';
+      if(byDevice)out.append(note(scopeNote));
       if(!rows.length){out.append(note('没有有效的计费区间，费用未知。'));return;}
       const total=sum(rows,'bytes'),cost=rows.reduce((n,r)=>n+(r.bill?.charge||0n),0n);
       const alerts=rows.filter(r=>r.bill?.over);
@@ -417,30 +478,34 @@
         ['模拟费用',calculator?money(cost):'未计价'],['超过预算',calculator&&rates.budget?alerts.length+' 个':'未设置']]));
       if(alerts.length)out.append(el('p','超出预算　'+alerts.slice(0,12).map(r=>r.name).join('、'),'ac-alert'));
       const duration=(Date.parse(d.to)-Date.parse(d.from))/1000;
-      const coverage=r=>archived?'以导出为准':(100*r.covered/(r.n*duration)).toFixed(2)+'%';
+      const coverage=r=>archived?'以导出为准':averageCoverage(r,duration);
+      const coverageLabel=r=>byDevice?(r.mapped?'课程口 ':'筛选后 ')+coverage(r)+'（'+r.eligible+' 口）':coverage(r);
+      const allLabel=r=>averageCoverage(r,duration,true)+'（'+r.n+' 口）';
       const missing=selected.filter(g=>!g.good).map(g=>g.name);
       if(missing.length)out.append(note('缺少有效样本，未计价的对象　'+missing.join('、')));
-      if(!archived)out.append(note('覆盖率按各接口或方向的有效秒数平均。低覆盖率会低估用量。'));
-      out.append(table(['对象','观测用量','平均覆盖','免费用量','第一档','第二档','估算费用','预算'],
-        rows.map(r=>[r.name,amount(r.bytes),coverage(r),amount(r.bill?.free),amount(r.bill?.first),
+      if(!archived&&!byDevice)out.append(note('覆盖率按各接口或方向的有效秒数平均。低覆盖率会低估用量。'));
+      out.append(table(['对象','观测用量','平均覆盖',...(byDevice?['全口覆盖']:[]),'免费用量','第一档','第二档','估算费用','预算'],
+        rows.map(r=>[r.name,amount(r.bytes),coverageLabel(r),...(byDevice?[allLabel(r)]:[]),amount(r.bill?.free),amount(r.bill?.first),
           amount(r.bill?.second),r.bill?money(r.bill.charge):'未计价',r.bill&&rates.budget?(r.bill.over?'超出':'范围内'):'—'])));
       if(!calculator)return;
       const scope=grouped.selectedOptions[0].text+' · '+way.selectedOptions[0].text;
       const terms=hints.map(([key,name])=>name+' '+(rates[key]||'未设置')).join('，');
       const report=['# 流量模拟账单','',caption(d),'',scope,'',terms,'',
-        '观测合计 '+total+' B，估算 '+money(cost)+'。'+d.note+' 缺测未外推，本表仅供模拟。','',
+        '观测合计 '+total+' B，估算 '+money(cost)+'。'+d.note+' 缺测未外推，本表仅供模拟。'+scopeNote,'',
         '| 对象 | 用量 B | 平均覆盖 | 免费 B | 第一档 B | 第二档 B | 费用 | 超预算 |',
         '|---|---:|---:|---:|---:|---:|---:|---|',
-        ...rows.map(r=>'| '+[r.name,r.bytes,coverage(r),r.bill.free,r.bill.first,r.bill.second,money(r.bill.charge),
+        ...rows.map(r=>'| '+[r.name,r.bytes,coverageLabel(r)+(byDevice?' · 全口 '+allLabel(r):''),r.bill.free,r.bill.first,r.bill.second,money(r.bill.charge),
           rates.budget?(r.bill.over?'是':'否'):'—'].join(' | ')+' |'),'',
         missing.length?'无有效记录，未计价　'+missing.join('、'):''].join('\n');
       const actions=div('an-tools');
       const name='模拟账单-'+stamp(d.from).slice(0,10);
       actions.append(btn('下载 Markdown 账单',()=>save(name+'.md',report),'an-primary'),
         btn('导出账单 CSV',()=>csv(name,[
-          ['来源','统计口径','起始 UTC','结束 UTC','分组方向','对象','用量 B','平均覆盖','免费 B','第一档 B','第二档 B','模拟费用 元','超预算',...hints.map(a=>a[1])],
+          ['来源','统计口径','起始 UTC','结束 UTC','分组方向','对象','用量 B','平均覆盖','免费 B','第一档 B','第二档 B','模拟费用 元','超预算',...hints.map(a=>a[1]),
+            ...(byDevice?['覆盖口径','参与覆盖接口数','全口覆盖','接口总数','排除回环或虚拟口','排除管理关闭口']:[])],
           ...rows.map(r=>[sourceName(d),labels[d.kind],d.from,d.to,scope,r.name,r.bytes,coverage(r),r.bill.free,
-            r.bill.first,r.bill.second,money(r.bill.charge).slice(1),rates.budget?(r.bill.over?'是':'否'):'',...hints.map(a=>rates[a[0]])])])),
+            r.bill.first,r.bill.second,money(r.bill.charge).slice(1),rates.budget?(r.bill.over?'是':'否'):'',...hints.map(a=>rates[a[0]]),
+            ...(byDevice?[r.mapped?'课程口':'筛选后',r.eligible,averageCoverage(r,duration,true),r.n,r.virtual,r.down]:[])])])),
         btn('打印账单',()=>window.print()));
       out.append(actions);
     }
@@ -515,13 +580,31 @@
         }
         if(token!==generation)return;
         out.replaceChildren(el('p',caption(d),'ac-caption'));
+        if(d.kind==='flows'){
+          const status=flowStatus(d);
+          out.append(status);
+          if(d.configured===false){
+            const switchTo=value=>{kind.value=value;kind.onchange();};
+            const tools=div('ac-switch');
+            if(!billing){
+              activeRange=query;
+              tools.append(btn('查看网管通信 · SNMP',()=>switchTo('inventory')),btn('本机读取 CSV',()=>switchTo('file')));
+            }
+            tools.append(btn('查看协议回放 · 合成样例',()=>switchTo('replay')));
+            status.append(tools);
+            return;
+          }
+        }
         if(billing)bills(out,d);
         else{
           traffic(out,d);
           if(!['file','replay'].includes(d.kind))activeRange=query;
         }
       }catch(e){
-        if(token===generation)out.replaceChildren(note(e.name==='AbortError'?'查询超时，请缩短时段后重试。':e.message));
+        if(token===generation){
+          out.replaceChildren(note(e.name==='AbortError'?'查询超时，请缩短时段后重试。':e.message));
+          if(query.kind==='flows')out.append(flowStatus({}));
+        }
       }finally{
         clearTimeout(timer);
         if(token===generation)submit.disabled=false;

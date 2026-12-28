@@ -71,6 +71,15 @@ CREATE TABLE IF NOT EXISTS metric_samples (
   valid INTEGER NOT NULL, invalid_reason TEXT,
   source_sample_ids TEXT NOT NULL, data_source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS interface_references (
+  interface_id TEXT NOT NULL REFERENCES interfaces(interface_id) ON DELETE CASCADE,
+  data_source TEXT NOT NULL, speed_bps INTEGER NOT NULL CHECK(speed_bps>0),
+  updated_at TEXT NOT NULL, PRIMARY KEY(interface_id,data_source)
+);
+CREATE TABLE IF NOT EXISTS metric_references (
+  metric_id INTEGER PRIMARY KEY REFERENCES metric_samples(metric_id) ON DELETE CASCADE,
+  speed_bps INTEGER NOT NULL CHECK(speed_bps>0), source TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS fault_state (
   device_id TEXT PRIMARY KEY REFERENCES devices(device_id), failures INTEGER NOT NULL DEFAULT 0,
   active_event_id INTEGER

@@ -184,3 +184,40 @@ def test_missing_corrupt_or_overlapping_evidence_is_not_zero(db, sql):
         conn.execute(sql)
     obs = client_observation(db)
     assert obs["reason"] and obs["in_bytes"] is None and obs["out_bytes"] is None
+
+
+def test_other_tests_use_whole_intervals_not_task_window_or_adjacent_references(db):
+    # The inspected task is 10–12. Its two interfaces are polled at different times.
+    for interface, times in (("r-0-1:3", [1, 5, 11, 19, 22]), ("host-2:3", [10, 12])):
+        for second in times:
+            record_counter(db, interface, 0, second*1000, at(second), second)
+    add_task(db, "before", second=6, client="host-3")
+    add_task(db, "after", second=17, client="host-2", server="host-1")
+    add_task(db, "both", second=10)
+    add_task(db, "left-touch", second=3)
+    add_task(db, "right-touch", second=19)
+    add_task(db, "other-source", second=10, source="sample")
+    add_task(db, "failed", state="failed", second=10)
+    add_task(db, "no-receipt", second=10, received_bytes=False)
+    add_task(db, "unknown-endpoint", second=10, client="dev")
+    result = evidence(db, "ok")
+    overlaps = result["overlapping_tasks"]
+    assert [t["task_id"] for t in overlaps] == ["before", "both", "after"]
+    assert all(set(t) == {"task_id", "client_device_id", "server_device_id", "started_at", "finished_at"}
+               for t in overlaps)
+    ports = {o["role"]: o for o in result["observations"]}
+    assert ports["client"]["overlapping_task_ids"] == ["before", "both", "after"]
+    assert [p["overlapping_task_ids"] for p in ports["client"]["intervals"]] == [
+        ["before", "both"], ["both", "after"]]
+    assert ports["client"]["out_bytes"] == "14000"
+    assert ports["server"]["overlapping_task_ids"] == ["both"]
+
+
+def test_no_other_tests_is_distinct_from_unavailable_overlap_evidence(db):
+    for second in [5, 19]:
+        record_counter(db, "r-0-1:3", 0, 0, at(second), second)
+    result = evidence(db, "ok")
+    assert result["overlapping_tasks"] == []
+    ports = {o["role"]: o for o in result["observations"]}
+    assert ports["server"]["overlapping_task_ids"] is None
+    assert ports["client"]["overlapping_task_ids"] == []

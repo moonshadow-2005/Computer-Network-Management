@@ -77,20 +77,44 @@ async function main() {
   download.click();
   assert.match(await downloads.pop().body.text(), /"9007199254740993"/);
 
-  const result = {task, observations:[{role:'reference', interface_id:'sample-router:1',
+  const result = {task, overlapping_tasks:[{...task,task_id:'other-test'}], observations:[{role:'reference', interface_id:'sample-router:1',
     start:'2026-10-13T09:00:00Z', end:'2026-10-13T09:00:10Z',
-    in_bytes:'0', out_bytes:'18446744073709551615', intervals:[
+    in_bytes:'0', out_bytes:'18446744073709551615', overlapping_task_ids:['other-test'], intervals:[
       {metric_id:2,source_sample_ids:[4,5]}, {metric_id:3,source_sample_ids:[5,6]},
     ]}]};
   const open = summary.button('核对数据').click();
   request(path).resolve(result);
   await open;
   assert.match(detail.textContent, /9,007,199,254,740,993 B.*样例参考点.*18,446,744,073,709,551,615 B/);
+  assert.match(detail.textContent, /受控传输.*最大带宽.*重叠.*other-test.*重叠 1 项/);
   detail.button('导出接口 CSV').click();
   const csv = await downloads.pop().body.text();
-  assert.match(csv, /"0","18446744073709551615","","2;3","4;5;6"$/);
+  assert.match(csv, /"0","18446744073709551615","","2;3","4;5;6","1","other-test"$/);
   detail.button('导出核对 JSON').click();
   assert.deepEqual(JSON.parse(await downloads.pop().body.text()), result);
+
+  const lookup=summary.button('按编号核对');
+  const editor=summary.children.find(n=>n.className==='an-tools').children[0].children[0];
+  for(const invalid of ['../events','sample-iperf-1?from=a','bad id','11111111-1111-1111-1111-111111111111']){
+    editor.value=invalid;
+    await lookup.click();
+    assert.equal(pending.length,0);
+  }
+  editor.value='sample-iperf-1';
+  const entry={...task,task_id:editor.value};
+  const inspectPath='/tasks/'+entry.task_id+'/evidence';
+  const mismatch=lookup.click();
+  request(inspectPath).resolve({...result,task:{...entry,data_source:'live'}});
+  await mismatch;
+  assert.match(detail.textContent,/来源不匹配/);
+  assert.doesNotMatch(detail.textContent,/重叠 1 项/);
+  const correct=lookup.click();
+  request(inspectPath).resolve({...result,task:entry});
+  await correct;
+  assert.match(detail.textContent,/sample-iperf-1/);
+  const restore=summary.button('核对数据').click();
+  request(path).resolve(result);
+  await restore;
 
   // Old detail and summary requests may complete after the source changes.
   const oldDetail = detail.button('重新核对').click();

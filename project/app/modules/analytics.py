@@ -1,15 +1,17 @@
 """On-demand analytics over existing observations. Never starts a collection."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from math import ceil
 from statistics import median
+import shutil
 import sqlite3
 from sys import float_info
 import threading
 import time
 
+from app.core.network_inventory import registered_nodes
 from app.modules.fault_config import diff_snapshots
 from app.modules.perf_accounting import MAX_GAP_S, byte_count
 from app.modules.topology_history import build_replay
@@ -35,40 +37,6 @@ class ByteSum:
         return str(self.total)
 
 
-class _Coverage:
-    """Share occupied seconds across buckets of one interface, in any SQL order."""
-    def __init__(self, prior, occupied):
-        self.prior = prior
-        self.occupied = occupied
-        self.seconds = 0
-
-    def step(self, begin, end):
-        a, b = begin - self.prior, end - self.prior
-        if (self.seconds is None or not 0 <= a < b <= len(self.occupied)
-                or self.occupied.find(1, a, b) >= 0):
-            self.seconds = None
-            return
-        self.occupied[a:b] = b"\x01" * (b - a)
-        self.seconds += b - a
-
-    def finalize(self):
-        return self.seconds
-
-
-def _coverage_factory(params):
-    prior = epoch(params["prior"])
-    occupied = None
-
-    def bucket():
-        nonlocal occupied
-        if occupied is None:
-            # Only for interfaces with valid samples. Both periods span at most 62 days.
-            occupied = bytearray(2 * (params["origin"] - prior))
-        return _Coverage(prior, occupied)
-
-    return bucket
-
-
 # One row per bucket. Previous window is one aggregate per target.
 _BUCKET = """CASE WHEN sampled_at < :start THEN -1 ELSE
     (cast(strftime('%s',sampled_at) as integer)-:origin)/:step END AS slot"""
@@ -86,32 +54,135 @@ _PING = f"""SELECT {_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) last,
     FROM ping_samples WHERE device_id=:id AND data_source=:source
       AND sampled_at>=:prior AND sampled_at<:end LIMIT -1)
   GROUP BY slot ORDER BY slot"""
-# Rate intervals are (start,end], so a counter read exactly at the end
-# belongs to the preceding segment, as in the single-interface report.
-# LIMIT -1 keeps all rows but prevents SQLite from flattening the subquery
-# and repeating the same delta checks for every aggregate.
-_RATE_BUCKET = _BUCKET.replace("sampled_at <", "sampled_at <=").replace("-:origin", "-:origin-1")
-_RATES = f"""SELECT {_RATE_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) last,
-    count(CASE WHEN ok THEN coalesce(in_util_pct,out_util_pct) END) util_count,
-    avg(CASE WHEN ok THEN in_rate_bps END) rx, avg(CASE WHEN ok THEN out_rate_bps END) tx,
-    avg(CASE WHEN ok THEN max(coalesce(in_util_pct,out_util_pct),coalesce(out_util_pct,in_util_pct)) END) util,
-    coverage(cast(strftime('%s',interval_start) as integer),
-             cast(strftime('%s',sampled_at) as integer)) FILTER (WHERE ok) covered,
-    byte_sum(in_delta_bytes) FILTER (WHERE ok) inbound,
-    byte_sum(out_delta_bytes) FILTER (WHERE ok) outbound
-  FROM (SELECT sampled_at,interval_start,in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,
-       CASE WHEN in_util_pct BETWEEN 0 AND :max_float THEN in_util_pct END in_util_pct,
-       CASE WHEN out_util_pct BETWEEN 0 AND :max_float THEN out_util_pct END out_util_pct,
-       CASE WHEN valid=1 AND coalesce(invalid_reason,'')='' AND interval_start >=
-       CASE WHEN sampled_at<=:start THEN :prior ELSE :start END
-       AND interval_start<sampled_at
-       AND (strftime('%s',sampled_at)-strftime('%s',interval_start)) BETWEEN 1 AND :max_gap
-       AND valid_deltas(in_delta_bytes,out_delta_bytes)
-       AND in_rate_bps BETWEEN 0 AND :max_float AND out_rate_bps BETWEEN 0 AND :max_float
-       THEN 1 ELSE 0 END ok
+# Ordered by the existing (interface_id, sampled_at) index. Stream both periods
+# once so even a single broad chart bucket retains short, timed observations.
+_RATES = """SELECT metric_id, sampled_at,
+    cast(strftime('%s',interval_start) AS integer), cast(strftime('%s',sampled_at) AS integer),
+    in_delta_bytes, out_delta_bytes,
+    CASE WHEN in_util_pct BETWEEN 0 AND :max_float THEN in_util_pct END,
+    CASE WHEN out_util_pct BETWEEN 0 AND :max_float THEN out_util_pct END,
+    valid=1 AND coalesce(invalid_reason,'')='' AND in_rate_bps BETWEEN 0 AND :max_float
+            AND out_rate_bps BETWEEN 0 AND :max_float
     FROM metric_samples WHERE interface_id=:id AND data_source=:source
-      AND sampled_at>:prior AND sampled_at<=:end LIMIT -1)
-  GROUP BY slot ORDER BY slot"""
+      AND sampled_at>:prior AND sampled_at<=:end ORDER BY sampled_at,metric_id"""
+
+
+def _set_rates(r):
+    seconds = r["covered"]
+    for key, field in (("rx", "inbound"), ("tx", "outbound")):
+        r[key] = 8 * int(r[field]) / seconds if seconds else None
+    r["rate"] = 8 * (int(r["inbound"]) + int(r["outbound"])) / seconds if seconds else None
+
+
+def _flag(key, slot, value, base, margin, count, run, basis):
+    score = (value - base) / margin
+    return dict(metric=key, slot=slot, value=value, baseline=base, threshold=base+margin,
+                consecutive=run, basis=basis, history_count=count,
+                severity="high" if score >= 4 else "medium" if score >= 2 else "low")
+
+
+_RATE_KEYS = ("rx", "tx", "rate")
+_RATE_FLOOR = 2_000
+
+
+class _RateHistory:
+    """One interface, bounded memory. Keep the strongest excursion per slot and metric."""
+    def __init__(self):
+        self.recent = [deque(maxlen=24) for _ in _RATE_KEYS]
+        self.runs = [0, 0, 0]
+        self.peaks = {}
+        self.last = None
+
+    def add(self, slot, ident, begin, end, inbound, outbound, interrupted):
+        if self.last != begin or interrupted:
+            self.runs = [0, 0, 0]
+            if self.last is not None and begin - self.last > 900:
+                for trail in self.recent:
+                    trail.clear()
+        self.last = end
+        seconds = end - begin
+        values = (8*inbound/seconds, 8*outbound/seconds, 8*(inbound+outbound)/seconds)
+        for i, value in enumerate(values):
+            trail = self.recent[i]
+            if slot >= 0 and len(trail) >= 8 and value > _RATE_FLOOR:
+                # Even-sized windows keep alternating low/high polling cycles
+                # balanced through warm-up instead of giving them a zero MAD.
+                reference = list(trail)[1:] if len(trail)%2 else trail
+                base = median(reference)
+                # Skip computing the MAD when even the minimum margin cannot be reached.
+                if value > base + max(_RATE_FLOOR, 0.5*base):
+                    margin = max(_RATE_FLOOR, 0.5*base, 6*median(abs(x-base) for x in reference))
+                    if value > base + margin:
+                        self.runs[i] += 1
+                        key = _RATE_KEYS[i]
+                        old = self.peaks.get((slot, key))
+                        if not old or value > old["value"]:
+                            item = _flag(key, slot, value, base, margin, len(reference), self.runs[i], "interval")
+                            item.update(metric_id=ident, interval_start=stamp(begin), sampled_at=stamp(end),
+                                        inbound=str(inbound), outbound=str(outbound))
+                            self.peaks[slot, key] = item
+                        trail.append(value)
+                        continue
+            self.runs[i] = 0
+            trail.append(value)
+
+
+def _rate_rows(db, params):
+    buckets = {}
+    history = _RateHistory()
+    origin, step = params["origin"], params["step"]
+    prior = epoch(params["prior"])
+    previous, interrupted = prior, False
+    missing = [0] * params["slots"]
+
+    def gap(stop):
+        # Unlike byte deltas (assigned by endpoint), gaps can be split exactly at
+        # chart boundaries, even if a valid interval spans several narrow slots.
+        left = max(previous, origin)
+        while left < stop:
+            i = (left-origin)//step
+            right = min(stop, origin+(i+1)*step)
+            missing[i] += right-left
+            left = right
+    for ident, finish, begin, end, incoming, outgoing, u, v, ok in db.execute(_RATES, params):
+        if end is None:
+            continue
+        # Right-closed interval. An end exactly at a boundary belongs to the earlier slot.
+        slot = -1 if end <= origin else (end-origin-1)//step
+        r = buckets.get(slot)
+        if r is None:
+            r = buckets[slot] = dict(slot=slot, n=0, good=0, util_count=0, util=0,
+                                     covered=0, inbound=0, outbound=0)
+        r["n"] += 1
+        r["last"] = finish
+        inbound, outbound = byte_count(incoming), byte_count(outgoing)
+        if (not ok or begin is None or begin < (prior if slot < 0 else origin)
+                or not 0 < end-begin <= MAX_GAP_S or inbound is None or outbound is None):
+            interrupted = True
+            continue
+        if begin < previous:
+            raise TimeoutError("计数区间重叠或时间异常，请先核对接口原始样本。")
+        if slot >= 0 and begin > max(previous, origin):
+            gap(begin)
+            r["break_before"] = True
+        previous = end
+        r["good"] += 1
+        r["covered"] += end-begin
+        r["inbound"] += inbound
+        r["outbound"] += outbound
+        util = u if v is None else v if u is None else max(u, v)
+        if util is not None:
+            r["util"] += util
+            r["util_count"] += 1
+        history.add(slot, ident, begin, end, inbound, outbound, interrupted)
+        interrupted = False
+    for r in buckets.values():
+        r["util"] = r["util"] / r["util_count"] if r["util_count"] else None
+        for key in ("inbound", "outbound"):
+            r[key] = str(r[key]) if r["good"] else None
+        _set_rates(r)
+    gap(epoch(params["end"]))
+    return list(buckets.values()), history.peaks, missing
 
 
 def _mean(rows, name, weight="good"):
@@ -134,43 +205,58 @@ def _summary(rows, ping):
         result["util_count"] = sum(r["util_count"] for r in rows)
         for key in ("inbound", "outbound"):
             result[key] = str(sum(int(r[key] or 0) for r in rows)) if result["good"] else None
-        for key in ("rx", "tx", "util"):
-            result[key] = _mean(rows, key, "util_count" if key == "util" else "good")
-        result["rate"] = result["rx"] + result["tx"] if result["good"] else None
+        result["util"] = _mean(rows, "util", "util_count")
+        _set_rates(result)
     return result
 
 
-def deviations(points, ping):
-    """Robust rolling reference, per metric. Never changes the alarm state."""
-    limits = {"rtt": 2, "loss": 5} if ping else {"util": 10, "rate": 1000000}
+def deviations(points, ping, peaks=None):
+    """Complete buckets for RTT/loss/utilization; prefer interval evidence for rates."""
+    limits = {"rtt": 2, "loss": 5} if ping else {"util": 10}
+    if not ping and peaks is None:
+        # Support already segmented records when raw intervals are unavailable.
+        limits.update(dict.fromkeys(_RATE_KEYS, _RATE_FLOOR))
+    flags = {} if peaks is None else dict(peaks)
     for key, floor in limits.items():
         count = {"rtt": "replies", "util": "util_count"}.get(key, "good")
         history = []
         run = 0
         for p in points:
             value = p.get(key)
-            if value is None or p.get(count, p["good"]) != p["n"]:
+            if key == "util" and p.get("break_before"):
+                run = 0
+            if (value is None or p.get(count, p["good"]) != p["n"]
+                    or (key == "util" and p.get("gap_s"))):
                 run = 0
                 continue
             if len(history) >= 8:
                 base = median(history)
-                margin = max(floor, 0.5*base, 4*median(abs(x-base) for x in history))
-                if value > base+margin:
+                factor = 6 if key in _RATE_KEYS else 4
+                margin = max(floor, 0.5*base, factor*median(abs(x-base) for x in history))
+                if value > base + margin:
                     run += 1
-                    yield dict(metric=key, slot=p["slot"], value=value, baseline=base,
-                               threshold=base+margin, consecutive=run)
+                    flags[p["slot"], key] = _flag(key, p["slot"], value, base, margin, len(history), run, "bucket")
                     continue
             run = 0
             history = (history+[value])[-24:]
+    # If the same interval is also the combined peak, keep its directional
+    # explanation and attach the combined flag for the combined-rate chart.
+    for (slot, key), item in flags.items():
+        if key == "rate":
+            directions = [flags.get((slot, k)) for k in ("rx", "tx")]
+            duplicate = next((d for d in directions if d and d.get("metric_id") == item.get("metric_id")), None)
+            if duplicate:
+                duplicate["combined"] = {k: item[k] for k in ("value", "baseline", "threshold", "severity", "consecutive")}
+                continue
+        yield item
 
 
 def _series(db, params, obj, ping):
-    args = {**params, "id": obj["id"], "max_gap": MAX_GAP_S, "max_float": float_info.max}
-    if not ping:
-        db.create_aggregate("coverage", 2, _coverage_factory(params))
-    rows = [dict(r) for r in db.execute(_PING if ping else _RATES, args)]
-    if not ping and any(r["good"] and r["covered"] is None for r in rows):
-        raise TimeoutError("计数区间重叠或时间异常，请先核对接口原始样本。")
+    args = {**params, "id": obj["id"], "max_float": float_info.max}
+    if ping:
+        rows, peaks = [dict(r) for r in db.execute(_PING, args)], None
+    else:
+        rows, peaks, missing = _rate_rows(db, args)
     old = rows[:1] if rows and rows[0]["slot"] == -1 else []
     rows = rows[len(old):]
     by_slot = {r["slot"]: r for r in rows}
@@ -184,11 +270,12 @@ def _series(db, params, obj, ping):
             continue
         if ping:
             row["loss"] = 100*(row["sent"]-row["received"])/row["sent"] if row["sent"] else None
-        else:
-            row["rate"] = row["rx"]+row["tx"] if row["good"] else None
         points.append(row)
+    if not ping:
+        for point, seconds in zip(points, missing):
+            point["gap_s"] = seconds
     return {**obj, "now": _summary(rows, ping), "previous": _summary(old, ping),
-            "points": points, "observations": list(deviations(points, ping))}
+            "points": points, "observations": list(deviations(points, ping, peaks))}
 
 
 def _changes(database, db, device, params):
@@ -210,32 +297,34 @@ def _changes(database, db, device, params):
 
 
 def _query(database, params, replay=False):
-    with database.connect(read_only=True) as db:
-        db.create_aggregate("byte_sum", 1, ByteSum)
-        db.create_function("valid_deltas", 2, lambda rx, tx: byte_count(rx) is not None and byte_count(tx) is not None)
+    with database.transaction(read_only=True) as db:
         # Keep each interface's working set bounded, even on multi-million row archives.
         db.execute("PRAGMA cache_size=-32768")
         deadline = time.monotonic()+52
         db.set_progress_handler(lambda: int(time.monotonic()>deadline), 25000)
-        db.execute("BEGIN")
-        devices = db.execute("""SELECT device_id id FROM devices WHERE (data_source=:source OR (:source='live' AND data_source IN ('document','inventory')))
+        devices = db.execute("""SELECT device_id, label, address FROM devices WHERE (data_source=:source OR (:source='live' AND data_source IN ('document','inventory')))
             ORDER BY device_id LIMIT 128""", params).fetchall()
-        interfaces = db.execute("""SELECT interface_id id, device_id device FROM interfaces
+        interfaces = db.execute("""SELECT interface_id id, device_id device, description FROM interfaces
             WHERE data_source=:source ORDER BY interface_id LIMIT 256""", params).fetchall()
-        addresses = db.execute("""SELECT DISTINCT a.interface_id,a.network FROM interface_addresses a
-          JOIN (SELECT device_id,max(discovery_id) did FROM network_discoveries
-             WHERE data_source=:source AND sampled_at<:end GROUP BY device_id) d
-          ON a.discovery_id=d.did WHERE a.data_source=:source""", params)
+        addresses = db.execute("""SELECT DISTINCT a.interface_id,a.network FROM devices d
+          CROSS JOIN interface_addresses a ON a.discovery_id=(
+             SELECT n.discovery_id FROM network_discoveries n
+             WHERE n.device_id=d.device_id AND n.data_source=:source AND n.sampled_at<:end
+             ORDER BY n.sampled_at DESC,n.discovery_id DESC LIMIT 1)
+          WHERE a.data_source=:source AND a.device_id=d.device_id""", params)
         networks = {}
         for iface, network in addresses:
             networks.setdefault(iface, []).append(network)
-        pings = [_series(db, params, dict(d), True) for d in devices]
-        rates = [_series(db, params, {**r, "networks": networks.get(r["id"], [])}, False) for r in interfaces]
+        names = {ident: node["label"] for node in registered_nodes(devices) for ident in node["member_ids"]}
+        pings = [_series(db, params, dict(id=d["device_id"], label=names.get(d["device_id"])), True)
+                 for d in devices]
+        rates = [_series(db, params, {**r, "label": names.get(r["device"]),
+                         "networks": networks.get(r["id"], [])}, False) for r in interfaces]
         events = [dict(e) for e in db.execute("""SELECT event_id,device_id,interface_id,type,state,
             first_seen,last_seen,acknowledged_at,recovered_at FROM events WHERE data_source=:source
             AND first_seen<:end AND (recovered_at IS NULL OR recovered_at>=:start)
             ORDER BY first_seen DESC LIMIT 101""", params)]
-        configs = [_changes(database, db, d["id"], params) for d in devices]
+        configs = [_changes(database, db, d["device_id"], params) for d in devices]
         result = {**params, "pings": pings, "rates": rates, "events": events[:100],
                 "truncated": len(events)>100 or len(devices)==128 or len(interfaces)==256,
                 "configs": configs, "network_total_available": False}
@@ -277,9 +366,28 @@ class Analysis:
             self.lock.release()
 
 
+def _storage(path, size, reusable):
+    """Metadata only. The advisory reserves space for one backup and one rollback copy."""
+    try:
+        free = shutil.disk_usage(path.parent).free
+    except OSError:
+        free = None
+    try:
+        wal = path.with_name(path.name + "-wal").stat().st_size
+    except FileNotFoundError:
+        wal = 0
+    except OSError:
+        wal = None
+    reserve = 2 * size + wal if wal is not None else None
+    state = "unknown" if None in (free, reserve) else "low" if free < reserve else "ok"
+    return dict(wal_bytes=wal, reusable_bytes=reusable, free_bytes=free, reserve_bytes=reserve, state=state)
+
+
 def monitoring(database, interval):
     with database.connect(read_only=True) as db:
-        size = db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        size = db.execute("PRAGMA page_count").fetchone()[0] * page_size
+        storage = _storage(database.path, size, db.execute("PRAGMA freelist_count").fetchone()[0] * page_size)
         runs = db.execute("""SELECT started_at,finished_at,state FROM collector_runs
             WHERE finished_at IS NOT NULL ORDER BY run_id DESC LIMIT 100""").fetchall()
         times = [epoch(r[1])-epoch(r[0]) for r in runs]
@@ -292,6 +400,6 @@ def monitoring(database, interval):
             reason = ("未采样" if not row else "采样过期" if now-epoch(row[0])>max(180,interval*3)
                       else "查询失败" if row[1]!="ok" else "未收到响应" if not row[2] else "有响应")
             devices.append(dict(device=device, last=row[0] if row else None, status=reason))
-        return dict(database_bytes=size, runs=len(runs), successes=sum(r[2]=="succeeded" for r in runs),
+        return dict(database_bytes=size, storage=storage, runs=len(runs), successes=sum(r[2]=="succeeded" for r in runs),
                     last_finished=runs[0][1] if runs else None, states=dict(Counter(r[2] for r in runs)),
                     mean_seconds=sum(times)/len(times) if times else None, devices=devices)
