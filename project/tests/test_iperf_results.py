@@ -1,7 +1,9 @@
 """Exercise the real worker and accounting path with two offline iperf3 reports."""
 import json
+import os
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -184,3 +186,44 @@ def test_worker_start_failure_is_terminal(manager, monkeypatch):
     assert row["task_state"] == "failed" and row["finished_at"]
     assert not row["started_at"] and not row["result"]
     assert not manager._active and not manager._endpoints
+
+
+@pytest.mark.skipif(os.name != "posix", reason="remote command requires a POSIX shell")
+@pytest.mark.parametrize("occupied", ["tcp", "tcp6", "missing", None])
+def test_preflight_rejects_existing_listeners_before_launch(manager, tmp_path, occupied):
+    # Substitute /proc and the timeout wrapper. Never run iperf or open a socket.
+    for name, address in (("tcp", "0100007F"), ("tcp6", "0" * 32)):
+        if name == "tcp" and occupied == "missing":
+            continue
+        state = "0A" if occupied == name else "06"  # LISTEN vs TIME_WAIT
+        (tmp_path / name).write_text(f"0: {address}:CB4A 00000000:0000 {state}\n")
+    command = manager._server_command(52042).replace("/proc/net/tcp", "tcp")
+    fake = """timeout() {
+        echo started > launched
+        echo '1: 00000000:CB4A 00000000:0000 0A' >> tcp
+        sleep 0.4
+    }
+    """
+    result = subprocess.run(["sh", "-c", fake + command], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=3)
+    if occupied is None:
+        assert result.returncode == 0 and result.stdout == "NMS_IPERF_READY\n"
+    else:
+        assert result.returncode != 0 and "NMS_IPERF_READY" not in result.stdout
+        assert not (tmp_path / "launched").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="select on a pipe requires POSIX")
+def test_readiness_wait_needs_newline_and_preserves_report(manager):
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as stream, ThreadPoolExecutor(1) as pool, \
+            os.fdopen(writer, "wb", buffering=0) as remote:
+        proc = Mock(stdout=stream)
+        proc.poll.return_value = None
+        remote.write(b"NMS_IPERF_READY")
+        # Keep the pipe open. A blocking readline would outlast the deadline.
+        wait = pool.submit(manager._wait_for_server_ready, proc, threading.Event(), 0.05)
+        assert isinstance(wait.exception(timeout=2), TimeoutError)
+        remote.write(b"banner\nNMS_IPERF_READY\n{}")
+        manager._wait_for_server_ready(proc, threading.Event(), 1)
+        assert stream.read(2) == b"{}"

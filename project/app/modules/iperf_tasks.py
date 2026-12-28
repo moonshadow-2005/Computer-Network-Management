@@ -160,6 +160,16 @@ class IperfTaskManager:
     def _server_command(port: int) -> str:
         port_hex = f"{port:04X}"
         return (
+            # A pre-existing listener must not make a failed bind look ready.
+            # No active connection probe: it would consume a one-shot server.
+            "port_state() { "
+            "set -- /proc/net/tcp; "
+            "if [ -e /proc/net/tcp6 ]; then set -- \"$@\" /proc/net/tcp6; fi; "
+            f"awk -v port={port_hex} "
+            "'$2 ~ (\":\" port \"$\") && $4 == \"0A\" {print 1; exit}' \"$@\" 2>/dev/null; "
+            "}; "
+            "listening=$(port_state) || exit 1; "
+            "[ -z \"$listening\" ] || exit 1; "
             "server_pid=; "
             "cleanup_server() { "
             "if [ -n \"$server_pid\" ] && kill -0 \"$server_pid\" 2>/dev/null; then "
@@ -169,11 +179,11 @@ class IperfTaskManager:
             "}; "
             "trap cleanup_server EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
             f"timeout 15s iperf3 -s -1 -J -p {port} & server_pid=$!; "
-            f"port_hex={port_hex}; attempt=0; "
+            "attempt=0; "
             "while [ \"$attempt\" -lt 50 ]; do "
             "if ! kill -0 \"$server_pid\" 2>/dev/null; then wait \"$server_pid\"; exit 1; fi; "
-            "if awk -v port=\"$port_hex\" '$2 ~ (\":\" port \"$\") && $4 == \"0A\" {found=1} END {exit !found}' /proc/net/tcp 2>/dev/null || "
-            "{ [ -r /proc/net/tcp6 ] && awk -v port=\"$port_hex\" '$2 ~ (\":\" port \"$\") && $4 == \"0A\" {found=1} END {exit !found}' /proc/net/tcp6 2>/dev/null; }; then "
+            "listening=$(port_state) || exit 1; "
+            "if [ -n \"$listening\" ] && kill -0 \"$server_pid\" 2>/dev/null; then "
             "printf 'NMS_IPERF_READY\\n'; wait \"$server_pid\"; exit $?; "
             "fi; "
             "attempt=$((attempt + 1)); sleep 0.1; "
@@ -185,6 +195,7 @@ class IperfTaskManager:
         if server_proc.stdout is None:
             raise RuntimeError("iperf3 server readiness channel is unavailable")
         deadline = time.monotonic() + timeout_s
+        line = ""
         with selectors.DefaultSelector() as ready:
             ready.register(server_proc.stdout, selectors.EVENT_READ)
             while True:
@@ -197,11 +208,21 @@ class IperfTaskManager:
                     raise TimeoutError("iperf3 server readiness timed out")
                 if not ready.select(min(0.2, remaining)):
                     continue
-                line = server_proc.stdout.readline()
-                if not line:
+                # Read only the available byte. readline() can block past the
+                # deadline on a partial SSH line or buffer the subsequent JSON.
+                char = server_proc.stdout.read(1)
+                if not char:
                     raise RuntimeError("server SSH closed before iperf3 became ready")
-                if line.strip() == "NMS_IPERF_READY":
-                    return
+                if isinstance(char, bytes):
+                    char = char.decode("ascii", errors="replace")
+                if char == "\n":
+                    if line.strip() == "NMS_IPERF_READY":
+                        return
+                    line = ""
+                elif len(line) >= 4096:
+                    raise RuntimeError("iperf3 readiness line too long")
+                else:
+                    line += char
 
     @contextmanager
     def reserve_exercise(self, devices):
@@ -260,7 +281,7 @@ class IperfTaskManager:
         server_command = self._server_command(port)
         client_command = self.client_command(server, params, port)
         server_proc = subprocess.Popen(self._ssh(server["address"], server_command),
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         client_proc = None
         try:
             self._wait_for_server_ready(server_proc, cancellation)
