@@ -145,6 +145,61 @@ async function checkMetricEvidence(context, state, metrics) {
   delete state.metricRows;
 }
 
+async function checkHistoryCounts() {
+  const start = '2026-10-13T09:00:00Z', window = new ElementStub(), reply = new ElementStub();
+  const row = {id:'host-1', observations:[], previous:{}, now:{n:5,good:5,replies:2,rtt:1.35,loss:60},
+    points:[{n:3,good:3,replies:2,rtt:1.35,loss:100/3}, {n:2,good:2,replies:0,rtt:null,loss:100}]};
+  const rate = {id:'r-0-1:2', device:'r-0-1', observations:[], previous:{},
+    now:{n:3, good:3, util_count:1, util:0.0002, covered:10},
+    points:[{n:2,good:2,util_count:1,util:0.0002}, {n:1,good:1,util_count:0,util:null}]};
+  const data = {start, end:'2026-10-13T09:00:10Z', origin:Date.parse(start)/1000, slots:2, step:5,
+    source:'sample', pings:[row], rates:[rate], events:[], configs:[]};
+  let download;
+  function create(tag) {
+    const node = new ElementStub(tag);
+    node.classList = {contains:cls => node.className?.split(' ').includes(cls)};
+    if (tag === 'a') node.click = () => { download = node.href; };
+    return node;
+  }
+  vm.runInNewContext(fs.readFileSync('app/web/analytics.js', 'utf8'), {
+    window, location:{hash:''}, Node:ElementStub, URLSearchParams, Blob:require('node:buffer').Blob,
+    URL:{createObjectURL:blob => blob}, setTimeout(){},
+    document:{getElementById:create,createElement:create,createElementNS:(_,tag)=>create(tag)},
+    fetch:async () => ({ok:true, json:async () => ({data})}),
+  });
+  const render = () => window.NmsAnalytics.inline(reply,{href:'#performance/history',metric:'rtt'});
+  const save = text => {
+    findNodes(reply,'button').find(node => node.textContent === text).handlers.click();
+    return download.text();
+  };
+  await render();
+  assert.match(findNodes(reply,'title')[0].textContent,/有效 2\/3/);
+  assert.match(findNodes(reply,'table')[0].textContent,/2\/5/);
+  assert.match(await save('导出分段 CSV'), /"往返时延","","0","2"/);
+  assert.match(await save('导出 Markdown 报告'), /host-1 \| 5 \/ 5 \| 2 \| 1\.35 ms \| 60%/);
+  const metric = findNodes(reply,'select')[0];
+  metric.value = 'loss';
+  metric.onchange();
+  assert.match(findNodes(reply,'table')[0].textContent,/5\/5/);
+  assert.match(await save('导出分段 CSV'), /"丢包率","100","2","2"/);
+  metric.value = 'util';
+  metric.onchange();
+  assert.match(findNodes(reply,'title')[0].textContent,/<0\.001%.*有效 1\/2/);
+  assert.match(findNodes(reply,'table')[0].textContent,/1\/3.*100%/);
+  const utilization = await save('导出分段 CSV');
+  assert.match(utilization, /"利用率","0\.0002","1","2"/);
+  assert.match(utilization, /"利用率","","0","1"/);
+  delete row.now.replies;
+  delete rate.now.util_count;
+  reply.replaceChildren();
+  await render();
+  assert.match(findNodes(reply,'table')[0].textContent,/2\/5/, 'old summary uses per-bucket reply counts');
+  const oldMetric = findNodes(reply,'select')[0];
+  oldMetric.value = 'util';
+  oldMetric.onchange();
+  assert.match(findNodes(reply,'table')[0].textContent,/1\/3/);
+}
+
 async function checkTrendFilters(context, state, pings, metrics) {
   const get = id => context.document.getElementById(id);
   const rtt = get('ping-rtt-chart'), loss = get('ping-loss-chart'), rates = get('metric-rate-chart');
@@ -197,8 +252,8 @@ async function checkTrendFilters(context, state, pings, metrics) {
   // A measured total loss has no RTT, while zero delay/loss remain valid.
   state.pingRows = [
     {...pings[0], rtt_ms:0, loss_pct:0},
-    {...pings[1], rtt_ms:null, loss_pct:100},
-    {...pings[3], rtt_ms:-1, loss_pct:101},
+    {...pings[1], packets_received:0, rtt_ms:null, loss_pct:100},
+    {...pings[3], packets_received:-1, rtt_ms:-1, loss_pct:101},
   ];
   await ping();
   assert.equal(points(rtt).length, 1);
@@ -206,6 +261,23 @@ async function checkTrendFilters(context, state, pings, metrics) {
   assert.equal(points(loss).length, 2);
   assert.match(loss.textContent, /100(?:\.0+)?\s*%/);
   assert.doesNotMatch(loss.textContent, /108(?:\.0+)?\s*%/);
+  // Ignore stale derived fields and never let bad counts create points.
+  state.pingRows = [
+    {...pings[0], packets_received:0, rtt_ms:999, loss_pct:0},
+    {...pings[1], packets_received:5, rtt_ms:0, loss_pct:100},
+    {...pings[3], packets_received:10, rtt_ms:null, loss_pct:null},
+  ];
+  await ping();
+  assert.equal(points(rtt).length, 1);
+  assert.equal(points(loss).length, 3);
+  assert.match(get('ping-trend-history').textContent, /0 ms50%（按收发包数复算）.*未知100%/);
+  assert.doesNotMatch(rtt.textContent, /999/);
+  for (const fields of [{packets_sent:0}, {packets_sent:1.5}, {packets_received:null},
+    {packets_received:11}, {packets_received:0.5}, {packets_received:false}]) {
+    state.pingRows = [{...pings[0], ...fields}];
+    await ping();
+    assert.equal(points(rtt).length + points(loss).length, 0, JSON.stringify(fields));
+  }
   state.pingRows = [{...pings[0],data_source:'live',sampled_at:'2020-01-01T00:00:00Z'}];
   await ping();
   assert.match(get('ping-trend-summary').textContent, /超过 5 分钟.*历史值/);
@@ -269,6 +341,7 @@ async function checkTrendFilters(context, state, pings, metrics) {
 }
 
 async function main() {
+  await checkHistoryCounts();
   const elements = new Map();
   const document = {
     getElementById(id) {
@@ -289,6 +362,7 @@ async function main() {
     sample_id:index+1, device_id:'host-1', target:'192.168.1.1',
     sampled_at:`2026-10-13T10:00:${String(index*10).padStart(2, '0')}Z`,
     query_status:index === 2 ? 'timeout' : 'ok', rtt_ms:index === 2 ? 999 : index+1,
+    packets_sent:10, packets_received:10-index,
     loss_pct:index === 2 ? 0 : index*10, data_source:'sample',
   }));
   const metrics = [0, 1, 2, 3].map(index => ({

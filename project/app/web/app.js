@@ -512,7 +512,7 @@ function formatAxisValue(value, unit) {
 // A display boundary, independent of the collector's rate validation rules.
 const trendGapMs = 5 * 60_000;
 function trendValue(sample, item) {
-  const value = sample[item.field];
+  const value = item.read ? item.read(sample) : sample[item.field];
   if (!Number.isFinite(Date.parse(sample.sampled_at)) || !Number.isFinite(value) || value < 0) return null;
   if (item.isValid && !item.isValid(sample)) return null;
   if (item.field === 'loss_pct' && value > 100) return null;
@@ -632,9 +632,15 @@ function sourceSummary(samples) {
   const sources = [...new Set(samples.map(item => item.data_source).filter(Boolean))];
   return sources.length ? sources.map(named).join('、') : '无来源';
 }
+// Use the same packet counts as history analysis. A lost probe has no RTT.
+function pingLoss({query_status,packets_sent:sent,packets_received:received}) {
+  if (query_status !== 'ok' || !Number.isSafeInteger(sent) || sent <= 0 ||
+      !Number.isSafeInteger(received) || received < 0 || received > sent) return null;
+  return 100 * (sent - received) / sent;
+}
 const rttSeries = {field:'rtt_ms',label:'RTT',unit:'ms',color:'#087f8c',
-  isValid:item => item.query_status === 'ok' && item.loss_pct !== 100 && item.packets_received !== 0};
-const lossSeries = {field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d',isValid:item => item.query_status === 'ok'};
+  isValid:item => pingLoss(item) !== null && item.packets_received > 0};
+const lossSeries = {field:'loss_pct',label:'丢包率',unit:'%',color:'#c6533d',read:pingLoss};
 const rateSeries = [
   {field:'in_rate_bps',label:'入方向',unit:'bit/s',color:'#087f8c',isValid:item => item.valid === true},
   {field:'out_rate_bps',label:'出方向',unit:'bit/s',color:'#c27a16',isValid:item => item.valid === true}
@@ -698,11 +704,13 @@ function trendRange(group) {
 
 function pingHistory(id, samples, target, stamp) {
   table(id, ['样本编号', target === 'target' ? '目标' : '设备', '时间', '发包', '收包', '平均 RTT', '丢包', '查询状态', '来源'],
-    samples.map(item => [
-      '#' + item.sample_id, item[target], stamp(item), item.packets_sent, item.packets_received,
-      trendValue(item,rttSeries) === null ? '未知' : item.rtt_ms + ' ms',
-      trendValue(item,lossSeries) === null ? '未知' : item.loss_pct + '%', badge(item.query_status), badge(item.data_source)
-    ]));
+    samples.map(item => {
+      const loss = trendValue(item,lossSeries);
+      return ['#' + item.sample_id, item[target], stamp(item), item.packets_sent, item.packets_received,
+        trendValue(item,rttSeries) === null ? '未知' : item.rtt_ms + ' ms',
+        loss === null ? '未知' : loss + '%' + (loss === item.loss_pct ? '' : '（按收发包数复算）'),
+        badge(item.query_status), badge(item.data_source)];
+    }));
 }
 
 // Counter evidence is read on demand, never as part of the 30-second refresh.

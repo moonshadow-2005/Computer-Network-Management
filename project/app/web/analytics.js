@@ -16,9 +16,20 @@
     return num(v,' '+['B','KB','MB','GB','TB','PB'][i]);
   };
   const labels={rtt:'往返时延',loss:'丢包率',rate:'双向速率',rx:'入速率',tx:'出速率',util:'利用率',bytes:'接口流量'};
-  const show=(k,v)=>v==null?'—':k==='rtt'?num(v,' ms'):k==='loss'||k==='util'?num(v,'%'):k==='bytes'?bytes(v):formatRate(v);
+  function show(k,v){
+    if(v==null)return '—';
+    if(k==='rtt')return num(v,' ms');
+    if(k==='loss'||k==='util')return v>0&&v<.001?'<0.001%':num(v,'%');
+    return k==='bytes'?bytes(v):formatRate(v);
+  }
   const amount=p=>p?.inbound!=null&&p.outbound!=null?BigInt(p.inbound)+BigInt(p.outbound):null;
   const value=(p,k)=>k==='bytes'?amount(p):p?.[k];
+  // Total loss supplies no RTT. A measured rate may lack a reference speed.
+  // Older APIs expose these counts only in the individual buckets.
+  function validCount(p,k,points=[]) {
+    const field=k==='rtt'?'replies':k==='util'?'util_count':'good';
+    return p[field]??points.reduce((n,b)=>n+(b[field]??0),0);
+  }
   const colors=['#5455cf','#008675','#c45d26','#3a81c3','#a04188','#667794','#526c2b'];
   const ranges=new Map(), meters=new Map(), prices=new Map();
   const charts={'#performance/history':'performance-tab-history','#fault/replay':'fault-tab-replay',
@@ -120,7 +131,7 @@
         line+=(connected?'L':'M')+x(i)+' '+y(v);connected=true;
         const flag=r.observations.some(a=>a.slot===i&&a.metric===k);
         const dot=svg('circle',{cx:x(i),cy:y(v),r:flag?4.5:2.6,fill:flag?'#d46512':color});
-        dot.append(svg('title',{},r.id+' · '+time(at(d,i))+' · '+show(k,v)+' · 有效 '+p.good+'/'+p.n));
+        dot.append(svg('title',{},r.id+' · '+time(at(d,i))+' · '+show(k,v)+' · 有效 '+validCount(p,k)+'/'+p.n));
         points.push(dot);
       }
       graph.append(svg('path',{d:line,stroke:color,'stroke-width':2.2,fill:'none'}),...points);
@@ -169,11 +180,11 @@
       const list=rows.map(r=>{
         const v=value(r.now,k),prev=value(r.previous,k);
         const name=d.source==='live'?btn(r.id,()=>inspect(r.id),'an-link'):r.id;
-        return [name,show(k,v),show(k,prev),change(v,prev),r.now.good+'/'+r.now.n,...(r.device?[num(100*r.now.covered/(Date.parse(d.end)/1000-d.origin),'%')]:[])];
+        return [name,show(k,v),show(k,prev),change(v,prev),validCount(r.now,k,r.points)+'/'+r.now.n,...(r.device?[num(100*r.now.covered/(Date.parse(d.end)/1000-d.origin),'%')]:[])];
       });
-      body.append(table(['对象',labels[k],'上期','环比','有效 / 总数',...(rows[0].device?['时间覆盖']:[])],list));
+      body.append(table(['对象',labels[k],'上期','环比','有效 / 总数',...(rows[0].device?['速率时间覆盖']:[])],list));
       actions.append(btn('导出分段 CSV',()=>csv('监测分段',[['对象','北京时间','指标','原始值（ms、%、bit/s 或 B）','有效数','记录数','来源'],
-        ...rows.flatMap(r=>r.points.map((p,i)=>[r.id,time(at(d,i)),labels[k],value(p,k),p.good,p.n,d.source]))])));
+        ...rows.flatMap(r=>r.points.map((p,i)=>[r.id,time(at(d,i)),labels[k],value(p,k),validCount(p,k),p.n,d.source]))])));
       if(!opts.large)actions.append(btn('放大查看',()=>{
         const dialog=el('dialog','','analytics an-enlarge'),inner=div('an-chart');
         dialog.append(btn('关闭',()=>dialog.close()),note(period(d)),inner);document.body.append(dialog);
@@ -394,8 +405,8 @@
   function report(box,d){
     const controls=div('an-tools');
     const lines=['# 第 2 组 · 网络运行报告','',period(d),'','对照期从 '+time(d.prior)+' 开始，至本期开始。','',
-      '## 性能与流量','','| 对象 | 有效数 / 记录数 | RTT 均值 | 丢包 | 接口收发 | 上期收发 | 偏离项 |','|---|---|---|---|---|---|---|',
-      ...[...d.pings,...d.rates].map(r=>'| '+[r.id,r.now.good+' / '+r.now.n,show('rtt',r.now.rtt),show('loss',r.now.loss),
+      '## 性能与流量','','| 对象 | 有效数 / 记录数 | RTT 有效数 | RTT 均值 | 丢包 | 接口收发 | 上期收发 | 偏离项 |','|---|---|---|---|---|---|---|---|',
+      ...[...d.pings,...d.rates].map(r=>'| '+[r.id,r.now.good+' / '+r.now.n,r.device?'—':validCount(r.now,'rtt',r.points),show('rtt',r.now.rtt),show('loss',r.now.loss),
         bytes(amount(r.now)),bytes(amount(r.previous)),r.observations.length].join(' | ')+' |'),
       '','## 事件与配置','',...d.events.map(e=>'- #'+e.event_id+' '+(e.interface_id||e.device_id)+' · '+time(e.first_seen)+' · 知悉 '+time(e.acknowledged_at)+' · 恢复 '+time(e.recovered_at)),
       ...d.configs.flatMap(c=>c.diffs.map(v=>'- '+c.device+' · '+time(v.at)+' · 快照 #'+v.before+' → #'+v.after+' · '+JSON.stringify(v.counts))),

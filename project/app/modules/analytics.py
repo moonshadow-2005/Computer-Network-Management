@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 from math import ceil
 from statistics import median
 import sqlite3
+from sys import float_info
 import threading
 import time
 
 from app.modules.fault_config import diff_snapshots
+from app.modules.perf_accounting import MAX_GAP_S, byte_count
 from app.modules.topology_history import build_replay
 
 
@@ -36,18 +38,24 @@ class ByteSum:
 # One row per bucket. Previous window is one aggregate per target.
 _BUCKET = """CASE WHEN sampled_at < :start THEN -1 ELSE
     (cast(strftime('%s',sampled_at) as integer)-:origin)/:step END AS slot"""
+# Match Number.isSafeInteger in the raw chart. Only RTT requires a reply.
 _PING = f"""SELECT {_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) last,
-    avg(CASE WHEN ok AND packets_received>0 AND rtt_ms>=0 THEN rtt_ms END) rtt,
-    count(CASE WHEN ok AND packets_received>0 AND rtt_ms>=0 THEN 1 END) replies,
+    avg(measured_rtt) FILTER (WHERE ok) rtt,
+    count(measured_rtt) FILTER (WHERE ok) replies,
     sum(CASE WHEN ok THEN packets_sent END) sent,
     sum(CASE WHEN ok THEN packets_received END) received
-  FROM (SELECT *, CASE WHEN query_status='ok' AND packets_sent>0 AND
-    packets_received BETWEEN 0 AND packets_sent THEN 1 ELSE 0 END ok
+  FROM (SELECT sampled_at,packets_sent,packets_received,
+    CASE WHEN query_status='ok' AND typeof(packets_sent)='integer' AND typeof(packets_received)='integer'
+    AND packets_sent BETWEEN 1 AND 9007199254740991 AND packets_received BETWEEN 0 AND packets_sent
+    THEN 1 ELSE 0 END ok,
+    CASE WHEN packets_received>0 AND rtt_ms BETWEEN 0 AND :max_float THEN rtt_ms END measured_rtt
     FROM ping_samples WHERE device_id=:id AND data_source=:source
-      AND sampled_at>=:prior AND sampled_at<:end)
+      AND sampled_at>=:prior AND sampled_at<:end LIMIT -1)
   GROUP BY slot ORDER BY slot"""
 # Rate intervals are (start,end], so a counter read exactly at the end
 # belongs to the preceding segment, as in the single-interface report.
+# LIMIT -1 keeps all rows but prevents SQLite from flattening the subquery
+# and repeating the same delta checks for every aggregate.
 _RATE_BUCKET = _BUCKET.replace("sampled_at <", "sampled_at <=").replace("-:origin", "-:origin-1")
 _RATES = f"""SELECT {_RATE_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) last,
     count(CASE WHEN ok THEN coalesce(in_util_pct,out_util_pct) END) util_count,
@@ -56,12 +64,18 @@ _RATES = f"""SELECT {_RATE_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) la
     sum(CASE WHEN ok THEN cast(strftime('%s',sampled_at) as integer)-cast(strftime('%s',interval_start) as integer) END) covered,
     byte_sum(in_delta_bytes) FILTER (WHERE ok) inbound,
     byte_sum(out_delta_bytes) FILTER (WHERE ok) outbound
-  FROM (SELECT *, CASE WHEN valid=1 AND interval_start >=
+  FROM (SELECT sampled_at,interval_start,in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,
+       CASE WHEN in_util_pct BETWEEN 0 AND :max_float THEN in_util_pct END in_util_pct,
+       CASE WHEN out_util_pct BETWEEN 0 AND :max_float THEN out_util_pct END out_util_pct,
+       CASE WHEN valid=1 AND coalesce(invalid_reason,'')='' AND interval_start >=
        CASE WHEN sampled_at<=:start THEN :prior ELSE :start END
-       AND interval_start<sampled_at AND in_delta_bytes IS NOT NULL AND out_delta_bytes IS NOT NULL
-       AND in_rate_bps>=0 AND out_rate_bps>=0 THEN 1 ELSE 0 END ok
+       AND interval_start<sampled_at
+       AND (strftime('%s',sampled_at)-strftime('%s',interval_start)) BETWEEN 1 AND :max_gap
+       AND valid_deltas(in_delta_bytes,out_delta_bytes)
+       AND in_rate_bps BETWEEN 0 AND :max_float AND out_rate_bps BETWEEN 0 AND :max_float
+       THEN 1 ELSE 0 END ok
     FROM metric_samples WHERE interface_id=:id AND data_source=:source
-      AND sampled_at>:prior AND sampled_at<=:end)
+      AND sampled_at>:prior AND sampled_at<=:end LIMIT -1)
   GROUP BY slot ORDER BY slot"""
 
 
@@ -77,10 +91,12 @@ def _summary(rows, ping):
     if ping:
         sent = sum(r["sent"] or 0 for r in rows)
         received = sum(r["received"] or 0 for r in rows)
-        result.update(rtt=_mean(rows, "rtt", "replies"), loss=100*(sent-received)/sent if sent else None,
+        result.update(replies=sum(r["replies"] for r in rows), rtt=_mean(rows, "rtt", "replies"),
+                      loss=100*(sent-received)/sent if sent else None,
                       sent=sent, received=received)
     else:
         result["covered"] = sum(r["covered"] or 0 for r in rows)
+        result["util_count"] = sum(r["util_count"] for r in rows)
         for key in ("inbound", "outbound"):
             result[key] = str(sum(int(r[key] or 0) for r in rows)) if result["good"] else None
         for key in ("rx", "tx", "util"):
@@ -93,11 +109,12 @@ def deviations(points, ping):
     """Robust rolling reference, per metric. Never changes the alarm state."""
     limits = {"rtt": 2, "loss": 5} if ping else {"util": 10, "rate": 1000000}
     for key, floor in limits.items():
+        count = {"rtt": "replies", "util": "util_count"}.get(key, "good")
         history = []
         run = 0
         for p in points:
             value = p.get(key)
-            if value is None or p["good"] != p["n"]:
+            if value is None or p.get(count, p["good"]) != p["n"]:
                 run = 0
                 continue
             if len(history) >= 8:
@@ -113,7 +130,7 @@ def deviations(points, ping):
 
 
 def _series(db, params, obj, ping):
-    args = {**params, "id": obj["id"]}
+    args = {**params, "id": obj["id"], "max_gap": MAX_GAP_S, "max_float": float_info.max}
     rows = [dict(r) for r in db.execute(_PING if ping else _RATES, args)]
     old = rows[:1] if rows and rows[0]["slot"] == -1 else []
     rows = rows[len(old):]
@@ -122,7 +139,9 @@ def _series(db, params, obj, ping):
     for i in range(params["slots"]):
         row = by_slot.get(i)
         if not row:
-            points.append({"slot": i, "good": 0, "n": 0})
+            empty = {"slot": i, "good": 0, "n": 0}
+            empty["replies" if ping else "util_count"] = 0
+            points.append(empty)
             continue
         if ping:
             row["loss"] = 100*(row["sent"]-row["received"])/row["sent"] if row["sent"] else None
@@ -154,6 +173,7 @@ def _changes(database, db, device, params):
 def _query(database, params, replay=False):
     with database.connect(read_only=True) as db:
         db.create_aggregate("byte_sum", 1, ByteSum)
+        db.create_function("valid_deltas", 2, lambda rx, tx: byte_count(rx) is not None and byte_count(tx) is not None)
         # Keep each interface's working set bounded, even on multi-million row archives.
         db.execute("PRAGMA cache_size=-32768")
         deadline = time.monotonic()+52

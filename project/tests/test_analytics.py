@@ -31,12 +31,17 @@ def test_window_and_sources(db):
     sample = a.read(START, END, "sample", 60)
     ping = sample["pings"][0]
     assert ping["now"]["loss"] == 60 and ping["now"]["rtt"] == 1.35
+    assert (ping["now"]["n"], ping["now"]["good"], ping["now"]["replies"]) == (5, 5, 2)
+    assert ping["previous"]["replies"] == 0
     assert ping["points"][1]["rtt"] is None and ping["points"][1]["loss"] == 100
+    assert ping["points"][1]["replies"] == 0 and ping["points"][1]["good"] == 1
+    assert ping["points"][9]["replies"] == 0
     assert ping["points"][9]["good"] == 0
     assert ping["previous"]["loss"] is None
     rate, = sample["rates"]
     assert rate["now"]["covered"] == 10 and rate["points"][9]["inbound"] == "125"
     assert rate["now"]["outbound"] == "250"
+    assert rate["now"]["util_count"] == 1 and rate["points"][0]["util_count"] == 0
     assert len(sample["events"]) == 1
     assert a.read(START,END,"sample",60) is sample
     live = a.read(START,END,"live",60)
@@ -55,6 +60,85 @@ def test_big_counters_and_missing_reference(db):
                   (str(2**64-1),))
     rate = Analysis(db).read(START, END, "sample", 1)["rates"][0]
     assert rate["now"]["inbound"] == str(2**64-1) and rate["now"]["util"] is None
+    assert rate["now"]["util_count"] == 0
+
+
+def test_bad_packet_counts_do_not_turn_into_loss_or_recovery(db):
+    with db.connect() as c:
+        for i, counts in enumerate([("bad", 0), (1.5, 0), (2, 1.5), (2**53, 0), (2, 3)]):
+            c.execute("UPDATE ping_samples SET packets_sent=?,packets_received=? WHERE sampled_at=?",
+                      (*counts, f"2026-10-13T09:00:0{i}Z"))
+    data = Analysis(db).read(START, END, "sample", 10, replay=True)
+    now = data["pings"][0]["now"]
+    assert (now["n"], now["good"], now["replies"]) == (5, 0, 0)
+    assert now["rtt"] is None and now["loss"] is None
+    assert all(not frame["lost"] for frame in data["replay"]["frames"])
+
+
+@pytest.mark.parametrize("rx,tx,expected", [("bad", 15, 15), (-1, float("inf"), None), (0, None, 0)])
+def test_invalid_utilization_does_not_erase_valid_rates(db, rx, tx, expected):
+    with db.connect() as c:
+        c.execute("UPDATE metric_samples SET in_util_pct=?, out_util_pct=? WHERE valid=1", (rx, tx))
+    analysis = Analysis(db)
+    now = analysis.read(START, END, "sample", 1)["rates"][0]["now"]
+    previous = analysis.read(END, "2026-10-13T09:00:20Z", "sample", 1)["rates"][0]["previous"]
+    assert now == previous
+    assert now["good"] == 1 and now["rate"] == 300
+    assert now["util"] == expected and now["util_count"] == int(expected is not None)
+
+
+def test_rtt_counts_samples_separately_from_loss_and_packet_totals(db):
+    with db.connect() as c:
+        c.execute("DELETE FROM ping_samples")
+        rows = [(4, 4, 2), (2, 1, 0), (2, 0, 200), (2, 2, None), (2, 2, "bad"),
+                (2, 2, -1), (2, 2, float("inf"))]
+        c.executemany("""INSERT INTO ping_samples(device_id,target,sampled_at,query_status,
+            packets_sent,packets_received,rtt_ms,data_source)
+            VALUES ('sample-host-1','192.0.2.11',?,'ok',?,?,?,'sample')""",
+            [(f"2026-10-13T09:00:0{i}Z", *row) for i, row in enumerate(rows)])
+    a = Analysis(db)
+    current = a.read(START, END, "sample", 10)["pings"][0]
+    previous = a.read(END, "2026-10-13T09:00:20Z", "sample", 1)["pings"][0]["previous"]
+    assert current["now"] == previous
+    assert (previous["n"], previous["good"], previous["replies"]) == (7, 7, 2)
+    assert (previous["sent"], previous["received"], previous["loss"]) == (16, 13, 18.75)
+    assert previous["rtt"] == 1  # two RTT samples, irrespective of their packet counts
+    assert [p["replies"] for p in current["points"]] == [1, 1] + [0]*8
+    assert current["points"][2]["loss"] == 100 and current["points"][2]["rtt"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("invalid_reason", "counter_discontinuity"), ("valid", 2),
+    ("in_delta_bytes", str(2**64)), ("out_delta_bytes", "-1"),
+    ("out_delta_bytes", "1.5"), ("in_delta_bytes", "²"), ("in_delta_bytes", ""),
+    ("in_rate_bps", "bad"), ("out_rate_bps", float("inf")),
+    ("sampled_at", "2026-10-13T09:01:01Z"),
+])
+def test_inconsistent_intervals_remain_in_history_but_never_in_totals(db, field, value):
+    with db.connect() as c:
+        c.execute(f"UPDATE metric_samples SET {field}=? WHERE valid=1", (value,))
+    end = "2026-10-13T09:02:00Z"
+    analysis = Analysis(db)
+    rate, = analysis.read(START, end, "sample", 1)["rates"]
+    following, = analysis.read(end, "2026-10-13T09:04:00Z", "sample", 1)["rates"]
+    for summary in (rate["now"], following["previous"]):
+        assert (summary["n"], summary["good"], summary["covered"]) == (1, 0, 0)
+        assert all(summary[key] is None for key in ("rx", "tx", "rate", "util", "inbound", "outbound"))
+    assert rate["points"][0]["good"] == 0 and not rate["observations"]
+
+
+def test_history_keeps_sample_means_and_includes_exactly_sixty_seconds(db):
+    # Demo has a 10-second interval at 100 / 200 bit/s. Add one longer
+    # interval with zero inbound traffic and no reference speed.
+    end = "2026-10-13T09:01:10Z"
+    with db.connect() as c:
+        c.execute("""INSERT INTO metric_samples(interface_id,interval_start,sampled_at,valid,
+            in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,source_sample_ids,data_source)
+            VALUES ('sample-router:1',?,?,1,'0','3000',0,400,'[]','sample')""", (END, end))
+    now = Analysis(db).read(START, end, "sample", 2)["rates"][0]["now"]
+    assert (now["good"], now["covered"], now["inbound"], now["outbound"]) == (2, 70, "125", "3250")
+    assert (now["rx"], now["tx"], now["rate"], now["util"]) == (50, 300, 350, 0.0002)
+    assert now["util_count"] == 1
 
 
 def test_anomalies_are_observations_only():
@@ -62,6 +146,21 @@ def test_anomalies_are_observations_only():
               enumerate([1]*8+[8,10,20,None,40,1,1])]
     assert [p["consecutive"] for p in deviations(points,True)] == [1,2,3,1]
     assert not list(deviations(points[:7], True))
+
+
+def test_missing_rtt_breaks_only_the_rtt_streak():
+    points = [dict(n=2, good=2, replies=2, slot=i, rtt=1, loss=0) for i in range(8)]
+    points += [dict(n=2, good=2, replies=n, slot=i, rtt=30, loss=50)
+               for i, n in enumerate([2, 1, 2], 8)]
+    anomalies = list(deviations(points, True))
+    assert [(p["slot"], p["consecutive"]) for p in anomalies if p["metric"] == "rtt"] == [(8, 1), (10, 1)]
+    assert [p["consecutive"] for p in anomalies if p["metric"] == "loss"] == [1, 2, 3]
+
+
+def test_missing_reference_skips_utilization_deviation_only():
+    points = [dict(n=2, good=2, util_count=2, slot=i, util=1, rate=10) for i in range(8)]
+    points.append(dict(n=2, good=2, util_count=1, slot=8, util=80, rate=2_000_000))
+    assert [p["metric"] for p in deviations(points, False)] == ["rate"]
 
 
 def test_stream_usage_both_protocols():
