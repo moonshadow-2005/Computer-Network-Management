@@ -542,7 +542,7 @@ async function main() {
       }
       return reply({interface_id:'r-0-1:2', observation_point:'r-0-1:2', from:query.get('from'), to:query.get('to'),
         direction:query.get('direction'), in_bytes:null, out_bytes:'400', coverage_pct:100, complete:true,
-        invalid_intervals:[], data_source:'sample', note:'sample fixture'});
+        invalid_intervals:[], covered_s:10, uncovered_s:0, out_avg_bps:320, data_source:'sample', note:'sample fixture'});
     }
     if (path.endsWith('/settings/write-limits')) {
       if (options.method === 'PUT') {
@@ -806,6 +806,7 @@ async function main() {
   assert.match(elements.get('traffic-csv').href, /direction=out/);
   assert.equal(new URL(elements.get('traffic-csv').href, 'http://local').searchParams.get('from'), '2026-10-13T10:00:00.000Z');
   assert.match(elements.get('traffic-result').textContent, /观测接口：r-0-1:2[\s\S]*方向：仅出方向[\s\S]*400 byte/);
+  assert.match(elements.get('traffic-result').textContent,/已覆盖 10 秒，未覆盖 0 秒.*\n有效时段平均速率　出 320 bit\/s/);
   assert.match(elements.get('pair-traffic').textContent,/host-1 → host-2.*2300000.*演示样例/);
   assert.match(elements.get('pair-traffic-csv').href,/traffic\/pairs\/export.csv/);
   // A slow prior window must not overwrite a newer report or its CSV links.
@@ -927,6 +928,15 @@ async function main() {
   assert.deepEqual(state.performanceRequests, [{path:'/api/v1/tasks/iperf3', method:'POST', token:'test-token',
     body:{client_device_id:'host-1', server_device_id:'host-2', duration_s:2, target_bps:10000000}}]);
   assert.match(elements.get('iperf-result').textContent, /任务 task-sample：queued/);
+
+  elements.get('iperf-duration').value = '1';
+  elements.get('iperf-target').value = '2';
+  elements.get('iperf-target').handlers.change();
+  assert.match(elements.get('iperf-start').textContent, /1 秒 \/ 2 Mbps/);
+  await submitIperf();
+  assert.deepEqual(state.performanceRequests[1].body, {
+    client_device_id:'host-1', server_device_id:'host-2', duration_s:1, target_bps:2000000,
+  });
 
   const cancelTaskButton = findNodes(elements.get('tasks'), 'button').find(node => node.textContent === '取消任务');
   assert.ok(cancelTaskButton);

@@ -28,6 +28,8 @@ const labels = {live:'真实采集',sample:'演示样例',document:'课程文档
   sustained_latency:'持续高时延',sustained_jitter:'持续时延抖动',
   unexpected_service_open:'预期关闭的服务开放',expected_service_closed:'预期开放的服务关闭',sustained_high_utilization:'连续高利用率',observed:'地址表观测',unknown:'未知',ambiguous:'归属不唯一',
   first_or_previous_invalid_sample:'首次或前值无效',sample_gap:'采样间隔过长',query_failed:'查询失败',source_changed:'来源改变',
+  crosses_window_boundary:'跨越窗口边界', invalid_interval:'无效采样区间', invalid_delta:'无效字节增量',
+  changed_or_incomplete:'地址改变或记录不全', stale:'已过期',
   non_increasing_time:'采样时间未递增',agent_restarted:'采集代理重启',counter_discontinuity:'计数器不连续',counter_reset_or_wrap:'计数器复位或回绕'};
 function named(value) {
   if (String(value).startsWith('critical_service_closed_tcp_')) return '关键服务中断 · TCP/' + value.slice('critical_service_closed_tcp_'.length);
@@ -1319,8 +1321,12 @@ async function refresh(background = false) {
     renderResource(discoveriesResult, '地址发现', 'network-discoveries', ['对象', 'sysName', '地址表状态', '采样时间', '说明', '来源'],
       items => items.map(x => [x.device_id, x.sys_name, badge(x.query_status), localTime(x.sampled_at),
         x.issues.join('；') || (x.query_status === 'ok' ? '地址表完整读取' : '地址表未完整读取'), badge(x.data_source)]), failures);
-    renderResource(tasksResult, '任务', 'tasks', ['任务', '端点', '状态', '接收速率', '完成时间', '错误', '来源', '操作'], items => items.map(x => {
+    globalThis.NmsIperfEvidence?.update(tasksResult.status === 'fulfilled' ? tasksResult.value.items : []);
+    renderResource(tasksResult, '任务', 'tasks', ['任务', '操作', '端点', '状态', '目标参数', '接收速率', '完成时间', '错误', '来源'], items => items.map(x => {
       let action = '—';
+      if (x.type === 'iperf3' && x.task_state === 'succeeded' && globalThis.NmsIperfEvidence) {
+        action = globalThis.NmsIperfEvidence.button(x);
+      }
       const canCancel = x.type === 'iperf3' && ['pending', 'running'].includes(x.task_state);
       if (canCancel) {
         const cancel = document.createElement('button');
@@ -1342,9 +1348,10 @@ async function refresh(background = false) {
         });
         action = cancel;
       }
-      return [x.task_id.slice(0,8), `${x.client_device_id} → ${x.server_device_id}`, badge(x.task_state),
-        rateLabel(x.result?.received_bps),
-        localTime(x.finished_at), x.error?.message || '—', badge(x.data_source), action];
+      return [x.task_id.slice(0,8), action, `${x.client_device_id} → ${x.server_device_id}`, badge(x.task_state),
+        x.params?.duration_s ? `${x.params.duration_s} 秒 · ${formatRate(x.params.target_bps)}` : '—',
+        rateLabel(x.task_state === 'succeeded' ? x.result?.received_bps : null),
+        localTime(x.finished_at), x.error?.message || '—', badge(x.data_source)];
     }), failures);
     renderResource(baselinesResult, '服务基线', 'baselines', ['设备', '端口', '协议', '允许', '说明', '来源', '操作'],
       items => items.map(x => {
@@ -1577,9 +1584,21 @@ $('traffic-form').addEventListener('submit', async event => {
       const totals = direction === 'in' ? `入方向：${show(x.in_bytes)} byte`
         : direction === 'out' ? `出方向：${show(x.out_bytes)} byte`
           : `入方向：${show(x.in_bytes)} byte\n出方向：${show(x.out_bytes)} byte`;
+      const quality = [];
+      if (Number.isFinite(x.covered_s)) {
+        quality.push(`已覆盖 ${x.covered_s} 秒，未覆盖 ${x.uncovered_s} 秒`);
+        const rates = [];
+        if (direction !== 'out') rates.push('入 ' + formatRate(x.in_avg_bps));
+        if (direction !== 'in') rates.push('出 ' + formatRate(x.out_avg_bps));
+        quality.push('有效时段平均速率　' + rates.join(' · '));
+      }
+      const causes = new Map();
+      for (const item of x.invalid_intervals) causes.set(item.reason, (causes.get(item.reason) || 0) + 1);
+      if (causes.size) quality.push([...causes].map(([reason, n]) => named(reason) + ' × ' + n).join(' · '));
+      const details = quality.length ? '\n' + quality.join('\n') : '';
       const a = x.attribution;
       const mapping = a ? `\n观测设备：${show(a.device_id)}\n子网：${a.networks.join('、') || '未确认'}（${named(a.mapping_status)}）\n入方向：${a.in_direction}；出方向：${a.out_direction}\n${a.note}` : '';
-      $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
+      $('traffic-result').textContent = `观测接口：${x.observation_point || x.interface_id}\n时间窗：${localTime(x.from)} 至 ${localTime(x.to)}\n方向：${directionLabel}\n${totals}\n覆盖率：${x.coverage_pct}%\n完整窗口：${x.complete ? '是' : '否'}\n无效区间：${x.invalid_intervals.length}${details}\n来源：${named(x.data_source)}\n${x.note}${mapping}`;
       $('traffic-csv').href = base + '/traffic/export.csv?' + params; $('traffic-csv').hidden = false;
     } catch (error) { if (!isCurrent()) return; $('traffic-result').textContent = `统计失败：${error.message}`; }
   }
@@ -1592,7 +1611,8 @@ $('traffic-form').addEventListener('submit', async event => {
       pairs.items.map(item => [`${item.client_device_id} → ${item.server_device_id}`, item.received_bytes,
         item.task_count, item.task_ids.join('、'), badge(item.data_source)]));
     $('pair-traffic-note').textContent = localTime(params.get('from')) + ' 至 ' + localTime(params.get('to'))
-      + (pairs.note ? ' · ' + pairs.note : '');
+      + (pairs.note ? ' · ' + pairs.note : '')
+      + (pairs.excluded_tasks?.length ? ' 已排除 ' + pairs.excluded_tasks.length + ' 条跨界或证据不足的记录。' : '');
     $('pair-traffic-csv').href = base + '/traffic/pairs/export.csv?' + pairParams;
     $('pair-traffic-csv').hidden = false;
   } catch (error) { if (!isCurrent()) return; failed('pair-traffic-note', error); $('pair-traffic').replaceChildren(); }
@@ -1755,6 +1775,16 @@ $('collect').addEventListener('click', async () => {
   } catch (error) { $('operation-result').textContent = `采集失败：${error.message}`; }
   finally { setNetworkPending('collect', false); }
 });
+function iperfParams() {
+  return {duration_s:Number($('iperf-duration').value || 2),
+    target_bps:Number($('iperf-target').value || 10) * 1_000_000};
+}
+function showIperfParams() {
+  const p = iperfParams();
+  $('iperf-start').textContent = `开始 ${p.duration_s} 秒 / ${p.target_bps / 1_000_000} Mbps 测试`;
+}
+for (const id of ['iperf-duration','iperf-target']) $(id).addEventListener('change', showIperfParams);
+showIperfParams();
 $('iperf-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (pendingNetworkActions.has('iperf')) return;
@@ -1769,7 +1799,7 @@ $('iperf-form').addEventListener('submit', async event => {
   try {
     const task = await api('/tasks/iperf3', {method:'POST', headers:{'Content-Type':'application/json',
       'X-Admin-Token':$('admin-token').value}, body:JSON.stringify({client_device_id:$('iperf-client').value,
-        server_device_id:$('iperf-server').value,duration_s:2,target_bps:10000000})});
+        server_device_id:$('iperf-server').value,...iperfParams()})});
     $('iperf-result').textContent = `任务 ${task.task_id}：${named(task.task_state)}。启用自动刷新时会更新结果，也可点击“刷新数据”。`; await refresh();
   } catch (error) { $('iperf-result').textContent = `任务创建失败：${error.message}`; }
   finally { setNetworkPending('iperf', false); }

@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import Settings
 from app.core.db import Database, decode, utc_now
 from app.modules.accounting import Accounting
+from app.modules import iperf_evidence
 from app.modules.iperf_drill import ReceiverExercise, ExerciseStep
 from app.modules.remediation import Center, Reject
 from app.modules.remediation_routes import register_remediation
@@ -376,6 +377,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/static/accounting.css", include_in_schema=False)
     async def accounting_css():
         return Response((WEB / "accounting.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/iperf-evidence.css", include_in_schema=False)
+    async def evidence_css():
+        return Response((WEB / "iperf-evidence.css").read_bytes(), media_type="text/css")
+
+    @app.get("/static/iperf-evidence.js", include_in_schema=False)
+    async def evidence_js():
+        return Response((WEB / "iperf-evidence.js").read_bytes(), media_type="application/javascript")
 
     @app.get("/static/iperf-drill.js", include_in_schema=False)
     async def drill_js():
@@ -752,6 +761,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for key in ("params", "result", "error"):
                 item[key] = decode(item[key])
         return reply(data)
+
+    @app.get("/api/v1/iperf/coverage")
+    def iperf_coverage(source: str = Query("live", pattern="^(live|sample)$")):
+        return reply(iperf_evidence.coverage(database, settings, source), data_source=source)
+
+    @app.get("/api/v1/tasks/{task_id}/evidence")
+    def task_evidence(task_id: str):
+        data = iperf_evidence.evidence(database, task_id)
+        if not data:
+            raise HTTPException(404, "iperf3 task not found")
+        return reply(data, data_source=data["task"]["data_source"])
 
     @app.get("/api/v1/iperf-drill")
     def iperf_drill():

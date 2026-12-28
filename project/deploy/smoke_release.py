@@ -211,6 +211,8 @@ async def smoke(extracted: pathlib.Path) -> None:
                 "首页未返回 HTML。")
         for path, media_type in (("/static/style.css", "text/css"),
                                  ("/static/app.js", "javascript"),
+                                 ("/static/iperf-evidence.js", "javascript"),
+                                 ("/static/iperf-evidence.css", "text/css"),
                                  ("/static/accounting.css", "text/css"),
                                  ("/static/accounting.js", "javascript"),
                                  ("/static/remediation.js", "javascript"),
@@ -352,6 +354,15 @@ async def smoke(extracted: pathlib.Path) -> None:
                 and tasks[0]["data_source"] == "sample",
                 "构造 iperf3 历史任务未能从 API 读取。")
 
+        coverage = (await asgi_get(application, "/api/v1/iperf/coverage", {"source": "sample"})).json()["data"]
+        require((coverage["covered"], coverage["total"]) == (1, 2)
+                and not any(item["enabled"] for item in coverage["items"]), "测速方向覆盖或样例开关错误。")
+        evidence = (await asgi_get(application, "/api/v1/tasks/sample-iperf-1/evidence")).json()["data"]
+        reference, = evidence["observations"]
+        require(evidence["task"]["received_bytes"] == "2300000"
+                and (reference["role"], reference["in_bytes"], reference["out_bytes"]) == ("reference", "125", "250"),
+                "样例测速记录或独立接口复算不一致。")
+
         params = {
             "interface_id": "sample-router:1",
             "from": "2026-10-13T09:00:00Z",
@@ -412,6 +423,9 @@ async def smoke(extracted: pathlib.Path) -> None:
         require([(row["direction"], row["bytes"], row["data_source"]) for row in rows]
                 == [("in", "125", "sample"), ("out", "250", "sample")],
                 "流量 CSV 与预期的样例方向/数值/来源不一致。")
+        require(all(float(r["covered_s"]) == report["covered_s"] == 10
+                    and float(r["uncovered_s"]) == report["uncovered_s"] == 1
+                    and r["valid_intervals"] == "1" for r in rows), "流量 CSV 的覆盖秒数或区间数不一致。")
 
     print("解释器：", sys.version.split()[0],
           f"(isolated={sys.flags.isolated}, no_site={sys.flags.no_site})")
