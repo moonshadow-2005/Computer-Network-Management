@@ -100,9 +100,24 @@ def _check_times(fields, has_reference):
     require(21 not in fields or has_reference, "IPFIX 相对时间缺少设备启动时间")
 
 
-def _templates(version, body):
+@dataclass
+class _Template:
+    fields: dict[int, slice]
+    reverse: dict[int, slice]
+    width: int
+    layout: bytes
+    first: int
+    latest: int
+
+    def observe(self, exported):
+        require(exported >= self.first, "IPFIX 导出时间早于当前模板的生效时间")
+        self.latest = max(self.latest, exported)
+
+
+def _templates(version, body, exported):
     offset = 0
     while offset < len(body):
+        start = offset
         require(len(body) - offset >= 4)
         tid, count = struct.unpack_from("!HH", body, offset)
         offset += 4
@@ -139,7 +154,7 @@ def _templates(version, body):
             require(1 in reverse, "双向模板缺少反向字节增量")
             if reverse.keys() & TIME_FIELDS:
                 _check_times(reverse, 160 in fields)
-        yield tid, (fields, reverse, width)
+        yield tid, _Template(fields, reverse, width, body[start:offset], exported, exported)
 
 
 def _times(raw, fields, exported, uptime, init):
@@ -184,6 +199,26 @@ class Decoder:
     """One in-order, single-exporter import batch. Never reuse templates across batches."""
     def __init__(self):
         self.templates = {}
+        self.withdrawn = {}
+
+    def _update(self, key, template, exported):
+        # v9 replaces templates in order. For IPFIX the offline batch has no
+        # transport/session metadata from which to infer template expiration.
+        if key[0] == 10:
+            old = self.templates.get(key)
+            if old and template:
+                require(old.layout == template.layout, "IPFIX 同编号模板变更前须先撤回原模板")
+                old.observe(exported)  # A refresh preserves the initial definition time.
+                return
+            latest = old.latest if old else self.withdrawn.get(key, 0)
+            require(exported >= latest, "IPFIX 模板撤回或重新定义的时间顺序有误")
+        if template is None:
+            self.templates.pop(key, None)
+            self.withdrawn[key] = exported
+        else:
+            self.withdrawn.pop(key, None)
+            self.templates[key] = template
+        require(len(self.templates) + len(self.withdrawn) <= 1024, "模板数量超限")
 
     def packet(self, packet):
         require(2 <= len(packet) <= 65535)
@@ -209,19 +244,16 @@ class Decoder:
             body = packet[offset + 4:offset + length]
             offset += length
             if sid == (0 if version == 9 else 2):
-                for tid, template in _templates(version, body):
+                for tid, template in _templates(version, body, exported):
                     templates += 1
-                    key = (version, domain, tid)
-                    if template is None:
-                        self.templates.pop(key, None)
-                    else:
-                        self.templates[key] = template
-                        require(len(self.templates) <= 1024, "模板数量超限")
+                    self._update((version, domain, tid), template, exported)
                 continue
             require(sid >= 256, "当前仅支持普通模板与数据集，请先剔除选项集")
             template = self.templates.get((version, domain, sid))
             require(template is not None, "未找到同版本、同观察域的有效模板")
-            fields, reverse, width = template
+            if version == 10:
+                template.observe(exported)
+            fields, reverse, width = template.fields, template.reverse, template.width
             records, pad = divmod(len(body), width)
             require(records and (version == 10 or pad <= 3) and not any(body[records * width:]), "数据集截断或填充异常")
             for i in range(records):

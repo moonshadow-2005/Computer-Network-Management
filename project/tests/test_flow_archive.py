@@ -73,8 +73,8 @@ def test_bad_message_creates_no_archive(tmp_path, packet):
     assert not path.exists()
 
 
-def ipfix(sets, domain=4, sequence=10):
-    return struct.pack("!HHIII", 10, 16+len(sets), 1850000000, sequence, domain) + sets
+def ipfix(sets, domain=4, sequence=10, exported=1850000000):
+    return struct.pack("!HHIII", 10, 16+len(sets), exported, sequence, domain) + sets
 
 
 def test_templates_scoped_withdrawal_ipv6_and_uint64(tmp_path):
@@ -147,6 +147,49 @@ def ipfix_sets(fields, records, tid=300):
                      else struct.pack("!HHI", 0x8000 | field[0], *field[1:]) for field in fields)
     template = struct.pack("!4H", 2, 8 + len(specs), tid, len(fields)) + specs
     return template + struct.pack("!2H", tid, 4 + len(records)) + records
+
+
+def test_ipfix_template_lifetime_prevents_direction_reversal(tmp_path):
+    path = tmp_path / "ordered.sqlite"
+    sets = ipfix_sets(FORWARD, FORWARD_DATA)
+    split = struct.unpack_from("!H", sets, 2)[0]
+    template, data = sets[:split], sets[split:]
+    swapped = ipfix_sets([FORWARD[1], FORWARD[0], *FORWARD[2:]], FORWARD_DATA)[:split]
+    withdraw = struct.pack("!4H", 2, 8, 300, 0)
+    now = 1791882012
+    original = ipfix(template, exported=now)
+    changed = ipfix(swapped, exported=now + 2)
+    earlier = ipfix(data, exported=now + 1)
+    later = ipfix(data, exported=now + 3)
+    retired = ipfix(withdraw, exported=now + 2)
+
+    # An identical refresh must not shorten the original validity interval.
+    write(path, original, ipfix(template, exported=now + 2), ipfix(data, sequence=9, exported=now + 1))
+    previous = read(path)
+    assert previous["items"] == [dict(src="S1", dst="S2", bytes="125000", samples=1)]
+    for invalid in [(changed, earlier), (original, changed, later),
+                    (original, retired, changed, earlier), (original, later, retired),
+                    (original, retired, original, later)]:
+        with pytest.raises(ValueError, match="模板"):
+            write(path, V5, *invalid)
+        assert read(path) == previous
+
+    # Withdrawal permits explicit reuse, scoped to just this domain.
+    write(path, original, ipfix(template, domain=8, exported=now), retired,
+          changed, later, ipfix(data, domain=8, exported=now + 3))
+    totals = {(r["src"], r["dst"]): r["bytes"] for r in read(path)["items"]}
+    assert totals == {("S1", "S2"): "250000", ("S2", "S1"): "125000"}
+
+
+def test_netflow_v9_can_replace_same_template_id_without_withdrawal():
+    decoder = Decoder()
+    first, = decoder.packet(V9)
+    # 20-byte header, 4-byte FlowSet header, 4-byte template header.
+    changed = bytearray(V9[:28] + V9[32:36] + V9[28:32] + V9[36:])
+    struct.pack_into("!I", changed, 12, 101)
+    second, = decoder.packet(bytes(changed))
+    assert (second.src, second.dst) == (first.dst, first.src)
+    assert first.octets == second.octets == 75_000
 
 
 def test_biflow_directional_totals_retransmission_and_wire_sequence(tmp_path):
