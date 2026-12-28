@@ -149,6 +149,24 @@ def _interval(db, row, source):
     return dict(item, **deltas)
 
 
+def _adjacent(db, interface_id, source, edge, before):
+    """Only the immediate adjoining interval can be a local reference."""
+    if before:
+        row = db.execute("""SELECT * FROM metric_samples WHERE interface_id=? AND sampled_at=?
+                            ORDER BY metric_id DESC LIMIT 1""", (interface_id, edge["start"])).fetchone()
+    else:
+        row = db.execute("""SELECT * FROM metric_samples WHERE interface_id=? AND sampled_at>?
+                            ORDER BY sampled_at,metric_id LIMIT 1""", (interface_id, edge["end"])).fetchone()
+    if not row:
+        return None
+    adjacent = _interval(db, row, source)
+    left, right = (adjacent, edge) if before else (edge, adjacent)
+    if (adjacent["reason"] or left["end"] != right["start"]
+            or left["source_sample_ids"][1] != right["source_sample_ids"][0]):
+        return None
+    return adjacent
+
+
 def _observation(db, interface_id, role, task):
     start, end = task["started_at"], task["finished_at"]
     try:
@@ -167,7 +185,7 @@ def _observation(db, interface_id, role, task):
         if following and following["interval_start"] and following["interval_start"] < end:
             rows.append(following)
     obs = dict(interface_id=interface_id, role=role, intervals=[], reason=None,
-               in_bytes=None, out_bytes=None, start=None, end=None)
+               in_bytes=None, out_bytes=None, start=None, end=None, before=None, after=None)
     if len(rows) > 64:
         return dict(obs, reason="too_many_intervals")
     if not rows:
@@ -185,6 +203,8 @@ def _observation(db, interface_id, role, task):
         if left["source_sample_ids"][1] != right["source_sample_ids"][0]:
             return dict(obs, reason="counter_mismatch")
     return dict(obs, start=parts[0]["start"], end=parts[-1]["end"],
+                before=_adjacent(db, interface_id, task["data_source"], parts[0], True),
+                after=_adjacent(db, interface_id, task["data_source"], parts[-1], False),
                 in_bytes=str(sum(int(p["in_bytes"]) for p in parts)),
                 out_bytes=str(sum(int(p["out_bytes"]) for p in parts)))
 

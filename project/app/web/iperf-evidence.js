@@ -102,6 +102,25 @@
     }
     return box;
   }
+  function comparisons(rows) {
+    if(!rows.some(o=>o.before || o.after)) return null;
+    const wrap=el('details');
+    wrap.append(el('summary','对照测速前后的接口速率'),
+      note('发送端看出方向，接收端看入方向。每列按各自采样时长计算。缺少连续有效的相邻读数时留空。背景流量也会变化，不能将差值直接归给测速。'));
+    const readings=rows.filter(o=>!o.reason && o.role!=='reference').map(o=>{
+      const outgoing=o.role==='client';
+      function rate(interval) {
+        if(!interval) return '—';
+        const duration=(Date.parse(interval.end)-Date.parse(interval.start))/1000;
+        const n=outgoing?interval.out_bytes:interval.in_bytes;
+        return formatRate(Number(BigInt(n)*8n)/duration)+' · '+duration+' 秒';
+      }
+      return [o.interface_id,outgoing?'出':'入',rate(o.before),rate(o),rate(o.after)];
+    });
+    if(!readings.length) return null;
+    wrap.append(table(['接口','方向','前一区间','任务所在区间','后一区间'],readings));
+    return wrap;
+  }
   function render(data) {
     const {task:t,observations}=data;
     const actions=div('an-tools');
@@ -127,6 +146,8 @@
     });
     const chart=timeline(t,rows);
     if(chart) detail.append(chart);
+    const comparison=comparisons(rows);
+    if(comparison) detail.append(comparison);
     detail.append(table(['接口','入方向','出方向','核对结果','观测点','区间（北京）','指标编号'],
       rows.map(o=>[o.interface_id,bytes(o.in_bytes),bytes(o.out_bytes),o.reason?why(o.reason):'差分一致',
         roles[o.role],span(o.start,o.end),o.intervals.map(p=>'#'+p.metric_id).join('、')||'—'])));

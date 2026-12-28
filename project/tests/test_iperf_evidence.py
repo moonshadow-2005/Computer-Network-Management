@@ -136,6 +136,17 @@ def test_exact_touch_is_excluded_but_straddling_intervals_are_kept_whole(db):
     assert (obs["start"], obs["end"]) == (at(10), at(15))
     assert [i["source_sample_ids"] for i in obs["intervals"]] == [[2, 3], [3, 4]]
     assert (obs["in_bytes"], obs["out_bytes"]) == ("0", str(big+20))
+    assert obs["before"]["out_bytes"] == "5" and obs["after"]["out_bytes"] == "55"
+    assert obs["before"]["end"] == obs["start"] and obs["after"]["start"] == obs["end"]
+
+
+def test_never_skip_over_broken_intervals_to_find_comparisons(db):
+    for second, total in [(1, 1), (3, 2), (7, 0), (14, 0), (18, 10), (20, 12)]:
+        record_counter(db, "r-0-1:3", total, total, at(second), second)
+    with db.connect() as conn:
+        conn.execute("UPDATE metric_samples SET interval_start=? WHERE sampled_at=?", (at(15), at(18)))
+    obs = client_observation(db)
+    assert obs["out_bytes"] == "0" and obs["before"] is None and obs["after"] is None
 
 
 @pytest.mark.parametrize("sql", [
