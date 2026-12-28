@@ -96,7 +96,7 @@
     for (const n of graph.nodes) if (!pos.has(n.node_id)) {
       pos.set(n.node_id,[width/2,height+30]); height+=65;
     }
-    const art = svg('svg',{viewBox:'0 0 '+width+' '+height,role:'group','aria-label':isRate()?'选择接口或连接':'选择时延监测对象'});
+    const art = svg('svg',{viewBox:'0 0 '+width+' '+height,role:'group','aria-label':picker?.label || (isRate()?'选择接口或连接':'选择时延监测对象')});
     const buses=new Map(),labels=svg('g',{'pointer-events':'none'});
     for (const [i,bus] of graph.buses.entries()) {
       const main=bus.label==='192.168.0.0/24', third=bus.label==='192.168.3.0/29';
@@ -144,7 +144,7 @@
       const [x,y]=pos.get(node.node_id),enabled=picker ? picker.node(node) : isRate()?portsFor(node).length:pingIds(node).length;
       const g=svg('g',{class:'pm-node','data-node-id':node.node_id,transform:'translate('+x+' '+y+')'});
       const address=picker?.address?.(node)||node.address;
-      interactive(g,node.label+' · '+address+(enabled?'':' · 不可选'),!!enabled,()=>picker ? picker.selectNode(node) : onNode(node));
+      interactive(g,node.label+' · '+address+(enabled?'':' · '+(picker?.reason?.(node)||'不可选')),!!enabled,()=>picker ? picker.selectNode(node) : onNode(node));
       const w=mobile?78:104;
       g.append(svg('rect',{x:-w/2,y:-21,width:w,height:42,rx:10}),
         svg('text',{x:0,y:-3,class:'pm-name'},node.label),
@@ -239,6 +239,8 @@
   const testHost = n => n.test_roles?.find(id=>has(client,id) && has(server,id));
   const allowed = (select,id) => !!id && Array.from(select.options).some(o=>o.value===id && !o.disabled);
   const testPicker = {
+    label:'选择测速发送端和接收端',
+    reason:n=>testHost(n)?'未获测速授权':'未配置测速主机',
     node:n=>allowed(next,testHost(n)),
     address:n=>devices.find(d=>d.device_id===testHost(n))?.address,
     selectNode(n) {
@@ -282,7 +284,8 @@
     };
     panel.append(slot(client,'发送端'),swap,slot(server,'接收端'));
     const blocked=graph.nodes.filter(n=>testHost(n)&&!allowed(client,testHost(n))).map(n=>n.label);
-    if(blocked.length)panel.append(el('span',blocked.join('、')+' 未配置测速权限','pm-caption'));
+    if(blocked.length)panel.append(el('span',blocked.join('、')+' 未获测速授权','pm-caption'));
+    if(graph.nodes.some(n=>!testHost(n)))panel.append(el('span','其余灰色节点未配置测速主机。','pm-caption'));
     if(focus)Array.from(panel.querySelectorAll('button')).find(b=>b.dataset.slot===focus)?.focus({preventScroll:true});
   }
   function update() {
@@ -314,7 +317,10 @@
     if(root.hidden)return;
     if(test) {
       title.textContent='选择测速方向';
-      subtitle.textContent='点选测试主机或交换方向，点击开始测试后才会传输';
+      const hosts=graph.nodes.filter(testPicker.node).map(n=>n.label);
+      subtitle.textContent=hosts.length===2
+        ? '仅 '+hosts.join(' 和 ')+' 获准测速，可交换方向。灰色节点不可选。'
+        : hosts.length<2?'可用测速主机不足两台。':'点选已授权的测速主机，点击开始测试后才会传输。';
       draw(board,graph,testPicker);
       list.parentElement.hidden=true;
       testInfo();
@@ -422,6 +428,7 @@
       };
       const optionsFor=e=>e.endpoints.map(p=>p.interface_id).filter(id=>keys.has(id));
       const picker={
+        label:byPort?'选择计费接口':peer?'选择计费网元对':'选择计费设备',
         node:n=>choices(n).length,
         address:n=>route?devices.find(d=>d.device_id===choices(n)[0])?.address:null,
         edge:e=>byPort && optionsFor(e).length,
