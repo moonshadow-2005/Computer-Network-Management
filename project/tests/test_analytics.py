@@ -141,6 +141,56 @@ def test_history_keeps_sample_means_and_includes_exactly_sixty_seconds(db):
     assert now["util_count"] == 1
 
 
+def _add_intervals(db, *intervals, interface="sample-router:1"):
+    with db.connect() as c:
+        c.executemany("""INSERT INTO metric_samples(interface_id,interval_start,sampled_at,valid,
+            in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,source_sample_ids,data_source)
+            VALUES (?,?,?,?,'50','80',40,64,'[]','sample')""",
+            [(interface, f"2026-10-13T09:00:{a:02}Z", f"2026-10-13T09:00:{b:02}Z", valid)
+             for a, b, valid in intervals])
+
+
+@pytest.mark.parametrize("a,b", [(0, 10), (3, 5), (8, 12)])
+def test_overlap_hidden_by_a_gap_fails_in_either_period(db, a, b):
+    # The demo spans (0,10]. (8,12] ends in a different bucket.
+    _add_intervals(db, (a, b, 1))
+    analysis = Analysis(db)
+    middle, finish = "2026-10-13T09:00:20Z", "2026-10-13T09:00:40Z"
+    for start, end in ((START, middle), (middle, finish)):
+        with pytest.raises(TimeoutError, match="重叠"):
+            analysis.read(start, end, "sample", 2)
+
+
+def test_adjacent_periods_exclude_straddling_and_invalid_rows(db):
+    _add_intervals(db, (7, 12, 1), (10, 20, 1), (11, 14, 0))
+    rate, = Analysis(db).read(END, "2026-10-13T09:00:20Z", "sample", 2)["rates"]
+    assert rate["previous"]["covered"] == rate["now"]["covered"] == 10
+    assert rate["previous"]["inbound"] == "125" and rate["now"]["inbound"] == "50"
+    assert (rate["now"]["good"], rate["now"]["n"]) == (1, 3)
+
+
+def test_simultaneous_samples_on_distinct_interfaces_are_independent(db):
+    with db.connect() as c:
+        c.execute("""INSERT INTO interfaces(interface_id,device_id,if_index,query_status,data_source)
+            VALUES ('sample-router:2','sample-router',2,'ok','sample')""")
+    _add_intervals(db, (0, 10, 1), interface="sample-router:2")
+    rates = Analysis(db).read(START, END, "sample", 2)["rates"]
+    assert [(r["now"]["covered"], r["now"]["inbound"]) for r in rates] == [(10, "125"), (10, "50")]
+
+
+def test_overlap_blocks_history_replay_with_503(db):
+    _add_intervals(db, (0, 10, 1))
+    app = create_app(Settings(db_path=db.path))
+
+    async def run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+            response = await api.get("/api/v1/analysis", params={
+                "from": START, "to": END, "source": "sample", "replay": True})
+            assert response.status_code == 503 and "重叠" in response.text
+
+    asyncio.run(run())
+
+
 def test_anomalies_are_observations_only():
     points = [dict(n=1,good=int(x is not None),slot=i,rtt=x) for i,x in
               enumerate([1]*8+[8,10,20,None,40,1,1])]

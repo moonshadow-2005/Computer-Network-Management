@@ -35,6 +35,40 @@ class ByteSum:
         return str(self.total)
 
 
+class _Coverage:
+    """Share occupied seconds across buckets of one interface, in any SQL order."""
+    def __init__(self, prior, occupied):
+        self.prior = prior
+        self.occupied = occupied
+        self.seconds = 0
+
+    def step(self, begin, end):
+        a, b = begin - self.prior, end - self.prior
+        if (self.seconds is None or not 0 <= a < b <= len(self.occupied)
+                or self.occupied.find(1, a, b) >= 0):
+            self.seconds = None
+            return
+        self.occupied[a:b] = b"\x01" * (b - a)
+        self.seconds += b - a
+
+    def finalize(self):
+        return self.seconds
+
+
+def _coverage_factory(params):
+    prior = epoch(params["prior"])
+    occupied = None
+
+    def bucket():
+        nonlocal occupied
+        if occupied is None:
+            # Only for interfaces with valid samples. Both periods span at most 62 days.
+            occupied = bytearray(2 * (params["origin"] - prior))
+        return _Coverage(prior, occupied)
+
+    return bucket
+
+
 # One row per bucket. Previous window is one aggregate per target.
 _BUCKET = """CASE WHEN sampled_at < :start THEN -1 ELSE
     (cast(strftime('%s',sampled_at) as integer)-:origin)/:step END AS slot"""
@@ -61,7 +95,8 @@ _RATES = f"""SELECT {_RATE_BUCKET}, count(*) n, sum(ok) good, max(sampled_at) la
     count(CASE WHEN ok THEN coalesce(in_util_pct,out_util_pct) END) util_count,
     avg(CASE WHEN ok THEN in_rate_bps END) rx, avg(CASE WHEN ok THEN out_rate_bps END) tx,
     avg(CASE WHEN ok THEN max(coalesce(in_util_pct,out_util_pct),coalesce(out_util_pct,in_util_pct)) END) util,
-    sum(CASE WHEN ok THEN cast(strftime('%s',sampled_at) as integer)-cast(strftime('%s',interval_start) as integer) END) covered,
+    coverage(cast(strftime('%s',interval_start) as integer),
+             cast(strftime('%s',sampled_at) as integer)) FILTER (WHERE ok) covered,
     byte_sum(in_delta_bytes) FILTER (WHERE ok) inbound,
     byte_sum(out_delta_bytes) FILTER (WHERE ok) outbound
   FROM (SELECT sampled_at,interval_start,in_delta_bytes,out_delta_bytes,in_rate_bps,out_rate_bps,
@@ -131,7 +166,11 @@ def deviations(points, ping):
 
 def _series(db, params, obj, ping):
     args = {**params, "id": obj["id"], "max_gap": MAX_GAP_S, "max_float": float_info.max}
+    if not ping:
+        db.create_aggregate("coverage", 2, _coverage_factory(params))
     rows = [dict(r) for r in db.execute(_PING if ping else _RATES, args)]
+    if not ping and any(r["good"] and r["covered"] is None for r in rows):
+        raise TimeoutError("计数区间重叠或时间异常，请先核对接口原始样本。")
     old = rows[:1] if rows and rows[0]["slot"] == -1 else []
     rows = rows[len(old):]
     by_slot = {r["slot"]: r for r in rows}
