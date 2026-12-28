@@ -1,0 +1,184 @@
+"""Exercise the real worker and accounting path with two offline iperf3 reports."""
+import json
+import subprocess
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from app.core.config import Settings
+from app.core.db import Database
+from app.modules.iperf_tasks import IperfTaskManager, TaskUnavailable
+from app.modules.perf_accounting import pair_traffic_report
+
+
+@pytest.fixture
+def manager(tmp_path):
+    db = Database(tmp_path / "tasks.sqlite3")
+    db.initialize()
+    return IperfTaskManager(db, Settings(enable_live=True, enable_iperf3=True))
+
+
+@pytest.fixture
+def reports():
+    # iperf3 3.1.3 can report different sender/receiver totals, omit
+    # retransmits and choose R1's egress address instead of its SSH address.
+    def report(local, local_port, remote, remote_port):
+        return {
+            "start": {
+                "connected": [{"local_host": local, "local_port": local_port,
+                               "remote_host": remote, "remote_port": remote_port}],
+                "test_start": {"protocol": "TCP", "num_streams": 1, "duration": 2, "reverse": 0,
+                               "blksize": 4096},
+            },
+            "end": {
+                "sum_sent": {"bytes": 2621440, "bits_per_second": 10485760.0},
+                "sum_received": {"bytes": 2486216, "bits_per_second": 9944864.0},
+            },
+        }
+    return (report("192.168.0.1", 40123, "192.168.2.1", 52042),
+            report("::ffff:192.168.2.1", 52042, "::ffff:192.168.0.1", 40123))
+
+
+class Process:
+    def __init__(self, report, code=0):
+        self.report, self.code = report, code
+        self.returncode = None
+
+    def communicate(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = self.code
+        stdout = self.report if isinstance(self.report, str) else json.dumps(self.report)
+        return stdout, "sensitive SSH diagnostics"
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -15
+
+
+@pytest.fixture
+def run_task(manager, monkeypatch):
+    workers = []
+    monkeypatch.setattr(threading.Thread, "start", lambda worker: workers.append(worker))
+    monkeypatch.setattr("app.modules.iperf_tasks.secrets.randbelow", lambda _: 42)
+    monkeypatch.setattr(manager, "_wait_for_server_ready", lambda *_: None)
+
+    def run(client, server):
+        start = Mock(side_effect=[server, client])
+        monkeypatch.setattr(subprocess, "Popen", start)
+        task = manager.create("host-1", "host-2")
+        workers.pop().run()
+        assert not manager._active and not manager._endpoints
+        return manager.get(task["task_id"])
+
+    return run
+
+
+def counted(manager):
+    return pair_traffic_report(manager.database, "2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z")["items"]
+
+
+def test_ordinary_task_records_both_reports_and_counts_only_received_bytes(manager, reports, run_task):
+    client, server = reports
+    server["end"]["sum_received"]["bits_per_second"] = 9933000  # independent clocks
+    task = run_task(Process(client), Process(server))
+    assert task["task_state"] == "succeeded"
+    assert task["params"]["block_bytes"] == 4096
+    result = task["result"]
+    assert result["server_bytes"] == result["received_bytes"] == 2486216
+    assert result["sent_bytes"] == 2621440 and result["retransmits"] is None
+    assert result["received_bps"] == 9944864.0
+    assert counted(manager)[0]["received_bytes"] == "2486216"
+
+
+@pytest.mark.parametrize("side,path,value", [
+    (0, "end", {}),
+    (0, "end.sum_sent.bits_per_second", float("inf")),
+    (0, "end.sum_sent.bytes", 5),
+    (0, "end.sum_sent.bytes", 2**64),
+    (0, "end.sum_sent.retransmits", -1),
+    (0, "end.sum_received.bits_per_second", float("nan")),
+    (0, "end.sum_received.bytes", True),
+    (0, "start.test_start.reverse", 1),
+    (0, "start.test_start.protocol", "UDP"),
+    (0, "start.test_start.duration", 5),
+    (0, "start.test_start.num_streams", True),
+    (1, "start.test_start.blksize", 131072),
+    (1, "error", "truncated transfer"),
+    (1, "start.connected", []),
+    (1, "end.sum_received.bytes", 2486215),
+])
+def test_inconsistent_reports_never_count_as_transfers(manager, reports, run_task, side, path, value):
+    obj = reports[side]
+    *keys, field = path.split(".")
+    for key in keys:
+        obj = obj[key]
+    obj[field] = value
+    task = run_task(*map(Process, reports))
+    assert task["task_state"] == "failed" and task["result"] is None
+    assert task["finished_at"] and task["error"]["code"] == "IPERF_FAILED"
+    assert counted(manager) == []
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_failed_ssh_exit_cannot_be_overridden_by_valid_json(reports, run_task, side):
+    procs = list(map(Process, reports))
+    procs[side].code = 255
+    task = run_task(*procs)
+    assert task["task_state"] == "failed"
+    assert "sensitive SSH diagnostics" not in task["error"]["message"]
+    assert all(proc.poll() is not None for proc in procs)
+
+
+def test_cancel_after_readiness_does_not_launch_client(manager, reports, run_task, monkeypatch):
+    monkeypatch.setattr(manager, "_wait_for_server_ready", lambda proc, cancel: cancel.set())
+    client, server = map(Process, reports)
+    task = run_task(client, server)
+    assert task["task_state"] == "cancelled"
+    assert server.poll() == -15 and client.poll() is None
+
+
+def test_cancel_during_receiver_wait_reaps_server(manager, reports, run_task):
+    client, server = map(Process, reports)
+    def wait(timeout):
+        if server.poll() is None:
+            next(iter(manager._active.values())).set()
+            raise subprocess.TimeoutExpired("ssh", timeout)
+        return "", ""
+    server.communicate = wait
+    task = run_task(client, server)
+    assert task["task_state"] == "cancelled" and task["result"] is None
+    assert server.poll() == -15 and client.poll() == 0
+
+
+def test_receiver_timeout_reaps_server_and_never_counts_client_result(manager, reports, run_task, monkeypatch):
+    client, server = map(Process, reports)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 0, 0, 6]
+    monkeypatch.setattr("app.modules.iperf_tasks.time", clock)
+
+    def wait(timeout):
+        if server.poll() is None:
+            raise subprocess.TimeoutExpired("ssh", timeout)
+        return "", ""
+
+    server.communicate = wait
+    task = run_task(client, server)
+    assert task["task_state"] == "failed"
+    assert "server timed out" in task["error"]["message"]
+    assert server.poll() == -15 and client.poll() == 0
+    assert counted(manager) == []
+
+
+def test_worker_start_failure_is_terminal(manager, monkeypatch):
+    def fail(_worker):
+        raise RuntimeError("cannot start thread")
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    with pytest.raises(TaskUnavailable):
+        manager.create("host-1", "host-2")
+    row = manager.database.row("SELECT * FROM tasks")
+    assert row["task_state"] == "failed" and row["finished_at"]
+    assert not row["started_at"] and not row["result"]
+    assert not manager._active and not manager._endpoints

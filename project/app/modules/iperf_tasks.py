@@ -17,6 +17,10 @@ from uuid import uuid4
 from app.core.config import Settings
 from app.core.network_inventory import NODES
 from app.core.db import Database, decode, encode, utc_now
+from app.modules.perf_accounting import UINT64_MAX
+
+# The 3.1.3 default 128 KiB TCP writes allow large initial bursts in short tests.
+TCP_BLOCK_BYTES = 4096
 
 
 class TaskConflict(Exception):
@@ -61,7 +65,8 @@ class IperfTaskManager:
         client = self._device(client_device_id)
         server = self._device(server_device_id)
         task_id = str(uuid4())
-        parameters = {"duration_s": duration_s, "target_bps": target_bps, "protocol": "tcp"}
+        parameters = {"duration_s": duration_s, "target_bps": target_bps,
+                      "protocol": "tcp", "block_bytes": TCP_BLOCK_BYTES}
         with self._lock:
             if client_device_id in self._endpoints or server_device_id in self._endpoints:
                 raise TaskConflict("an iperf3 endpoint is already in use")
@@ -80,7 +85,13 @@ class IperfTaskManager:
                     target=self._worker, args=(task_id, client, server, parameters, cancellation),
                     name=f"iperf3-{task_id[:8]}", daemon=True,
                 )
-                worker.start()
+                try:
+                    worker.start()
+                except RuntimeError as exc:
+                    self._state(task_id, "failed", error={
+                        "code": "IPERF_FAILED", "message": "测速线程启动失败，未执行传输。",
+                    })
+                    raise TaskUnavailable("iperf3 worker could not start") from exc
             except BaseException:
                 self._active.pop(task_id, None)
                 self._endpoints.difference_update((client_device_id, server_device_id))
@@ -207,7 +218,39 @@ class IperfTaskManager:
     @staticmethod
     def client_command(server: dict, params: dict, port: int) -> str:
         return (f"iperf3 -c {server['address']} -J -t {params['duration_s']} "
-                f"-b {params['target_bps']} -p {port}")
+                f"-b {params['target_bps']} -l {TCP_BLOCK_BYTES} -p {port}")
+
+    @staticmethod
+    def _read_report(proc: subprocess.Popen, role: str, duration_s: int,
+                     timeout_s: float, cancellation: threading.Event) -> dict:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if cancellation.is_set():
+                raise TaskCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"iperf3 {role} timed out")
+            try:
+                stdout, _ = proc.communicate(timeout=min(0.2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if cancellation.is_set():
+            raise TaskCancelled()
+        if proc.returncode != 0:
+            # SSH diagnostics can contain private key paths. Never persist them.
+            raise RuntimeError(f"iperf3 {role} exited with status {proc.returncode}")
+        try:
+            report = json.loads(stdout)
+            test = report["start"]["test_start"]
+            if (report.get("error") or test["protocol"] != "TCP" or test["reverse"] != 0
+                    or type(test["num_streams"]) is not int or test["num_streams"] != 1
+                    or test["blksize"] != TCP_BLOCK_BYTES
+                    or type(test["duration"]) is not int or test["duration"] != duration_s):
+                raise ValueError
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid iperf3 {role} report or test parameters") from exc
+        return report
 
     def _execute(self, client: dict, server: dict, params: dict,
                  cancellation: threading.Event, *, exercise_port: int | None = None) -> dict:
@@ -217,46 +260,34 @@ class IperfTaskManager:
         server_command = self._server_command(port)
         client_command = self.client_command(server, params, port)
         server_proc = subprocess.Popen(self._ssh(server["address"], server_command),
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         client_proc = None
         try:
             self._wait_for_server_ready(server_proc, cancellation)
+            if cancellation.is_set():
+                raise TaskCancelled()
             client_proc = subprocess.Popen(self._ssh(client["address"], client_command),
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            deadline = time.monotonic() + params["duration_s"] + 18
-            while True:
-                if cancellation.is_set():
-                    raise TaskCancelled()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("iperf3 client timed out")
-                try:
-                    stdout, stderr = client_proc.communicate(timeout=0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            if client_proc.returncode != 0:
-                raise RuntimeError("iperf3 client exited unsuccessfully: " + stderr.strip()[:140])
-            parsed = json.loads(stdout)
-            if not isinstance(parsed, dict) or parsed.get("error"):
-                raise RuntimeError("iperf3 reported a client error")
-            end = parsed.get("end", {})
-            verified = {}
-            if exercise_port is not None:
-                output, _ = server_proc.communicate(timeout=5)
-                if server_proc.returncode != 0:
-                    raise RuntimeError("test server did not exit cleanly")
-                verified = self.verify_receiver(parsed, json.loads(output), client, server, port)
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            duration = params["duration_s"]
+            parsed = self._read_report(client_proc, "client", duration, duration + 18, cancellation)
+            receiver = self._read_report(server_proc, "server", duration, 5, cancellation)
+            verified = self.verify_receiver(parsed, receiver, client, server, port)
+            sent, received = parsed["end"]["sum_sent"], parsed["end"]["sum_received"]
+            rate = sent.get("bits_per_second")
+            retransmits = sent.get("retransmits")
+            if type(rate) not in (int, float) or not 0 < rate <= UINT64_MAX:
+                raise ValueError("invalid iperf3 sender rate")
+            if retransmits is not None and (type(retransmits) is not int or not 0 <= retransmits <= UINT64_MAX):
+                raise ValueError("invalid iperf3 retransmission count")
             return {
                 **verified,
                 "client_device_id": client["device_id"],
                 "server_device_id": server["device_id"],
                 "duration_s": params["duration_s"], "target_bps": params["target_bps"],
-                "sent_bytes": end.get("sum_sent", {}).get("bytes"),
-                "received_bytes": end.get("sum_received", {}).get("bytes"),
-                "sent_bps": end.get("sum_sent", {}).get("bits_per_second"),
-                "received_bps": end.get("sum_received", {}).get("bits_per_second"),
-                "retransmits": end.get("sum_sent", {}).get("retransmits"),
-                "note": "短时限速测试结果；不代表链路最大容量。",
+                "sent_bytes": sent["bytes"], "received_bytes": received["bytes"],
+                "sent_bps": rate, "received_bps": received["bits_per_second"],
+                "retransmits": retransmits,
+                "note": "短时测试的实测速率可能高于目标值，不能据此推断链路最大容量。",
             }
         finally:
             for proc in (client_proc, server_proc):
@@ -272,8 +303,8 @@ class IperfTaskManager:
 
     @staticmethod
     def verify_receiver(report, receiver, client, server, port):
-        if not isinstance(receiver, dict) or receiver.get("error"):
-            raise ValueError("invalid receiver report")
+        if any(not isinstance(item, dict) or item.get("error") for item in (report, receiver)):
+            raise ValueError("invalid transfer report")
         try:
             peer, = receiver["start"]["connected"]
             remote, = report["start"]["connected"]
@@ -293,13 +324,15 @@ class IperfTaskManager:
             source = host(remote["local_host"])
             # iperf 3.1 can queue more bytes than the receiver counted by the
             # test deadline. Compare the two reports of received bytes.
-            if (source not in allowed or host(peer["remote_host"]) != source
+            ports = (peer["remote_port"], peer["local_port"], remote["local_port"], remote["remote_port"])
+            if (any(type(p) is not int or not 1 <= p <= 65535 for p in ports)
+                    or source not in allowed or host(peer["remote_host"]) != source
                     or host(peer["local_host"]) != server["address"]
                     or peer["local_port"] != port or host(remote["remote_host"]) != server["address"]
                     or remote["remote_port"] != port or peer["remote_port"] != remote["local_port"]
-                    or any(type(x) is not int or x <= 0 for x in (sent, received, measured))
+                    or any(type(x) is not int or not 0 < x <= UINT64_MAX for x in (sent, received, measured))
                     or not sent >= received == measured or type(bps) not in (int, float)
-                    or not 0 < bps < float("inf")):
+                    or not 0 < bps <= UINT64_MAX):
                 raise ValueError("transfer not verified")
             return {"server_bytes": measured}
         except (AttributeError, TypeError, KeyError) as exc:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -543,10 +544,20 @@ def test_iperf_execute_waits_for_remote_server_ready(database, monkeypatch):
         def select(self, _timeout):
             return [(None, 1)]
 
-    result_json = '{"end":{"sum_sent":{"bytes":100,"bits_per_second":800},' \
-                  '"sum_received":{"bytes":90,"bits_per_second":720}}}'
-    server_process = FakeProcess(stdout_text="NMS_IPERF_READY\n")
-    client_process = FakeProcess(communicate_text=result_json)
+    def report(local, local_port, remote, remote_port):
+        return json.dumps({
+            "start": {
+                "connected": [{"local_host": local, "local_port": local_port,
+                               "remote_host": remote, "remote_port": remote_port}],
+                "test_start": {"duration": 2, "protocol": "TCP", "num_streams": 1, "reverse": 0,
+                               "blksize": 4096},
+            },
+            "end": {"sum_sent": {"bytes": 100, "bits_per_second": 400},
+                    "sum_received": {"bytes": 90, "bits_per_second": 360}},
+        })
+    server_process = FakeProcess(stdout_text="NMS_IPERF_READY\n",
+                                 communicate_text=report("192.0.2.12", 52000, "192.0.2.11", 40123))
+    client_process = FakeProcess(communicate_text=report("192.0.2.11", 40123, "192.0.2.12", 52000))
     popen_calls = []
 
     def fake_popen(command, **_kwargs):
@@ -566,9 +577,9 @@ def test_iperf_execute_waits_for_remote_server_ready(database, monkeypatch):
     assert "NMS_IPERF_READY" in server_command and "/proc/net/tcp" in server_command
     assert "/proc/net/tcp6" in server_command and "trap cleanup_server EXIT" in server_command
     assert "timeout 15s iperf3 -s -1 -J -p 52000" in server_command
-    assert popen_calls[1][-1].endswith("iperf3 -c 192.0.2.12 -J -t 2 -b 1000000 -p 52000")
-    assert result["received_bytes"] == 90 and result["received_bps"] == 720
-    assert server_process.terminated
+    assert popen_calls[1][-1].endswith("iperf3 -c 192.0.2.12 -J -t 2 -b 1000000 -l 4096 -p 52000")
+    assert result["received_bytes"] == result["server_bytes"] == 90 and result["received_bps"] == 360
+    assert server_process.returncode == 0 and not server_process.terminated
 
 
 def test_iperf_server_readiness_timeout_cleans_up_without_starting_client(database, monkeypatch):
