@@ -70,7 +70,10 @@
   }
   async function read(path,query){
     const r=await fetch('/api/v1/'+path+(query?'?'+new URLSearchParams(query):''),{cache:'no-store'});
-    if(r.status===503)throw Error('历史分析正忙或超时，请稍后再试或缩短时段。');
+    if(r.status===503){
+      const result=await r.json().catch(()=>null);
+      throw Error(result?.error?.message||'历史分析正忙或超时，请稍后再试或缩短时段。');
+    }
     if(!r.ok)throw Error(r.status===422?'请核对起止时间，最长 31 天。':'数据暂不可用，请刷新重试。');
     return (await r.json()).data;
   }
