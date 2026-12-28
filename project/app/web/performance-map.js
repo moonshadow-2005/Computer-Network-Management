@@ -18,6 +18,9 @@
     return n;
   }
   const has = (select, id) => id && Array.from(select.options).some(o => o.value === id);
+  const client=byId('iperf-client'), server=byId('iperf-server');
+  const isTest=()=>!!client && mode===client;
+  let next=client, inventoryGraph, observationGraph;
   const latest = new Map();
   const small = matchMedia('(max-width:640px)');
   let graph, ports, devices, panel, title, subtitle, board, list, mode, selectedLink;
@@ -46,7 +49,7 @@
       panel.scrollIntoView({block:'start'});
   }
   const pingIds = node => node.member_ids.filter(id => has(ping,id));
-  const portsFor = node => ports.filter(p => node.member_ids.includes(p.device_id));
+  const portsFor = node => (ports||[]).filter(p => node.member_ids.includes(p.device_id));
   const ends = edge => edge.endpoints.filter(p => has(speed,p.interface_id));
   function onNode(node) {
     if (!isRate()) {
@@ -80,7 +83,7 @@
 
   // The course has three subnet groups. Geometry is fixed for readability;
   // only the server's observed or inventoried relationships produce lines.
-  function draw() {
+  function draw(board, graph, picker) {
     const mobile = small.matches, demo = graph.sample;
     const pos = new Map(Object.entries(demo ?
       {'sample-router':[170,48],'sample-host-1':[77,155],'sample-host-2':[263,155]} : mobile ?
@@ -122,12 +125,12 @@
         if (!end) continue;
         path='M'+x+' '+y+'L'+end.join(' ');
       }
-      const available=isRate()?ends(edge).length:graph.nodes.some(n=>[edge.source,edge.target].includes(n.node_id)&&pingIds(n).length);
+      const available=picker ? picker.edge?.(edge) : isRate()?ends(edge).length:graph.nodes.some(n=>[edge.source,edge.target].includes(n.node_id)&&pingIds(n).length);
       const g=svg('g',{class:'pm-edge','data-edge-id':edge.edge_id});
       const caption=edge.source+' — '+(bus?edge.network:edge.target+' · '+edge.network);
-      interactive(g,caption+(available?'，选择观测点':'，没有可选样本'),!!available,()=>onEdge(edge));
+      interactive(g,caption+(available?'，选择观测点':'，没有可选样本'),!!available,()=>picker ? picker.selectEdge(edge) : onEdge(edge));
       g.append(svg('path',{d:path,class:'pm-wire'}),svg('path',{d:path,class:'pm-hit'}));
-      if (isRate() && available) {
+      if ((picker || isRate()) && available) {
         const wire = g.querySelector('.pm-wire');
         art.append(g);
         const size=wire.getTotalLength();
@@ -138,13 +141,14 @@
     }
     art.append(labels);
     for(const node of graph.nodes) {
-      const [x,y]=pos.get(node.node_id),enabled=isRate()?portsFor(node).length:pingIds(node).length;
+      const [x,y]=pos.get(node.node_id),enabled=picker ? picker.node(node) : isRate()?portsFor(node).length:pingIds(node).length;
       const g=svg('g',{class:'pm-node','data-node-id':node.node_id,transform:'translate('+x+' '+y+')'});
-      interactive(g,node.label+' · '+node.address+(enabled?'':' · 无对应记录'),!!enabled,()=>onNode(node));
+      const address=picker?.address?.(node)||node.address;
+      interactive(g,node.label+' · '+address+(enabled?'':' · 不可选'),!!enabled,()=>picker ? picker.selectNode(node) : onNode(node));
       const w=mobile?78:104;
       g.append(svg('rect',{x:-w/2,y:-21,width:w,height:42,rx:10}),
         svg('text',{x:0,y:-3,class:'pm-name'},node.label),
-        svg('text',{x:0,y:12,class:'pm-ip'},node.address));
+        svg('text',{x:0,y:12,class:'pm-ip'},address));
       art.append(g);
     }
     const previous=board.contains(document.activeElement)?document.activeElement.dataset:null;
@@ -230,8 +234,60 @@
     showReading();
     if(focus)Array.from(panel.querySelectorAll('button')).find(b=>b.dataset.value===focus)?.focus({preventScroll:true});
   }
+  // Only the form submission can start a transfer. A selected peer can
+  // become the sender in one click without leaving a same-host pair.
+  const testHost = n => n.test_roles?.find(id=>has(client,id) && has(server,id));
+  const allowed = (select,id) => !!id && Array.from(select.options).some(o=>o.value===id && !o.disabled);
+  const testPicker = {
+    node:n=>allowed(next,testHost(n)),
+    address:n=>devices.find(d=>d.device_id===testHost(n))?.address,
+    selectNode(n) {
+      const id=testHost(n);
+      if(!allowed(next,id))return;
+      const other=next===client?server:client;
+      if(other.value===id)other.value=next.value;
+      next.value=id;
+      next=other;
+      update();
+    }
+  };
+  function testInfo() {
+    const focus=panel.contains(document.activeElement)?document.activeElement.dataset.slot:null;
+    for(const g of board.querySelectorAll('[data-node-id]')) {
+      const n=graph.nodes.find(n=>n.node_id===g.dataset.nodeId), id=testHost(n);
+      const role=id && id===client.value?'client':id && id===server.value?'server':'';
+      g.dataset.role=role;
+      g.setAttribute('aria-pressed',String(!!role));
+      g.querySelector('.pm-name').textContent=n.label+(role==='client'?' · 发':role==='server'?' · 收':'');
+    }
+    panel.replaceChildren();
+    const heading=el('strong',next===client?'点选发送端':'点选接收端','pm-label');
+    panel.append(heading);
+    function slot(field,role) {
+      const id=field.value;
+      const b=el('button',null,'pm-slot');
+      b.type='button';b.dataset.slot=role;b.setAttribute('aria-pressed',String(field===next));
+      b.append(el('strong',role+' · '+(owner(id)?.label||'未选择')),
+        el('span',devices.find(d=>d.device_id===id)?.address||id||'—'));
+      b.onclick=()=>{next=field;testInfo();};
+      return b;
+    }
+    const swap=el('button','⇅ 交换方向','pm-swap');
+    swap.type='button';swap.dataset.slot='swap';
+    swap.disabled=!allowed(client,server.value)||!allowed(server,client.value);
+    swap.onclick=()=>{
+      if(swap.disabled)return;
+      [client.value,server.value]=[server.value,client.value];
+      update();
+    };
+    panel.append(slot(client,'发送端'),swap,slot(server,'接收端'));
+    const blocked=graph.nodes.filter(n=>testHost(n)&&!allowed(client,testHost(n))).map(n=>n.label);
+    if(blocked.length)panel.append(el('span',blocked.join('、')+' 未配置测速权限','pm-caption'));
+    if(focus)Array.from(panel.querySelectorAll('button')).find(b=>b.dataset.slot===focus)?.focus({preventScroll:true});
+  }
   function update() {
     if(!mode || !graph) return;
+    if(isTest())return testInfo();
     const id=current()?.node_id, edge=linked();
     for (const g of board.querySelectorAll('[data-node-id]')) {
       const n=graph.nodes.find(entry=>entry.node_id===g.dataset.nodeId);
@@ -250,13 +306,24 @@
   }
   function redraw() {
     if(!graph) return;
-    mode=location.hash==='#performance/rates'?speed:ping;
-    root.hidden=!['#performance','#performance/latency','#performance/rates'].includes(location.hash);
+    const test=location.hash==='#performance/iperf' && client && server;
+    mode=test?client:location.hash==='#performance/rates'?speed:ping;
+    graph=test?inventoryGraph:observationGraph;
+    root.classList.toggle('pm-test',!!test);
+    root.hidden=!test && !['#performance','#performance/latency','#performance/rates'].includes(location.hash);
     if(root.hidden)return;
+    if(test) {
+      title.textContent='选择测速方向';
+      subtitle.textContent='点选测试主机或交换方向，点击开始测试后才会传输';
+      draw(board,graph,testPicker);
+      list.parentElement.hidden=true;
+      testInfo();
+      return;
+    }
     title.textContent=isRate()?'选择链路与接口':'选择监测设备';
     subtitle.textContent=(graph.sample?'构造样例 · ':'')+(isRate()?'点击连线查看速率，点击节点切换接口':'点击节点查看该地址的时延与丢包');
     const open = panel.querySelector('details')?.open;
-    draw(); update();
+    draw(board,graph); update();
     if(open && panel.querySelector('details')) panel.querySelector('details').open=true;
     // Keep unmapped registrations reachable without assuming a link.
     list.replaceChildren();
@@ -266,11 +333,15 @@
   }
   function clear() {
     graph=null;mode=null;root.hidden=true;
+    inventoryGraph=observationGraph=null;
+    if(sender){sender.value=receiver.value='';drawPairs?.();}
+    if(client && server)client.parentElement.hidden=server.parentElement.hidden=false;
+    refreshFilters();
     ping.parentElement.hidden=false;speed.parentElement.hidden=false;
   }
   function render(data, interfaces, inventory) {
     if(!data?.nodes?.length)return clear();
-    graph=data; ports=interfaces; devices=inventory;
+    inventoryGraph=graph=data; ports=interfaces; devices=inventory;
     if(interfaces.length && interfaces.every(p=>p.data_source==='sample')) {
       const nodes=inventory.filter(d=>d.data_source==='sample').map(d=>({
         node_id:d.device_id,label:({'sample-router':'路由器','sample-host-1':'主机 A','sample-host-2':'主机 B'})[d.device_id]||d.device_id,
@@ -297,11 +368,158 @@
       more.append(el('summary','其他观测点'),list);
       root.append(head,body,more);
     }
+    observationGraph=graph;
+    setupPairs();
+    if(client && server)client.parentElement.hidden=server.parentElement.hidden=true;
     ping.parentElement.hidden=true;speed.parentElement.hidden=true;
+    refreshFilters();
     redraw();
   }
   for (const select of [ping,speed]) select.addEventListener('change',()=>{if(select===mode)update();});
   window.addEventListener('hashchange',redraw);
   small.addEventListener?.('change',redraw);
-  window.NmsPerfMap={render,clear,readings};
+  // Accounting pickers use their own result set and never change a trend or test.
+  const bindings=new Map();
+  function refreshFilters() {
+    for(const [host,b] of bindings) {
+      if(host.isConnected)b.render();
+      else {b.observer.disconnect();bindings.delete(host);}
+    }
+  }
+  function bindFilters(host,first,peer) {
+    if(!host || !first || bindings.has(host))return;
+    const inputs=[first,peer].filter(Boolean);
+    const container=s=>s.parentElement?.tagName==='LABEL'?s.parentElement:s;
+    const route=host.id==='pair-picker';
+    const field=host.id==='traffic-picker';
+    const change=(s,value)=>{
+      s.value=value;
+      s.dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    function renderFilter() {
+      const data=observationGraph;
+      const keys=new Set(Array.from(first.options,o=>o.value).filter(Boolean));
+      const byPort=ports?.some(p=>keys.has(p.interface_id));
+      const choices=n=>byPort?portsFor(n).map(p=>p.interface_id).filter(id=>keys.has(id)):
+        [n.node_id,...n.member_ids].filter(id=>keys.has(id));
+      const usable=data?.nodes.some(n=>choices(n).length);
+      for(const input of inputs)container(input).classList.toggle('pm-replaced',!!usable);
+      host.hidden=!usable;
+      if(!usable){host.replaceChildren();return;}
+      const selected=first.value;
+      const node=data.nodes.find(n=>choices(n).includes(selected));
+      const second=peer?.value;
+      const map=el('div',null,'pm-board'), info=el('div',null,'pm-info');
+      const layout=el('div',null,'pm-body');
+      const control=(name,fn,pressed=false)=>{
+        const button=el('button',name,'pm-choice');
+        button.type='button';button.onclick=fn;
+        button.setAttribute('aria-pressed',String(pressed));return button;
+      };
+      const pick=id=>{
+        if(peer && selected && id!==selected && has(peer,id))change(peer,second===id?'':id);
+        else change(first,id===selected&&!field?'':id);
+      };
+      const optionsFor=e=>e.endpoints.map(p=>p.interface_id).filter(id=>keys.has(id));
+      const picker={
+        node:n=>choices(n).length,
+        address:n=>route?devices.find(d=>d.device_id===choices(n)[0])?.address:null,
+        edge:e=>byPort && optionsFor(e).length,
+        selectEdge(e){
+          const ids=optionsFor(e);
+          change(first,ids[(ids.indexOf(selected)+1)%ids.length]);
+        },
+        selectNode(n){
+          const ids=choices(n);
+          if(byPort) {
+            const end=data.edges.flatMap(e=>e.endpoints).find(p=>ids.includes(p.interface_id));
+            change(first,end?.interface_id||ids[0]);
+          } else pick(ids[0]);
+        }
+      };
+      draw(map,data,picker);
+      for(const g of map.querySelectorAll('[data-node-id]')) {
+        const n=data.nodes.find(n=>n.node_id===g.dataset.nodeId);
+        g.setAttribute('aria-pressed',String(n===node));
+        g.classList.toggle('pm-peer',!!second && choices(n).includes(second));
+        if(route && (node===n || (second && choices(n).includes(second))))
+          g.querySelector('.pm-name').textContent=n.label+(node===n?' · 发':' · 收');
+      }
+      for(const g of map.querySelectorAll('[data-edge-id]')) {
+        const edge=data.edges.find(e=>e.edge_id===g.dataset.edgeId);
+        const pair=peer && second && [edge.source,edge.target].includes(node?.node_id) &&
+          [edge.source,edge.target].some(id=>choices(data.nodes.find(n=>n.node_id===id)||{member_ids:[]}).includes(second));
+        g.setAttribute('aria-pressed',String(!!(byPort?optionsFor(edge).includes(selected):pair)));
+      }
+      info.append(el('span',byPort?'点击连线选择接口':route?'点击发送端，再选接收端':peer?'点击节点，再选对端':'点击节点筛选计费对象','pm-caption'),
+        el('strong',selected?(selected+(second?(route?' → ':' ↔ ')+second:'')):'全部对象','pm-selected'));
+      if(selected && byPort) {
+        const edge=data.edges.find(e=>optionsFor(e).includes(selected));
+        const port=ports.find(p=>p.interface_id===selected);
+        info.append(el('span',[port?.description,edge?.network].filter(Boolean).join(' · '),'pm-caption'));
+        if(edge) {
+          const buttons=el('div',null,'pm-options');
+          for(const id of optionsFor(edge))buttons.append(control(id,()=>change(first,id),id===selected));
+          info.append(buttons);
+        }
+      }
+      if(route && second)info.append(control('⇄ 交换方向',()=>{
+        first.value=second;change(peer,selected);
+      }));
+      if(!field && selected)info.append(control('显示全部',()=>change(first,'')));
+      const items=Array.from(first.options).filter(o=>o.value && (byPort?choices(node||{member_ids:[]}).includes(o.value):
+        !data.nodes.some(n=>choices(n).includes(o.value))));
+      if(items.length) {
+        const more=el('details'),group=el('div',null,'pm-options');
+        more.append(el('summary',byPort?'本机接口':'其他对象'),group);
+        for(const o of items)group.append(control(o.textContent,()=>pick(o.value),o.value===selected));
+        info.append(more);
+      }
+      layout.append(map,info);
+      const previous=host.contains(document.activeElement)?document.activeElement.dataset:null;
+      host.replaceChildren(layout);
+      if(previous && (previous.nodeId || previous.edgeId)) {
+        const key=previous.nodeId?'nodeId':'edgeId';
+        Array.from(map.querySelectorAll('[role="button"]')).find(g=>g.dataset[key]===previous[key])?.focus({preventScroll:true});
+      }
+    }
+    const observer=new MutationObserver(renderFilter);
+    for(const select of inputs) {
+      observer.observe(select,{childList:true});
+      select.addEventListener('change',renderFilter);
+    }
+    bindings.set(host,{render:renderFilter,observer});renderFilter();
+  }
+  // Pair accounting filters retained tests, independently of today's live test permissions.
+  const pairHost=byId('pair-picker');
+  let sender,receiver,drawPairs;
+  function setupPairs(){
+    if(!pairHost || !observationGraph)return;
+    if(!sender){
+      sender=el('select');receiver=el('select');
+      sender.onchange=()=>{receiver.value='';drawPairs?.();};
+      receiver.onchange=()=>drawPairs?.();
+    }
+    const ids=observationGraph.sample?devices.filter(d=>d.device_id.startsWith('sample-host-')).map(d=>d.device_id):
+      observationGraph.nodes.flatMap(n=>n.test_roles||[]);
+    for(const field of [sender,receiver]){
+      const value=field.value;
+      field.replaceChildren(new Option('全部',''),...ids.map(id=>new Option(id,id)));
+      if(ids.includes(value))field.value=value;
+    }
+    bindFilters(pairHost,sender,receiver);
+  }
+  function pairs(items,paint){
+    drawPairs=items && (()=>{
+      const filtered=items.filter(r=>(!sender?.value || sender.value===r.client_device_id) &&
+        (!receiver?.value || receiver.value===r.server_device_id));
+      paint(filtered);
+    });
+    drawPairs?.();
+  }
+  small.addEventListener?.('change',refreshFilters);
+  const traffic=byId('traffic-interface');
+  if(traffic)bindFilters(byId('traffic-picker'),traffic);
+
+  window.NmsPerfMap={render,clear,readings,bindFilters,pairs};
 })();

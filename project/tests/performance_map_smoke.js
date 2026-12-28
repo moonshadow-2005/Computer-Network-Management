@@ -40,7 +40,11 @@ function select(item,...values){
 }
 select(ping,'router','alias','host');
 select(speed,'router:3','host:4','host:7');
-const ids={'performance-map':root,'ping-trend-device':ping,'metric-trend-interface':speed};
+const client=new Element('select'),server=new Element('select');
+select(client,'alias','host','excluded');
+select(server,'host','alias','excluded');
+client.options[2].disabled=server.options[2].disabled=true;
+const ids={'iperf-client':client,'iperf-server':server,'performance-map':root,'ping-trend-device':ping,'metric-trend-interface':speed};
 const document={getElementById:id=>ids[id],createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
 const context={window,location,document,matchMedia:()=>({matches:false}),Event:class{constructor(t){this.type=t;}},
   chartTimestamp:{format:()=> '09:00:01'},trendValue:(r,s)=>r[s],formatRate:v=>v+' bit/s'};
@@ -48,8 +52,9 @@ vm.runInNewContext(fs.readFileSync('app/web/performance-map.js','utf8'),context)
 const map=window.NmsPerfMap;
 const devices=['router','alias','host'].map((device_id,i)=>({device_id,address:'192.0.2.'+(i+1)}));
 const ports=speed.options.map(o=>({device_id:o.value.split(':')[0],interface_id:o.value,data_source:'live'}));
-const data={nodes:[{node_id:'R1',label:'R1',member_ids:['router','alias'],address:'192.0.2.1'},
-  {node_id:'R2',label:'R2',member_ids:['host'],address:'192.0.2.3'}],buses:[],edges:[
+const data={nodes:[{node_id:'R1',label:'R1',test_roles:['alias'],member_ids:['router','alias'],address:'192.0.2.1'},
+  {node_id:'R2',label:'R2',test_roles:['host'],member_ids:['host'],address:'192.0.2.3'},
+  {node_id:'R3',label:'R3',test_roles:['excluded'],member_ids:['excluded'],address:'192.0.2.4'}],buses:[],edges:[
   {edge_id:'test',source:'R1',target:'R2',network:'192.0.2.0/24',endpoints:[
     {node_id:'R1',interface_id:'router:3'},{node_id:'R2',interface_id:'host:4'}]}]};
 const node=i=>root.querySelectorAll('[data-node-id]')[i];
@@ -76,8 +81,17 @@ assert.equal(edge().attributes['aria-pressed'],'false');
 assert.doesNotMatch(root.querySelector('.pm-reading').textContent,/bit\/s/);
 map.render(data,ports,devices);
 assert.equal(speed.value,'host:7');
-location.hash='#performance/iperf';window.hashchange();assert.equal(root.hidden,true);
+location.hash='#performance/iperf';window.hashchange();
+assert.ok(!root.hidden && client.parentElement.hidden && server.parentElement.hidden);
+assert.equal(node(2).attributes['aria-disabled'],'true');
+assert.equal(node(0).querySelector('.pm-ip').textContent,'192.0.2.2');
+node(1).click();
+assert.deepEqual([client.value,server.value],['host','alias']);
+root.querySelector('.pm-swap').onclick();
+assert.deepEqual([client.value,server.value],['alias','host']);
+location.hash='#performance/history';window.hashchange();assert.equal(root.hidden,true);
 location.hash='#performance/latency';window.hashchange();assert.equal(node(1).attributes['aria-pressed'],'true');
 map.clear();
 assert.ok(root.hidden && !ping.parentElement.hidden && !speed.parentElement.hidden);
+assert.ok(!client.parentElement.hidden && !server.parentElement.hidden);
 console.log('性能拓扑通过设备别名、键盘、链路两端、独立接口、缺测、刷新与降级检查。');

@@ -1498,7 +1498,6 @@ async function refresh(background = false) {
       label:`${item.interface_id} · ${item.description || '未命名接口'} · ${named(item.data_source)}`})), preferredInterface, item => item.label);
     await Promise.all([snapshotsReady, faultsReady, pingReady, loadMetricTrend(metricSelect.value)]);
     if (!isCurrent()) return;
-    globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items);
     const select = $('traffic-interface'), current = select.value; select.replaceChildren();
     if (!interfaces.items.length) {
       const option = document.createElement('option'); option.value = '';
@@ -1507,6 +1506,7 @@ async function refresh(background = false) {
     }
     for (const x of interfaces.items) { const option = document.createElement('option'); option.value = x.interface_id; option.textContent = `${x.interface_id} · ${x.description || '未命名接口'}`; select.append(option); }
     select.value = interfaces.items.some(x => x.interface_id === current) ? current : preferredObservation(interfaces.items) || '';
+    globalThis.NmsPerfMap?.render(topologyResult.value?.machine_graph, interfaces.items, devices.items);
     $('view-updated').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}${failures.length ? ' · 部分失败' : ''}`;
     await loadWriteLimits(isCurrent);
     if (!isCurrent()) return;
@@ -1573,11 +1573,17 @@ $('config-diff-form').addEventListener('submit', async event => {
 });
 
 let trafficRequestId = 0;
+$('traffic-interface').addEventListener('change', () => {
+  ++trafficRequestId;
+  for (const id of ['traffic-csv','traffic-evidence','traffic-evidence-note']) $(id).hidden = true;
+  $('traffic-result').textContent = '已切换接口，请点击统计流量。';
+});
 $('traffic-form').addEventListener('submit', async event => {
   const requestId = ++trafficRequestId;
   const isCurrent = () => requestId === trafficRequestId;
   event.preventDefault(); $('traffic-csv').hidden = true;
   $('traffic-evidence').hidden = $('traffic-evidence-note').hidden = true;
+  globalThis.NmsPerfMap?.pairs(null);
   const pairsOnly = $('traffic-interface').disabled;
   const direction = $('traffic-direction').value;
   $('pair-traffic-csv').hidden = true;
@@ -1625,9 +1631,11 @@ $('traffic-form').addEventListener('submit', async event => {
   try {
     const pairs = await api('/traffic/pairs?' + pairParams);
     if (!isCurrent()) return;
-    table('pair-traffic', ['客户端 → 服务端', '接收字节', '成功任务数', '任务依据', '来源'],
-      pairs.items.map(item => [`${item.client_device_id} → ${item.server_device_id}`, item.received_bytes,
+    const paint = items => table('pair-traffic', ['客户端 → 服务端', '接收字节', '成功任务数', '任务依据', '来源'],
+      items.map(item => [`${item.client_device_id} → ${item.server_device_id}`, item.received_bytes,
         item.task_count, item.task_ids.join('、'), badge(item.data_source)]));
+    if(globalThis.NmsPerfMap) globalThis.NmsPerfMap.pairs(pairs.items,paint);
+    else paint(pairs.items);
     $('pair-traffic-note').textContent = localTime(params.get('from')) + ' 至 ' + localTime(params.get('to'))
       + (pairs.note ? ' · ' + pairs.note : '')
       + (pairs.excluded_tasks?.length ? ' 已排除 ' + pairs.excluded_tasks.length + ' 条跨界或证据不足的记录。' : '');

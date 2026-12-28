@@ -317,21 +317,23 @@
       r.network,r.interface,r.peer_interface,r.coverage_pct,r.peer_bytes,r.peer_covered,
       r.comparison,r.difference_bytes,r.rounds,r.first_at,r.last_at]);
     filter.onchange=()=>{
-      const ids=new Set(matchPair(rows,filter.value).map(r=>r.src===filter.value?r.dst:r.src));
+      const ids=new Set(filter.value?matchPair(rows,filter.value).map(r=>r.src===filter.value?r.dst:r.src):[]);
       const options=select([['','全部对端'],...[...ids].sort(collate.compare).slice(0,500).map(id=>[id,id])]);
-      peer.replaceChildren(...Array.from(options.children));peer.disabled=!filter.value;
+      peer.replaceChildren(...Array.from(options.children));peer.value='';peer.disabled=!filter.value;
       draw(view);
     };
     peer.onchange=()=>draw(view);
     tools.append(tabs,filter,peer,btn('导出全部明细 CSV',()=>csv('流量矩阵-'+d.from.slice(0,10),
       [['来源','口径','起始 UTC','结束 UTC','发送','接收','统计字节','样本数','网段','发送接口','接收接口','发送覆盖率 %','对端接收字节','对端覆盖秒','对账状态','发送减接收 B','盘点次数','首条开始 UTC','末条结束 UTC'],...exportRows])));
     const count=new Set(rows.flatMap(row=>[row.src,row.dst])).size;
-    const panel=div('ac-chart');
-    panel.append(tools,visual,detail);
+    const panel=div('ac-chart'),map=div('ac-filter-map');
+    panel.append(tools,map,visual,detail);
     box.append(stats([['涉及节点',count],['有效方向',rows.length],
       [d.kind==='links'?'方向合计 · 未跨链路去重':'方向合计 · 本期',bytes(total)],['流量最大',label(rows[0])]]),notes,panel,
       ledger);
     draw(0);
+    // File and replay identifiers are independent of the registered topology.
+    if(!['file','replay'].includes(d.kind))globalThis.NmsPerfMap?.bindFilters?.(map,filter,peer);
   }
 
   // Tier allowance and warning threshold are per selected billing object.
@@ -368,7 +370,8 @@
       for(const [key,n] of Object.entries(fields))rates[key]=n.value='';
       draw();
     }));
-    box.append(bar,form,tools,note('模拟单价仅在本页保留。统计不补算缺测时段，费用不作真实结算。'),out);
+    const map=div('ac-filter-map');
+    box.append(bar,map,form,tools,note('模拟单价仅在本页保留。统计不补算缺测时段，费用不作真实结算。'),out);
     let groups;
     function regroup(){
       const by=new Map();
@@ -384,7 +387,7 @@
       const chosen=filter.value;
       filter.replaceChildren(new Option('全部对象',''));
       for(const g of groups)filter.add(new Option(g.name,g.name));
-      if(by.has(chosen))filter.value=chosen;
+      filter.value=by.has(chosen)?chosen:'';
       draw();
     }
     function draw(){
@@ -430,6 +433,7 @@
       out.append(actions);
     }
     grouped.onchange=way.onchange=regroup;filter.onchange=draw;regroup();
+    if(d.kind!=='replay')globalThis.NmsPerfMap?.bindFilters?.(map,filter);
   }
   const pages=new Map();
   let activeRange=null;

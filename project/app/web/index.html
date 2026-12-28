@@ -6,25 +6,25 @@
   <meta name="theme-color" content="#5551d9">
   <title>第 2 组 · 实验网络管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312304c'/%3E%3Cpath d='M8 22V10l8 7 8-7v12' fill='none' stroke='%239bd8ee' stroke-width='2.6'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=0.13.1-perf.3">
-  <link rel="stylesheet" href="/static/assistant.css?v=0.13.1-perf.3">
-  <script defer src="/static/auth.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/topology.js?v=0.13.1-perf.3"></script>
-  <link rel="stylesheet" href="/static/performance-map.css?v=0.13.1-perf.3">
-  <script defer src="/static/performance-map.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/app.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/views.js?v=0.13.1-perf.3"></script>
-  <link rel="stylesheet" href="/static/analytics.css?v=0.13.1-perf.3">
-  <script defer src="/static/analytics.js?v=0.13.1-perf.3"></script>
-  <link rel="stylesheet" href="/static/accounting.css?v=0.13.1-perf.3">
-  <script defer src="/static/accounting.js?v=0.13.1-perf.3"></script>
-  <link rel="stylesheet" href="/static/remediation.css?v=0.13.1-perf.3">
-  <link rel="stylesheet" href="/static/iperf-evidence.css?v=0.13.1-perf.3">
-  <script defer src="/static/iperf-evidence.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/iperf-drill.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/remediation.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/reliability.js?v=0.13.1-perf.3"></script>
-  <script defer src="/static/assistant.js?v=0.13.1-perf.3"></script>
+  <link rel="stylesheet" href="/static/style.css?v=0.13.1-perf.4">
+  <link rel="stylesheet" href="/static/assistant.css?v=0.13.1-perf.4">
+  <script defer src="/static/auth.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/topology.js?v=0.13.1-perf.4"></script>
+  <link rel="stylesheet" href="/static/performance-map.css?v=0.13.1-perf.4">
+  <script defer src="/static/performance-map.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/app.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/views.js?v=0.13.1-perf.4"></script>
+  <link rel="stylesheet" href="/static/analytics.css?v=0.13.1-perf.4">
+  <script defer src="/static/analytics.js?v=0.13.1-perf.4"></script>
+  <link rel="stylesheet" href="/static/accounting.css?v=0.13.1-perf.4">
+  <script defer src="/static/accounting.js?v=0.13.1-perf.4"></script>
+  <link rel="stylesheet" href="/static/remediation.css?v=0.13.1-perf.4">
+  <link rel="stylesheet" href="/static/iperf-evidence.css?v=0.13.1-perf.4">
+  <script defer src="/static/iperf-evidence.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/iperf-drill.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/remediation.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/reliability.js?v=0.13.1-perf.4"></script>
+  <script defer src="/static/assistant.js?v=0.13.1-perf.4"></script>
 </head>
 <body class="console">
   <header class="app-bar">
@@ -331,6 +331,8 @@
       <div id="accounting-tab-matrix" class="subpage analytics acct" hidden></div>
       <div id="accounting-tab-bills" class="subpage analytics acct" hidden></div>
       <div id="accounting-tab-analysis" class="subpage analytics" hidden></div>
+      <div class="ac-filter-map" id="pair-picker" hidden></div>
+      <div class="ac-filter-map" id="traffic-picker" hidden></div>
       <div class="form-row"><button id="traffic-15m" class="secondary" type="button">最近 15 分钟</button><button id="traffic-1h" class="secondary" type="button">最近 1 小时</button><span>时间统一为北京时间（UTC+8）；选择后点击统计。</span></div>
       <form id="traffic-form" class="form-row">
         <label id="traffic-interface-field">接口 <select id="traffic-interface" required><option value="">先等待接口采样</option></select></label>
@@ -354,7 +356,7 @@
         <p class="footer-note">仅汇总所选时段内成功的 iperf3 测试传输。日常链路和授权流记录在<a href="#accounting/matrix">流量矩阵</a>中查看。此项与接口和方向无关。</p>
         <p id="pair-traffic-note" class="footer-note">点击“统计流量”后，按同一时间窗统计成功 iperf3 任务；只包含测试传输量。</p>
         <div id="pair-traffic" class="table-wrap"></div>
-        <a id="pair-traffic-csv" hidden>下载网元对测试传输 CSV</a>
+        <a id="pair-traffic-csv" hidden>下载本时段全部网元对 CSV</a>
       </div>
     </section>
     <section id="view-security" class="panel" hidden>
