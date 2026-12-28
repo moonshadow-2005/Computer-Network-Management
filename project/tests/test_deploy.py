@@ -135,6 +135,17 @@ def test_runtime_lock_matches_exact_vendor_inventory_and_versions(tmp_path):
         validate_runtime_lock(vendor, lock_path)
 
 
+def test_vendor_rejects_incomplete_metadata(tmp_path):
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    _write_distribution(vendor, "fastapi", "0.142.2")
+    (vendor / "broken.dist-info").mkdir()
+    lock = tmp_path / "requirements-runtime.lock"
+    lock.write_text("fastapi==0.142.2\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="缺少名称"):
+        validate_runtime_lock(vendor, lock)
+
+
 def test_initial_installer_validates_sha_and_extracts_before_mutation():
     script = (Path(__file__).resolve().parents[1] / "deploy" / "install_dev_release.sh").read_text()
     validate_at = script.index('python3 "$verify_helper" "$archive" "$staged_release"')

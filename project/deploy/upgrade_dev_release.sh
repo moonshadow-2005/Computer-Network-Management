@@ -138,7 +138,7 @@ rollback_code() {
   set +e
   if ! nms_systemd_stop_and_confirm_stopped "$service_name"; then
     service_state="${NMS_SYSTEMD_STATE:-unknown}"
-    echo "无法确认服务已停止（状态：$service_state）；保留当前数据库、代码和备份目录 $backup_dir，请人工检查。" >&2
+    echo "无法确认服务已停止（状态：${service_state}）；保留当前数据库、代码和备份目录 ${backup_dir}，请人工检查。" >&2
     return
   fi
   if [[ "$sensor_running" -eq 1 ]] && ! nms_systemd_is_stopped "$sensor_name"; then

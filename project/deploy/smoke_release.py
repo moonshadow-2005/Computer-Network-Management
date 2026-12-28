@@ -71,12 +71,14 @@ def validate_runtime_lock(vendor: pathlib.Path, lock_path: pathlib.Path) -> int:
 
     # A rebuilt vendor directory may still have the previous mtime on coarse
     # filesystems. Re-scan its distribution metadata on every validation.
-    importlib.invalidate_caches()
     actual: dict[str, str] = {}
-    for distribution in importlib.metadata.distributions(path=[str(vendor)]):
+    for path in vendor.iterdir():
+        if not path.name.lower().endswith((".dist-info", ".egg-info")):
+            continue
+        distribution = importlib.metadata.Distribution.at(path)
         name = distribution.metadata.get("Name")
         if not name:
-            continue
+            raise RuntimeError(f"vendor 中的发行包缺少名称：{path.name}。")
         key = canonical_distribution_name(name)
         version = distribution.version
         if key in actual:
