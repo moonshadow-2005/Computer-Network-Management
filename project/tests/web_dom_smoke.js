@@ -19,6 +19,8 @@ class ElementStub {
   replaceChildren(...children) { this.children = [...children]; this._text = ''; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, handler) { this.handlers[name] = handler; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map(child => child.textContent || '').join(''); }
 }
@@ -41,6 +43,106 @@ function findNodes(root, tag) {
   };
   visit(root);
   return found;
+}
+
+async function checkMetricEvidence(context, state, metrics) {
+  const get = id => context.document.getElementById(id);
+  const select = get('metric-trend-interface'), dialog = get('metric-evidence');
+  const content = () => get('metric-evidence-body').textContent;
+  const first = {...metrics[0], valid:false, invalid_reason:'first_or_previous_invalid_sample',
+    interval_start:null, source_sample_ids:[41], in_rate_bps:null, out_rate_bps:null};
+  const measured = {...metrics[1], interval_start:first.sampled_at, source_sample_ids:[41,55],
+    in_util_pct:0.0001, out_util_pct:0,
+    in_delta_bytes:'125', out_delta_bytes:'250', in_rate_bps:100, out_rate_bps:200};
+  const counters = [
+    {sample_id:41, sampled_at:first.sampled_at, in_octets:'9007199254740993', out_octets:'18446744073709551365'},
+    {sample_id:55, sampled_at:measured.sampled_at, in_octets:'9007199254741118', out_octets:'18446744073709551615'}
+  ].map(row => ({...row, interface_id:measured.interface_id, query_status:'ok', data_source:'sample',
+    sys_uptime_ticks:'1000', discontinuity_ticks:'0'}));
+  const requests = [];
+  state.counterQuery = async query => {
+    assert.equal(query.get('interface_id'), measured.interface_id);
+    const id = Number(query.get('sample_id'));
+    requests.push(id);
+    return counters.filter(row => row.sample_id === id);
+  };
+  async function buttons(...items) {
+    state.metricRows = items;
+    await select.handlers.change({target:select});
+    return findNodes(get('metrics'),'button');
+  }
+  const [latest, initial] = await buttons(first, measured);
+  const utilization = findNodes(get('metrics'),'span').find(node => node.title === '0.0001% / 0%');
+  assert.equal(utilization.textContent, '<0.01% / 0.00%');
+  assert.deepEqual(requests, [], 'loading trends must not fetch raw counters');
+  assert.equal(latest.attributes['aria-haspopup'],'dialog');
+  await latest.handlers.click();
+  assert.ok(dialog.open);
+  assert.deepEqual(requests,[41,55]);
+  assert.match(content(),/一致/);
+  assert.match(content(),/125 B × 8 ÷ 10 s = 100 bit\/s/);
+  assert.match(content(),/250 B × 8 ÷ 10 s = 200 bit\/s/);
+  assert.match(content(),/18446744073709551615/);
+  assert.match(content(),/入 \/ 出利用率（记录值）.*0\.0001% \/ 0%/);
+  dialog.close();
+  await initial.handlers.click();
+  assert.deepEqual(requests,[41,55,41]);
+  assert.match(content(),/首次或前值无效/);
+  assert.doesNotMatch(content(),/bit\/s/);
+
+  async function inspect(fields = {}) {
+    dialog.close();
+    const [button] = await buttons({...measured, ...fields});
+    await button.handlers.click();
+    return content();
+  }
+  for (const ids of [null, [], [41,41], [55,41], [41,55,66], [41,2**53]]) {
+    assert.match(await inspect({source_sample_ids:ids}), /编号/);
+  }
+  assert.deepEqual(requests,[41,55,41], 'bad references fail before fetching');
+  assert.match(await inspect({data_source:'unknown'}), /来源不明确/);
+  assert.deepEqual(requests,[41,55,41], 'unknown sources fail before fetching');
+  assert.match(await inspect({in_util_pct:null,out_util_pct:null}), /记录值.*未知 \/ 未知/);
+  assert.match(await inspect({out_delta_bytes:'1'}), /不符/);
+  assert.match(await inspect({in_rate_bps:99}), /不符/);
+  assert.doesNotMatch(await inspect({valid:false,invalid_reason:'sample_gap'}), /bit\/s/);
+  const original = state.counterQuery;
+  state.counterQuery = async query => (await original(query)).map(row => ({...row,
+    sys_uptime_ticks:null, discontinuity_ticks:null, in_octets:counters[0].in_octets}));
+  assert.match(await inspect({in_delta_bytes:'0',in_rate_bps:0}), /记录一致.*0 B × 8 ÷ 10 s = 0 bit\/s/);
+  state.counterQuery = async query => (await original(query)).map(row => row.sample_id === 41 ? {...row,data_source:'live'} : row);
+  assert.match(await inspect({valid:false,invalid_reason:'source_changed'}), /来源改变.*真实采集.*演示样例/);
+  for (const change of [{interface_id:'other'}, {data_source:'live'}, {sample_id:999},
+    {sampled_at:first.sampled_at}, {in_octets:'18446744073709551616'}, {out_octets:null},
+    {in_octets:'1'}, {query_status:'timeout'}, {invalid_reason:'query_failed'},
+    {discontinuity_ticks:'1'}, {sys_uptime_ticks:'0'}]) {
+    state.counterQuery = async query => (await original(query)).map(row => row.sample_id===55 ? {...row,...change} : row);
+    assert.doesNotMatch(await inspect(), /bit\/s|记录一致/, JSON.stringify(change));
+  }
+  state.counterQuery = async () => [];
+  assert.match(await inspect(), /缺失/);
+  state.counterQuery = async () => { throw new Error('sample error'); };
+  assert.match(await inspect(), /读取失败/);
+
+  // An old request may still finish after the dialog is closed and reopened.
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.counterQuery = async query => { await gate; return original(query); };
+  dialog.close();
+  const pending = latest.handlers.click();
+  dialog.close();
+  state.counterQuery = original;
+  await initial.handlers.click();
+  release();
+  await pending;
+  assert.match(content(),/首次或前值无效/);
+  assert.doesNotMatch(content(),/bit\/s/);
+  select.value = 'dev:3';
+  await select.handlers.change({target:select});
+  assert.equal(dialog.open, false, 'changing interface must close the previous evidence');
+  select.value = measured.interface_id;
+  delete state.counterQuery;
+  delete state.metricRows;
 }
 
 async function checkTrendFilters(context, state, pings, metrics) {
@@ -421,6 +523,11 @@ async function main() {
         level:'warning',state:'open',last_seen:'2026-10-13T10:01:00Z',data_source:'sample',
         evidence:{summary:'证据摘要'.repeat(100),basis:'不应在主页完整展开的原始字段'}}],total:1});
     }
+    if (path.endsWith('/counter-samples')) {
+      assert.equal(options.method || 'GET', 'GET');
+      const items = await state.counterQuery(new URL(url, 'http://local').searchParams);
+      return reply({items,total:items.length});
+    }
     if (path.endsWith('/metrics')) {
       if (state.failMetrics) return {ok:false, status:503, json:async () => ({status:'error', error:{message:'fixture failure'}})};
       if (new URL(url,'http://local').searchParams.get('interface_id') === 'dev:3') return reply(empty);
@@ -522,6 +629,7 @@ async function main() {
   assert.ok(elements.get('ping-trend-device').children.some(option => option.value === 'sample-host-1'));
   assert.ok(!elements.get('ping-trend-device').children.some(option => option.value === 'sample-router'));
   await checkTrendFilters(context, state, pings, metrics);
+  await checkMetricEvidence(context, state, metrics);
   assert.match(elements.get('baselines').textContent, /host-1.*22.*是.*course SSH service.*手动配置/);
   assert.match(elements.get('service-checks').textContent, /开放/);
   assert.match(elements.get('service-checks').textContent, /真实采集/);

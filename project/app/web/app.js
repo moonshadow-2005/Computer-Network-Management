@@ -703,6 +703,142 @@ function pingHistory(id, samples, target, stamp) {
     ]));
 }
 
+// Counter evidence is read on demand, never as part of the 30-second refresh.
+const metricEvidence = (() => {
+  const dialog = $('metric-evidence');
+  function close() { if (dialog.open) dialog.close(); }
+  globalThis.addEventListener?.('hashchange', close);
+
+  function utilization(values, compact = false) {
+    return values.map(value => {
+      if (!Number.isFinite(value) || value < 0) return '未知';
+      if (!compact) return value + '%';
+      return value > 0 && value < .01 ? '<0.01%' : value.toFixed(2) + '%';
+    }).join(' / ');
+  }
+
+  function unsigned(value) {
+    if (typeof value !== 'string' || !/^\d{1,20}$/.test(value)) return null;
+    const n = BigInt(value);
+    return n < 2n ** 64n ? n : null;
+  }
+
+  function compare(item, [before, after]) {
+    const seconds = after ? (Date.parse(after.sampled_at) - Date.parse(before.sampled_at)) / 1000 : null;
+    if (item.valid !== true) {
+      const gap = seconds > 0 ? `（间隔 ${seconds} 秒）` : '';
+      return {note:named(item.invalid_reason || '无效区间') + gap + '，不计算速率。'};
+    }
+    const invalid = {note:'原始样本不完整或计数不连续，无法复算速率。'};
+    // Match MAX_GAP_S in perf_accounting.py, not the chart's five-minute grouping.
+    if (item.invalid_reason || [before,after].some(row => row.query_status !== 'ok' || row.invalid_reason) ||
+        !Number.isInteger(seconds) || seconds <= 0 || seconds > 60) return invalid;
+    for (const key of ['sys_uptime_ticks','discontinuity_ticks']) {
+      if (before[key] == null || after[key] == null) continue;
+      const a = unsigned(before[key]), b = unsigned(after[key]);
+      if (a === null || b === null || b < a || (key === 'discontinuity_ticks' && a !== b)) return invalid;
+    }
+    const lines = [];
+    let match = true;
+    for (const [key, label] of [['in','入方向'], ['out','出方向']]) {
+      const a = unsigned(before[key+'_octets']), b = unsigned(after[key+'_octets']);
+      if (a === null || b === null || b < a) return invalid;
+      // Subtract in integer space even when both counters exceed Number.MAX_SAFE_INTEGER.
+      const delta = b - a, rate = Number(delta * 8n) / seconds;
+      const bytes = item[key+'_delta_bytes'], recorded = item[key+'_rate_bps'];
+      const agrees = unsigned(bytes) === delta && rate === recorded;
+      if (!agrees) match = false;
+      const sign = Number.isSafeInteger(rate) && BigInt(rate) * BigInt(seconds) === delta * 8n ? '=' : '≈';
+      lines.push(`${label}　${delta} B × 8 ÷ ${seconds} s ${sign} ${rate} bit/s` +
+        (agrees ? '' : `（记录 ${show(bytes)} B、${show(recorded)} bit/s）`));
+    }
+    return {lines, match, note:match ? '收发增量和速率均与记录一致。' : '复算结果与记录不符，请核查原始样本。'};
+  }
+
+  function card(row, label) {
+    const dl = document.createElement('dl');
+    dl.append(dashFact(label + ' #' + row.sample_id, named(row.data_source) + ' · 查询' + named(row.query_status)),
+      dashFact('北京时间', localTime(row.sampled_at)),
+      dashFact('累计入（B）', show(row.in_octets)), dashFact('累计出（B）', show(row.out_octets)),
+      dashFact('代理运行时间（ticks）', show(row.sys_uptime_ticks)),
+      dashFact('计数中断标记（ticks）', show(row.discontinuity_ticks)));
+    return dl;
+  }
+
+  async function inspect(item) {
+    // Each opening owns a fresh container. Late responses only update detached nodes.
+    const body = document.createElement('div'), status = document.createElement('p');
+    status.setAttribute('role','status');
+    status.textContent = '正在读取计数器…';
+    body.append(status);
+    $('metric-evidence-body').replaceChildren(body);
+    $('metric-evidence-title').textContent = `核对速率 #${item.metric_id} · ${item.interface_id}`;
+    dialog.showModal();
+    const ids = item.source_sample_ids, first = item.interval_start == null && item.valid === false;
+    if (!Array.isArray(ids) || ids.length !== (first ? 1 : 2) ||
+        !ids.every(id => Number.isSafeInteger(id) && id > 0) || (!first && ids[0] >= ids[1])) {
+      status.textContent = '计数器编号缺失或顺序异常，无法核对。';
+      return;
+    }
+    if (!item.interface_id || item.interface_id !== $('metric-trend-interface').value ||
+        !['sample','live'].includes(item.data_source)) {
+      status.textContent = '接口或数据来源不明确，无法核对。';
+      return;
+    }
+    let rows;
+    try {
+      rows = await Promise.all(ids.map(async id => {
+        const params = new URLSearchParams({interface_id:item.interface_id, sample_id:id, limit:1});
+        const data = await api('/counter-samples?' + params);
+        return data.total === 1 && data.items.length === 1 ? data.items[0] : null;
+      }));
+    } catch {
+      status.textContent = '计数器读取失败，请关闭后重试。';
+      return;
+    }
+    if (rows.some((row,i) => {
+      const previous = i < rows.length - 1;
+      const changed = previous && item.valid === false && item.invalid_reason === 'source_changed';
+      return !row || row.sample_id !== ids[i] || row.interface_id !== item.interface_id ||
+        !['sample','live'].includes(row.data_source) ||
+        !Number.isFinite(Date.parse(row.sampled_at)) || row.sampled_at !== (previous ? item.interval_start : item.sampled_at) ||
+        (changed ? row.data_source === item.data_source : row.data_source !== item.data_source);
+    })) {
+      status.textContent = '原始样本缺失或与速率记录不对应，无法核对。';
+      return;
+    }
+    const comparison = compare(item, rows);
+    status.textContent = comparison.note;
+    if (comparison.match) status.className = 'verified';
+    for (const text of comparison.lines || []) {
+      const line = document.createElement('p');
+      line.textContent = text;
+      body.append(line);
+    }
+    if (comparison.match) {
+      const detail = document.createElement('p');
+      detail.textContent = '入 / 出利用率（记录值）　' + utilization([item.in_util_pct,item.out_util_pct]);
+      body.append(detail);
+    }
+    const cards = document.createElement('div');
+    cards.className = 'counter-cards';
+    rows.forEach((row,i) => cards.append(card(row, i < rows.length - 1 ? '前次' : '本次')));
+    body.append(cards);
+  }
+
+  function button(item) {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.textContent = '#' + item.metric_id;
+    node.setAttribute('aria-label', '核对速率 #' + item.metric_id + ' 的计数器');
+    node.setAttribute('aria-haspopup', 'dialog');
+    node.setAttribute('aria-controls', 'metric-evidence');
+    node.addEventListener('click', () => inspect(item));
+    return node;
+  }
+  return {button, close, utilization};
+})();
+
 function trendHistory(ping, samples) {
   const rows = samples.slice().reverse();
   const stamp = item => {
@@ -712,11 +848,16 @@ function trendHistory(ping, samples) {
   if (ping) {
     pingHistory('ping-trend-history',rows,'target',stamp);
   } else {
-    const util = value => Number.isFinite(value) && value >= 0 ? value.toFixed(2) + '%' : '未知';
+    const utilization = values => {
+      const span = document.createElement('span');
+      span.textContent = metricEvidence.utilization(values, true);
+      span.title = metricEvidence.utilization(values);
+      return span;
+    };
     table('metrics', ['速率编号', '接口', '时间', '入速率', '出速率', '入/出利用率', '有效性', '来源'], rows.map(item => {
       const [incoming, outgoing] = rateSeries.map(series => trendValue(item,series));
-      return ['#' + item.metric_id, item.interface_id, stamp(item), rateLabel(incoming), rateLabel(outgoing),
-        [util(incoming === null ? null : item.in_util_pct), util(outgoing === null ? null : item.out_util_pct)].join(' / '),
+      return [metricEvidence.button(item), item.interface_id, stamp(item), rateLabel(incoming), rateLabel(outgoing),
+        utilization([incoming === null ? null : item.in_util_pct, outgoing === null ? null : item.out_util_pct]),
         incoming !== null || outgoing !== null ? badge('ok') : named(item.invalid_reason || '无效'), badge(item.data_source)];
     }));
   }
@@ -772,12 +913,14 @@ function createTrend(prefix) {
   async function load(id) {
     const request = ++requestId;
     if (!id) {
+      if (!ping) metricEvidence.close();
       render({items:[]}, ping ? '没有可选择的监测对象。' : '没有可选择的接口。');
       return;
     }
     const params = new URLSearchParams({[ping ? 'device_id' : 'interface_id']:id, limit:applied ? '500' : '120', ...applied});
     if (lastQuery && lastQuery !== params.toString()) {
       // Never label a previous device's chart with the newly selected device.
+      if (!ping) metricEvidence.close();
       groups = [];
       control('segment-field').hidden = true;
       for (const id of ping ? ['ping-rtt-chart','ping-loss-chart'] : ['metric-rate-chart']) {

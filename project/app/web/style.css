@@ -213,6 +213,32 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
 .trend-window [role=alert]:empty { display: none; }
 #view-performance .trend-summary { max-width: none; font-size: 13px; color: #52637e; margin: 12px 0; }
 #view-performance .subpage > .footer-note { max-width: none; margin-top: 12px; }
+#metrics td { white-space: nowrap; }
+#metrics button[aria-haspopup=dialog] { background: var(--accent-soft); color: var(--accent-strong); padding: .3rem .55rem; }
+#metrics button[aria-haspopup=dialog]:hover { text-decoration: underline; }
+#metric-evidence {
+  width: min(640px, 94vw); max-height: 90vh; padding: 1.2rem; border: 1px solid var(--line); border-radius: var(--radius);
+  color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+#metric-evidence::backdrop { background: #19233b66; }
+#metric-evidence .trend-toolbar { flex-wrap: nowrap; }
+#metric-evidence form { flex-shrink: 0; }
+#metric-evidence p { margin: .45rem 0; font-size: .9rem; }
+#metric-evidence [role=status] { padding: .55rem .8rem; border-radius: var(--radius-sm); background: var(--warn-soft); color: var(--warn); }
+#metric-evidence .verified[role=status] { background: var(--ok-soft); color: var(--ok); }
+.counter-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: .7rem; margin-top: .85rem; }
+.counter-cards dl { margin: 0; padding: .75rem; font-size: .83rem; border-radius: var(--radius-sm); background: var(--surface-soft); }
+.counter-cards dl > div { display: flex; justify-content: space-between; gap: .5rem; }
+.counter-cards dl > div:first-child { margin-bottom: .5rem; font-weight: 600; }
+.counter-cards dl > div + div { margin-top: .3rem; }
+.counter-cards dt { white-space: nowrap; }
+.counter-cards dd { margin: 0; text-align: right; }
+@media (max-width: 380px) {
+  #metric-evidence { padding: .8rem; max-width: 94vw; max-height: 94vh; }
+  #metric-evidence h3 { font-size: .9rem; }
+  #metric-evidence .counter-cards dl { padding: .6rem; }
+  #metric-evidence p { margin: .25rem 0; font-size: .82rem; }
+}
 .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; margin: .7rem 0; align-items: start; }
 .chart-card { min-width: 0; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); padding: .75rem .8rem; background: linear-gradient(180deg, #fbfdff, #f7fafc); }
 .chart-card h4 { margin: 0 0 .4rem; font-size: .85rem; color: #3d5a70; font-weight: 600; }

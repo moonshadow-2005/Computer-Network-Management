@@ -279,8 +279,15 @@
         </form>
         <p id="metric-trend-summary" class="trend-summary" role="status">正在读取样本…</p>
         <section class="chart-card"><h4>入方向与出方向速率</h4><div id="metric-rate-chart"></div></section>
-        <p class="footer-note">有效样本相隔超过 5 分钟时分段显示。无效区间不连线，真实零速率会保留。</p>
+        <p class="footer-note">有效样本相隔超过 5 分钟时分段显示。无效区间不连线，真实零速率会保留。点样本明细中的速率编号可核对原始计数器。</p>
         <details><summary>接口速率样本明细（含无效记录）</summary><div id="metrics" class="table-wrap"></div></details>
+        <dialog id="metric-evidence" aria-labelledby="metric-evidence-title">
+          <div class="trend-toolbar">
+            <h3 id="metric-evidence-title">核对计数器</h3>
+            <form method="dialog"><button type="submit" class="secondary">关闭</button></form>
+          </div>
+          <div id="metric-evidence-body"></div>
+        </dialog>
       </div>
       <div id="performance-tab-iperf" class="subpage" hidden>
         <h3>受控 iperf3 测试</h3>
