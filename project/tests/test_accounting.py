@@ -213,6 +213,28 @@ def test_interface_avoids_overlap_and_invalid_values(database):
         Accounting(database).read(START, END, "live", "interfaces")
 
 
+@pytest.mark.parametrize("bad_delta", ["12\x00x", b"12", b"invalid"])
+def test_malformed_delta_excludes_the_whole_interval(database, bad_delta):
+    inventory(database, L, 1)
+    inventory(database, R, 2)
+    metric(database, L, 0, 10, 33, 7)
+    metric(database, L, 10, 20, 90, 91)
+    metric(database, L, 20, 30, 92, 93)
+    with database.connect() as db:
+        db.execute("UPDATE metric_samples SET in_delta_bytes=? WHERE sampled_at=?", (bad_delta, at(20)))
+        db.execute("UPDATE metric_samples SET out_delta_bytes=? WHERE sampled_at=?", (bad_delta, at(30)))
+
+    reports = Accounting(database)
+    ports = reports.read(START, END, "live", "interfaces")["items"]
+    links = reports.read(START, END, "live", "links")["items"]
+    port = next(row for row in ports if row["interface"] == L)
+    link = next(row for row in links if row["interface"] == L)
+    assert port["outbound"] == link["bytes"] == "33"
+    assert port["inbound"] == "7"
+    assert port["covered"] == link["covered"] == 10
+    assert port["samples"] == link["samples"] == 1
+
+
 def test_links_and_bills_apply_the_same_validity_rules_as_interface_reports(database):
     inventory(database, L, 1)
     inventory(database, R, 2)

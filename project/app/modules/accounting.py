@@ -159,6 +159,7 @@ def _windows(db, by_device, start, end, source):
 
 
 # Read bytes as integers, even when they exceed the exact range of a JS Number.
+# SQLite length(TEXT) and GLOB stop at NUL, and GLOB may coerce BLOBs to text.
 _TOTALS = """
     SELECT byte_sum(in_delta_bytes) AS rx, byte_sum(out_delta_bytes) AS tx,
            min(interval_start) AS first_at, max(sampled_at) AS last_at,
@@ -169,6 +170,8 @@ _TOTALS = """
         WHERE interface_id=? AND data_source=? AND sampled_at>? AND sampled_at<=?
           AND valid=1 AND coalesce(invalid_reason,'')='' AND interval_start>=? AND interval_start<sampled_at
           AND (strftime('%s',sampled_at) - strftime('%s',interval_start)) BETWEEN 1 AND ?
+          AND typeof(in_delta_bytes)='text' AND typeof(out_delta_bytes)='text'
+          AND instr(in_delta_bytes,char(0))=0 AND instr(out_delta_bytes,char(0))=0
           AND length(in_delta_bytes) BETWEEN 1 AND 20 AND length(out_delta_bytes) BETWEEN 1 AND 20
           AND (length(in_delta_bytes)<20 OR in_delta_bytes<=?)
           AND (length(out_delta_bytes)<20 OR out_delta_bytes<=?)
@@ -182,12 +185,15 @@ class _Coverage:
     """Reject overlap even when gaps elsewhere hide it in total coverage."""
     def __init__(self):
         self.last = None
+        self.last_stamp = None
         self.seconds = 0
         self.invalid = False
 
     def step(self, begin, end):
         try:
-            a, b = epoch(begin), epoch(end)
+            # Adjacent intervals share a timestamp already parsed and validated.
+            a = self.last if begin == self.last_stamp else epoch(begin)
+            b = epoch(end)
         except (ValueError, OverflowError, OSError):
             self.invalid = True
             return
@@ -195,6 +201,7 @@ class _Coverage:
             self.invalid = True
         self.seconds += b - a
         self.last = b
+        self.last_stamp = end
 
     def finalize(self):
         return None if self.invalid else self.seconds
