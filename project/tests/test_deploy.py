@@ -112,7 +112,10 @@ def test_runtime_lock_matches_exact_vendor_inventory_and_versions(tmp_path):
     with pytest.raises(RuntimeError, match="缺少"):
         validate_runtime_lock(vendor, lock_path)
 
+    # Simulate two inventories read within one filesystem timestamp tick.
+    stamp = vendor.stat().st_mtime_ns
     _write_distribution(vendor, "other-package", "1.0")
+    os.utime(vendor, ns=(stamp, stamp))
     lock_path.write_text("fastapi==0.142.2\npydantic-core==2.46.5\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="未锁定"):
         validate_runtime_lock(vendor, lock_path)

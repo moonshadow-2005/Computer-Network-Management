@@ -69,6 +69,9 @@ def validate_runtime_lock(vendor: pathlib.Path, lock_path: pathlib.Path) -> int:
             raise RuntimeError(f"运行依赖锁文件重复声明：{name.strip()}。")
         expected[key] = version.strip()
 
+    # A rebuilt vendor directory may still have the previous mtime on coarse
+    # filesystems. Re-scan its distribution metadata on every validation.
+    importlib.invalidate_caches()
     actual: dict[str, str] = {}
     for distribution in importlib.metadata.distributions(path=[str(vendor)]):
         name = distribution.metadata.get("Name")
