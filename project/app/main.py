@@ -673,51 +673,57 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["source_sample_ids"] = decode(item["source_sample_ids"], [])
         return reply(data)
 
-    @app.get("/api/v1/traffic")
-    async def traffic(interface_id: str, from_time: str = Query(alias="from"),
-                to_time: str = Query(alias="to"), direction: str = "both"):
+    def interface_report(interface_id, from_time, to_time, direction):
         start, end = _window(from_time, to_time)
         if direction not in ("in", "out", "both"):
             raise HTTPException(422, "direction must be in, out or both")
         if not database.row("SELECT interface_id FROM interfaces WHERE interface_id=?", (interface_id,)):
             raise HTTPException(404, "interface not found")
-        report = traffic_report(database, interface_id, start, end)
+        try:
+            report = traffic_report(database, interface_id, start, end)
+        except ValueError as exc:
+            raise HTTPException(503, "计数区间重叠或数据异常，请核对接口原始样本。") from exc
         report["direction"] = direction
         if direction == "in":
             report["out_bytes"] = None
         if direction == "out":
             report["in_bytes"] = None
+        return report
+
+    # Keep historical SQLite scans off the event loop serving live requests.
+    @app.get("/api/v1/traffic")
+    def traffic(interface_id: str, from_time: str = Query(alias="from"),
+                to_time: str = Query(alias="to"), direction: str = "both"):
+        report = interface_report(interface_id, from_time, to_time, direction)
         return reply(report, data_source=report["data_source"])
 
     @app.get("/api/v1/traffic/export.csv")
-    async def traffic_csv(interface_id: str, from_time: str = Query(alias="from"),
+    def traffic_csv(interface_id: str, from_time: str = Query(alias="from"),
                     to_time: str = Query(alias="to"), direction: str = "both"):
-        start, end = _window(from_time, to_time)
-        if direction not in ("in", "out", "both"):
-            raise HTTPException(422, "direction must be in, out or both")
-        if not database.row("SELECT interface_id FROM interfaces WHERE interface_id=?", (interface_id,)):
-            raise HTTPException(404, "interface not found")
-        report = traffic_report(database, interface_id, start, end)
+        report = interface_report(interface_id, from_time, to_time, direction)
         file = io.StringIO()
         writer = csv.writer(file)
         attribution = report["attribution"]
         writer.writerow(["interface_id", "from", "to", "direction", "bytes", "coverage_pct", "complete", "data_source",
-                         "device_id", "networks", "mapping_status", "exact_host_pair"])
+                         "device_id", "networks", "mapping_status", "exact_host_pair",
+                         "covered_s", "uncovered_s", "valid_intervals", "invalid_intervals"])
         for selected in (("in", "out") if direction == "both" else (direction,)):
-            writer.writerow([interface_id, start, end, selected, report[f"{selected}_bytes"],
+            writer.writerow([interface_id, report["from"], report["to"], selected, report[f"{selected}_bytes"],
                              report["coverage_pct"], report["complete"], report["data_source"],
                              attribution["device_id"], ";".join(attribution["networks"]),
-                             attribution["mapping_status"], attribution["exact_host_pair"]])
+                             attribution["mapping_status"], attribution["exact_host_pair"],
+                             report["covered_s"], report["uncovered_s"],
+                             len(report["metric_sample_ids"]), len(report["invalid_intervals"])])
         return Response("\ufeff" + file.getvalue(), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": "attachment; filename=traffic-report.csv"})
 
     @app.get("/api/v1/traffic/pairs")
-    async def traffic_pairs(from_time: str = Query(alias="from"), to_time: str = Query(alias="to")):
+    def traffic_pairs(from_time: str = Query(alias="from"), to_time: str = Query(alias="to")):
         start, end = _window(from_time, to_time)
         return reply(pair_traffic_report(database, start, end))
 
     @app.get("/api/v1/traffic/pairs/export.csv")
-    async def traffic_pairs_csv(from_time: str = Query(alias="from"), to_time: str = Query(alias="to")):
+    def traffic_pairs_csv(from_time: str = Query(alias="from"), to_time: str = Query(alias="to")):
         start, end = _window(from_time, to_time)
         report = pair_traffic_report(database, start, end)
         file = io.StringIO()

@@ -5,6 +5,8 @@ Interface subnet membership does not establish physical adjacency or device iden
 """
 from __future__ import annotations
 
+from datetime import datetime
+from itertools import groupby
 import ipaddress
 
 from app.collectors.snmp import SnmpClient, SnmpError, parse_oid
@@ -178,8 +180,10 @@ def topology(database: Database) -> dict:
             "note": "实测关系表示采样时的接口子网归属；文档关系单独标记。均不证明物理直连，候选地址不自动合并。"}
 
 
-def traffic_attribution(database: Database, interface_id: str, start: str, end: str) -> dict:
-    interface = database.row("SELECT device_id FROM interfaces WHERE interface_id=?", (interface_id,))
+def traffic_attribution(database: Database, interface_id: str, start: str, end: str,
+                        *, source: str | None = None) -> dict:
+    interface = database.row("SELECT device_id,if_index,data_source FROM interfaces WHERE interface_id=?",
+                             (interface_id,))
     device_id = interface["device_id"] if interface else None
     result = {"device_id": device_id, "interface_id": interface_id,
               "granularity": "interface", "exact_host_pair": False, "networks": [],
@@ -192,27 +196,64 @@ def traffic_attribution(database: Database, interface_id: str, start: str, end: 
         ORDER BY sampled_at DESC,discovery_id DESC LIMIT 1""", (device_id, start))
     if not previous or previous["query_status"] != "ok":
         return result
-    from datetime import datetime
-    age = (datetime.fromisoformat(start.replace('Z','+00:00')) -
-           datetime.fromisoformat(previous["sampled_at"].replace('Z','+00:00'))).total_seconds()
-    if age > 300:
+
+    def seconds_between(a, b):
+        return (datetime.fromisoformat(b.replace("Z", "+00:00")) -
+                datetime.fromisoformat(a.replace("Z", "+00:00"))).total_seconds()
+
+    def stale():
         result["mapping_status"] = "stale"
-        result["note"] += " 窗口起点前的映射已超过 5 分钟，未用于本次归属。"
+        result["note"] += " 地址映射在统计时段内超过 5 分钟未更新，未归属到子网。"
         return result
+
+    if (previous["data_source"] != interface["data_source"]
+            or (source is not None and previous["data_source"] != source)):
+        result["note"] += " 地址与计数的来源不一致，未归属到子网。"
+        return result
+    last = previous["sampled_at"]
+    if seconds_between(last, start) > 300:
+        return stale()
     initial = database.rows("SELECT * FROM interface_addresses WHERE discovery_id=? AND interface_id=?",
                             (previous["discovery_id"], interface_id))
-    if not initial:
+    if not initial or any(x["data_source"] != previous["data_source"] or x["sampled_at"] != last
+                          or x["device_id"] != device_id or x["if_index"] != interface["if_index"]
+                          for x in initial):
         return result
-    identity = {(x["address"], x["mask"]) for x in initial}
-    subsequent = database.rows("""SELECT * FROM network_discoveries WHERE device_id=?
-        AND sampled_at>? AND sampled_at<=? ORDER BY sampled_at,discovery_id""", (device_id, start, end))
-    for discovery in subsequent:
-        rows = database.rows("SELECT address,mask FROM interface_addresses WHERE discovery_id=? AND interface_id=?",
-                             (discovery["discovery_id"], interface_id))
-        if discovery["query_status"] != "ok" or {(x["address"], x["mask"]) for x in rows} != identity:
-            result["mapping_status"] = "changed_or_incomplete"
-            result["note"] += " 统计窗口内地址映射变化或读取不完整，未给整段流量标注单一子网。"
+    for row in initial:
+        try:
+            net = ipaddress.IPv4Network(row["network"])
+            if ipaddress.IPv4Address(row["address"]) not in net or str(net.netmask) != row["mask"]:
+                return result
+        except ValueError:
             return result
+    identity = {(x["address"], x["mask"], x["network"]) for x in initial}
+    # Keep failed rounds and missing ports in the stream. An inner join would
+    # silently project old addresses through gaps in the inventory.
+    with database.connect(read_only=True) as db:
+        history = db.execute("""
+            SELECT d.discovery_id, d.sampled_at, d.query_status, d.data_source,
+                   a.address, a.mask, a.network, a.if_index, a.device_id,
+                   a.data_source AS address_source, a.sampled_at AS address_time
+            FROM network_discoveries d
+            LEFT JOIN interface_addresses a ON a.discovery_id=d.discovery_id AND a.interface_id=?
+            WHERE d.device_id=? AND d.sampled_at>? AND d.sampled_at<=?
+            ORDER BY d.sampled_at,d.discovery_id""", (interface_id, device_id, start, end))
+        for _, group in groupby(history, key=lambda row: row["discovery_id"]):
+            rows = list(group)
+            discovery = rows[0]
+            if (discovery["query_status"] != "ok" or discovery["data_source"] != previous["data_source"]
+                    or any(r["device_id"] != device_id or r["if_index"] != interface["if_index"]
+                           or r["address_source"] != r["data_source"] or r["address_time"] != r["sampled_at"]
+                           for r in rows)
+                    or {(r["address"], r["mask"], r["network"]) for r in rows} != identity):
+                result["mapping_status"] = "changed_or_incomplete"
+                result["note"] += " 统计窗口内地址映射变化或读取不完整，未给整段流量标注单一子网。"
+                return result
+            if seconds_between(last, discovery["sampled_at"]) > 300:
+                return stale()
+            last = discovery["sampled_at"]
+    if seconds_between(last, end) > 300:
+        return stale()
     result.update({"granularity": "interface_subnet", "mapping_status": "observed",
                    "networks": sorted({x["network"] for x in initial}),
                    "address_ids": [x["address_id"] for x in initial],

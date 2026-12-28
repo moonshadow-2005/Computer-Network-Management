@@ -262,11 +262,14 @@ class Database:
                 db.close()
 
     @contextmanager
-    def transaction(self):
-        """Batch related writes without changing their helpers or mixing threads."""
+    def transaction(self, *, read_only: bool = False):
+        """Share a write batch or read snapshot across helpers on this thread."""
         if getattr(self._transaction, "connection", None) is not None:
             raise RuntimeError("nested explicit transactions are unsupported")
-        with self.connect() as db:
+        with self.connect(read_only=read_only) as db:
+            if read_only:
+                # sqlite3 implicitly starts transactions for DML, not SELECT.
+                db.execute("BEGIN")
             self._transaction.connection = db
             try:
                 yield db

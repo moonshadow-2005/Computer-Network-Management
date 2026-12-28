@@ -86,60 +86,134 @@ def record_counter(
                 "in_rate_bps": in_rate, "out_rate_bps": out_rate}
 
 
+def _window_metrics(db, interface_id, start, end):
+    """An interval ending exactly at start belongs to the preceding window."""
+    yield from db.execute("""
+        SELECT metric_id, interval_start, sampled_at, valid, invalid_reason,
+               in_delta_bytes, out_delta_bytes, source_sample_ids, data_source
+        FROM metric_samples
+        WHERE interface_id=? AND sampled_at>? AND sampled_at<=?
+        ORDER BY sampled_at, metric_id""", (interface_id, start, end))
+    # The first subsequent reading can close a gap or an interval spanning
+    # either or both boundaries. Explain it, but never prorate its bytes.
+    following = db.execute("""
+        SELECT metric_id, interval_start, sampled_at, invalid_reason
+        FROM metric_samples WHERE interface_id=? AND sampled_at>?
+        ORDER BY sampled_at, metric_id LIMIT 1""", (interface_id, end)).fetchone()
+    if following and following["interval_start"] and following["interval_start"] < end:
+        yield following
+
+
+def byte_count(value) -> int | None:
+    """Accept uint64 integers and their decimal SQLite/JSON representation."""
+    if type(value) is int:
+        return value if 0 <= value <= UINT64_MAX else None
+    if isinstance(value, str) and 1 <= len(value) <= 20 and value.isascii() and value.isdecimal():
+        count = int(value)
+        if count <= UINT64_MAX:
+            return count
+    return None
+
+
 def traffic_report(database: Database, interface_id: str, start: str, end: str) -> dict:
     window_s = _seconds(start, end)
     if window_s <= 0:
         raise ValueError("from must precede to")
-    rows = database.rows(
-        """SELECT * FROM metric_samples WHERE interface_id=? AND sampled_at>=?
-           AND sampled_at<=? ORDER BY sampled_at, metric_id""",
-        (interface_id, start, end),
-    )
-    included = [x for x in rows if x["valid"] and x["interval_start"] >= start]
-    covered = sum(_seconds(x["interval_start"], x["sampled_at"]) for x in included)
-    invalid = []
-    for row in rows:
-        if row in included or _seconds(start, row["sampled_at"]) <= 0:
-            continue
-        interval_start = row["interval_start"]
-        if interval_start is not None and _seconds(interval_start, end) <= 0:
-            continue
-        invalid.append({
-            "metric_id": row["metric_id"],
-            "reason": row["invalid_reason"] or "crosses_window_boundary",
-        })
-    first_start = included[0]["interval_start"] if included else None
-    last_end = included[-1]["sampled_at"] if included else None
-    complete = bool(included and first_start == start and last_end == end and
-                    abs(covered - window_s) < 0.001 and not invalid)
-    sources = {x["data_source"] for x in included}
-    if not sources:
-        interface = database.row("SELECT data_source FROM interfaces WHERE interface_id=?", (interface_id,))
-        sources = {interface["data_source"]} if interface else set()
-    source_sample_ids = []
-    seen_source_sample_ids = set()
-    for metric in included:
-        raw_ids = decode(metric["source_sample_ids"], [])
-        if not isinstance(raw_ids, list):
-            continue
-        for sample_id in raw_ids:
-            is_sample_id = isinstance(sample_id, int) and not isinstance(sample_id, bool)
-            if is_sample_id and sample_id not in seen_source_sample_ids:
-                seen_source_sample_ids.add(sample_id)
-                source_sample_ids.append(sample_id)
+    invalid, metric_ids = [], []
+    sample_ids = {}  # ordered set of raw evidence shared by adjacent intervals
+    sources = set()
+    received = sent = 0
+    covered = 0.0
+    previous_end = start
+    continuous = True
+    with database.transaction(read_only=True) as db:
+        for row in _window_metrics(db, interface_id, start, end):
+            begin, finish = row["interval_start"], row["sampled_at"]
+            reason = row["invalid_reason"]
+            if finish > end or (begin and begin < start):
+                reason = reason or "crosses_window_boundary"
+            elif row["valid"] != 1 or not begin or begin >= finish:
+                reason = reason or "invalid_interval"
+            if not reason:
+                inbound = byte_count(row["in_delta_bytes"])
+                outbound = byte_count(row["out_delta_bytes"])
+                if inbound is None or outbound is None:
+                    reason = "invalid_delta"
+            if reason:
+                invalid.append({"metric_id": row["metric_id"], "reason": reason})
+                continue
+            if begin < previous_end:
+                # Summing overlapping durations could conceal an unrelated
+                # gap and even make a partial report look 100% complete.
+                raise ValueError("计数区间重叠，请核对接口原始样本。")
+            duration = _seconds(begin, finish)
+            if not 0 < duration <= MAX_GAP_S:
+                invalid.append({"metric_id": row["metric_id"], "reason": "sample_gap"})
+                continue
+            continuous &= begin == previous_end
+            previous_end = finish
+            covered += duration
+            received += inbound
+            sent += outbound
+            metric_ids.append(row["metric_id"])
+            sources.add(row["data_source"])
+            ids = decode(row["source_sample_ids"], [])
+            if isinstance(ids, list):
+                for sample_id in ids:
+                    if type(sample_id) is int and 0 < sample_id < 2**63:
+                        sample_ids[sample_id] = None
+        if not sources:
+            interface = db.execute("SELECT data_source FROM interfaces WHERE interface_id=?",
+                                   (interface_id,)).fetchone()
+            if interface:
+                sources.add(interface["data_source"])
+        source = next(iter(sources)) if len(sources) == 1 else "mixed" if sources else "none"
+        attribution = traffic_attribution(database, interface_id, start, end, source=source)
     return {
         "interface_id": interface_id, "observation_point": interface_id,
-        "data_source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else "none",
-        "from": start, "to": end,
-        "in_bytes": str(sum(int(x["in_delta_bytes"]) for x in included)) if included else None,
-        "out_bytes": str(sum(int(x["out_delta_bytes"]) for x in included)) if included else None,
-        "coverage_pct": round(min(100.0, 100.0 * covered / window_s), 2),
-        "complete": complete, "invalid_intervals": invalid,
-        "source_sample_ids": source_sample_ids,
-        "metric_sample_ids": [x["metric_id"] for x in included],
+        "data_source": source, "from": start, "to": end,
+        "in_bytes": str(received) if metric_ids else None,
+        "out_bytes": str(sent) if metric_ids else None,
+        "covered_s": covered, "uncovered_s": window_s - covered,
+        "coverage_pct": round(100.0 * covered / window_s, 2),
+        "complete": continuous and previous_end == end and not invalid,
+        "invalid_intervals": invalid,
+        "source_sample_ids": list(sample_ids), "metric_sample_ids": metric_ids,
         "note": "仅合计完全位于窗口内的有效采样区间；缺口和边界不外推。",
-        "attribution": traffic_attribution(database, interface_id, start, end),
+        "attribution": attribution,
     }
+
+
+def transfer_bytes(task) -> tuple[int | None, str | None]:
+    """Old reports may only have a receiver total. Check other evidence when present."""
+    if task["task_state"] != "succeeded":
+        return None, "not_succeeded"
+    if (not task["client_device_id"] or not task["server_device_id"]
+            or task["client_device_id"] == task["server_device_id"] or not task["data_source"]):
+        return None, "endpoints_unavailable"
+    if not task["started_at"] or not task["finished_at"]:
+        return None, "invalid_window"
+    try:
+        if _seconds(task["started_at"], task["finished_at"]) < 0:
+            return None, "invalid_window"
+    except (TypeError, ValueError):
+        return None, "invalid_window"
+    try:
+        result = decode(task["result"], {})
+    except ValueError:
+        result = {}
+    received = byte_count(result.get("received_bytes")) if isinstance(result, dict) else None
+    if received is None:
+        return None, "received_bytes_unavailable"
+    if any(result.get(key, task[key]) != task[key] for key in ("client_device_id", "server_device_id")):
+        return None, "endpoint_mismatch"
+    if result.get("server_bytes") is not None and byte_count(result["server_bytes"]) != received:
+        return None, "receiver_mismatch"
+    if result.get("sent_bytes") is not None:
+        sent = byte_count(result["sent_bytes"])
+        if sent is None or sent < received:
+            return None, "invalid_result"
+    return received, None
 
 
 def pair_traffic_report(database: Database, start: str, end: str) -> dict:
@@ -153,18 +227,14 @@ def pair_traffic_report(database: Database, start: str, end: str) -> dict:
         if task["started_at"] < start or task["finished_at"] > end:
             excluded.append({"task_id": task["task_id"], "reason": "crosses_window_boundary"})
             continue
-        result = decode(task["result"], {})
-        value = result.get("received_bytes") if isinstance(result, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdigit():
-            excluded.append({"task_id": task["task_id"], "reason": "received_bytes_unavailable"})
+        value, reason = transfer_bytes(task)
+        if reason:
+            excluded.append({"task_id": task["task_id"], "reason": reason})
             continue
         key = (task["client_device_id"], task["server_device_id"], task["data_source"])
-        if not all(key):
-            excluded.append({"task_id": task["task_id"], "reason": "endpoints_unavailable"})
-            continue
         item = groups.setdefault(key, {"client_device_id": key[0], "server_device_id": key[1],
             "data_source": key[2], "received_bytes": 0, "task_ids": [], "task_count": 0})
-        item["received_bytes"] += int(value)
+        item["received_bytes"] += value
         item["task_ids"].append(task["task_id"])
         item["task_count"] += 1
     items = [{**item, "received_bytes": str(item["received_bytes"])} for item in groups.values()]
