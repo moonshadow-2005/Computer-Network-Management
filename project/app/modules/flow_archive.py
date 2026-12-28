@@ -56,11 +56,14 @@ def _relative(export_ms, uptime, first, last):
     return export_ms - age, export_ms - recent
 
 
-def _flow(version, domain, exported, sequence, index, raw, start, end, src, dst, amount, protocol):
+def _flow(version, domain, exported, sequence, index, raw, start, end, src, dst, amount, protocol,
+          *, reverse=False):
     require(0 <= start <= end < exported + 1000 and end - start <= MAX_SPAN_MS, "流时间无效")
     # v5/v10 count data records, v9 counts packets. Include the export time
     # to distinguish reboots and normal sequence wraps. Never store addresses.
-    position = index if version == 9 else 0
+    # Both directions of an IPFIX Biflow share one sequence number. Preserve
+    # existing forward identities so older archives can be re-imported.
+    position = index if version == 9 else int(reverse)
     serial = sequence if version == 9 else (sequence + index) & MASK
     uid = struct.pack("!BIQII", version, domain, exported, serial, position)
     return Flow(version, domain, sha256(uid).digest(), sha256(raw).digest(), start, end,
@@ -85,6 +88,16 @@ def _v5(packet):
 LENGTHS = {1: range(1, 9), 4: (1,), 8: (4,), 12: (4,), 21: (4,), 22: (4,),
            27: (16,), 28: (16,), 150: (4,), 151: (4,), 152: (8,), 153: (8,), 160: (8,)}
 SAMPLING = {34, 35, 48, 49, 50, *range(302, 312)}
+REVERSE_PEN = 29305  # RFC 5103, section 6.1
+TIME_FIELDS = {150, 151, 152, 153, 21, 22}
+REVERSE_LENGTHS = {code: LENGTHS[code] for code in TIME_FIELDS | {1}}
+REVERSE_LENGTHS[2] = range(1, 9)  # optional packetDeltaCount
+
+
+def _check_times(fields, has_reference):
+    times = fields.keys() & TIME_FIELDS
+    require(times in ({150, 151}, {152, 153}, {21, 22}), "时间字段不完整或存在歧义")
+    require(21 not in fields or has_reference, "IPFIX 相对时间缺少设备启动时间")
 
 
 def _templates(version, body):
@@ -98,7 +111,7 @@ def _templates(version, body):
             yield tid, None  # single-template withdrawal
             continue
         require(count > 0)
-        fields, width = {}, 0
+        fields, reverse, width = {}, {}, 0
         for _ in range(count):
             require(len(body) - offset >= 4)
             field, size = struct.unpack_from("!HH", body, offset)
@@ -106,7 +119,13 @@ def _templates(version, body):
             require(0 < size < 65535 and width + size <= 16384, "仅接受固定长度模板")
             if version == 10 and field & 0x8000:
                 require(len(body) - offset >= 4)
-                offset += 4  # enterprise number, never interpret as a standard IE
+                pen = struct.unpack_from("!I", body, offset)[0]
+                offset += 4
+                if pen == REVERSE_PEN:
+                    code = field & 0x7FFF
+                    require(code not in reverse and size in REVERSE_LENGTHS.get(code, ()),
+                            "反向字段重复、长度无效或不受支持")
+                    reverse[code] = slice(width, width + size)
             elif field in LENGTHS:
                 require(field not in fields and size in LENGTHS[field], "关键字段重复或长度无效")
                 fields[field] = slice(width, width + size)
@@ -115,31 +134,50 @@ def _templates(version, body):
             width += size
         addresses = fields.keys() & {8, 12, 27, 28}
         require(addresses in ({8, 12}, {27, 28}) and 1 in fields, "模板缺少唯一的端点或字节增量")
-        times = fields.keys() & {150, 151, 152, 153, 21, 22}
-        require(times in ({150, 151}, {152, 153}, {21, 22}), "时间字段不完整或存在歧义")
-        require(version != 10 or 21 not in fields or 160 in fields, "IPFIX 相对时间缺少设备启动时间")
-        yield tid, (fields, width)
+        _check_times(fields, version == 9 or 160 in fields)
+        if reverse:
+            require(1 in reverse, "双向模板缺少反向字节增量")
+            if reverse.keys() & TIME_FIELDS:
+                _check_times(reverse, 160 in fields)
+        yield tid, (fields, reverse, width)
 
 
-def _data(raw, fields, exported, uptime):
+def _times(raw, fields, exported, uptime, init):
     def value(code):
         return int.from_bytes(raw[fields[code]], "big")
+
     if 152 in fields:
-        start, end = value(152), value(153)
-    elif 150 in fields:
-        start, end = value(150) * 1000, value(151) * 1000
-    else:
-        if uptime is None:
-            init = value(160)
-            require(init <= exported, "设备启动时间无效")
-            # Export time is in whole seconds. A flow may end later in that second.
-            reference = exported + 999
-            start, end = _relative(reference, reference - init, value(22), value(21))
-            require(start >= init, "流时间早于设备启动时间")
-        else:
-            start, end = _relative(exported, uptime, value(22), value(21))
+        return value(152), value(153)
+    if 150 in fields:
+        return value(150) * 1000, value(151) * 1000
+    if uptime is not None:
+        return _relative(exported, uptime, value(22), value(21))
+    # IPFIX export time is in whole seconds. Both boot and flow timestamps
+    # may be later within the export second.
+    reference = exported + 999
+    require(init <= reference, "设备启动时间无效")
+    start, end = _relative(reference, reference - init, value(22), value(21))
+    require(start >= init, "流时间早于设备启动时间")
+    return start, end
+
+
+def _directions(raw, fields, reverse, exported, uptime):
     src, dst = (8, 12) if 8 in fields else (27, 28)
-    return start, end, raw[fields[src]], raw[fields[dst]], value(1), value(4) if 4 in fields else -1
+    a, b = raw[fields[src]], raw[fields[dst]]
+    protocol = raw[fields[4].start] if 4 in fields else -1
+    init = int.from_bytes(raw[fields[160]], "big") if 160 in fields else None
+    start, end = _times(raw, fields, exported, uptime, init)
+    yield start, end, a, b, int.from_bytes(raw[fields[1]], "big"), protocol
+    if reverse:
+        amount = int.from_bytes(raw[reverse[1]], "big")
+        if 2 in reverse:
+            require(bool(amount) == any(raw[reverse[2]]), "反向包数与字节数不符")
+        if reverse.keys() & TIME_FIELDS:
+            start, end = _times(raw, reverse, exported, uptime, init)
+        elif not amount:
+            # A counters-only template can also describe a uniflow (RFC 5103 §4).
+            return
+        yield start, end, b, a, amount, protocol
 
 
 class Decoder:
@@ -183,12 +221,13 @@ class Decoder:
             require(sid >= 256, "当前仅支持普通模板与数据集，请先剔除选项集")
             template = self.templates.get((version, domain, sid))
             require(template is not None, "未找到同版本、同观察域的有效模板")
-            fields, width = template
+            fields, reverse, width = template
             records, pad = divmod(len(body), width)
             require(records and (version == 10 or pad <= 3) and not any(body[records * width:]), "数据集截断或填充异常")
             for i in range(records):
                 raw = body[i * width:(i + 1) * width]
-                yield _flow(version, domain, exported, seq, index, raw, *_data(raw, fields, exported, uptime))
+                for direction, data in enumerate(_directions(raw, fields, reverse, exported, uptime)):
+                    yield _flow(version, domain, exported, seq, index, raw, *data, reverse=bool(direction))
                 index += 1
         require(version != 9 or count == templates + index, "NetFlow v9 记录数与报文头不符")
 

@@ -73,8 +73,8 @@ def test_bad_message_creates_no_archive(tmp_path, packet):
     assert not path.exists()
 
 
-def ipfix(sets, domain=4):
-    return struct.pack("!HHIII", 10, 16+len(sets), 1850000000, 10, domain) + sets
+def ipfix(sets, domain=4, sequence=10):
+    return struct.pack("!HHIII", 10, 16+len(sets), 1850000000, sequence, domain) + sets
 
 
 def test_templates_scoped_withdrawal_ipv6_and_uint64(tmp_path):
@@ -133,3 +133,122 @@ def test_http_replay_separate_from_unconfigured_flows(tmp_path):
                 await query("replay", "live", 422)
                 await query("flows", "sample", 422)
     asyncio.run(run())
+
+
+# RFC 5103 uses the same IE numbers under the reverse PEN. Keep these wire
+# fixtures independent of the decoder's field table and synthetic demo.
+IPV4_PAIR = ip_address("192.0.2.1").packed + ip_address("192.0.2.2").packed
+FORWARD = [(8, 4), (12, 4), (1, 4), (4, 1), (150, 4), (151, 4)]
+FORWARD_DATA = IPV4_PAIR + struct.pack("!IBII", 125_000, 6, 1791882001, 1791882007)
+
+
+def ipfix_sets(fields, records, tid=300):
+    specs = b"".join(struct.pack("!HH", *field) if len(field) == 2
+                     else struct.pack("!HHI", 0x8000 | field[0], *field[1:]) for field in fields)
+    template = struct.pack("!4H", 2, 8 + len(specs), tid, len(fields)) + specs
+    return template + struct.pack("!2H", tid, 4 + len(records)) + records
+
+
+def test_biflow_directional_totals_retransmission_and_wire_sequence(tmp_path):
+    path = tmp_path / "biflow.sqlite"
+    template = FORWARD + [(1, 8, 29305), (2, 4, 29305)]
+    first = FORWARD_DATA + struct.pack("!QI", 2**64 - 1, 100)
+    second = FORWARD_DATA + struct.pack("!QI", 0, 0)
+    packet = ipfix(ipfix_sets(template, first + second))
+    stats = write(path, packet, packet)
+    assert (stats["added"], stats["duplicates"]) == (3, 3)
+    result = read(path)
+    assert result["items"] == [
+        dict(src="S2", dst="S1", bytes=str(2**64 - 1), samples=1),
+        dict(src="S1", dst="S2", bytes="250000", samples=2)]
+    assert result["archive"]["transports"] == [
+        dict(name="TCP", bytes=str(2**64 - 1 + 250000), samples=3)]
+    # Replay only record two under its original sequence. One Biflow is
+    # still one wire record even when it creates two accounting rows.
+    replay = ipfix(ipfix_sets(template, second), sequence=11)
+    assert write(path, replay)["duplicates"] == 1
+    assert read(path)["items"] == result["items"]
+
+
+def test_biflow_independent_time_windows_and_rollback(tmp_path):
+    path = tmp_path / "reverse.sqlite"
+    fields = FORWARD + [(152, 8, 29305), (1, 3, 29305), (153, 8, 29305)]
+
+    def packet(end, sequence):
+        data = FORWARD_DATA + struct.pack("!Q", 1791882007500) + (75_000).to_bytes(3, "big") + struct.pack("!Q", end)
+        return ipfix(ipfix_sets(fields, data), sequence=sequence)
+
+    assert write(path, packet(1791882012000, 10))["added"] == 2
+    cut = "2026-10-13T09:00:07Z"
+    assert read(path, end=cut)["items"] == [dict(src="S1", dst="S2", bytes="125000", samples=1)]
+    assert read(path, start=cut)["items"] == [dict(src="S2", dst="S1", bytes="75000", samples=1)]
+    with pytest.raises(ValueError, match="流时间无效"):
+        write(path, V5, packet(1791882007000, 11))
+    assert read(path)["counts"]["used"] == 2
+    assert read(path)["archive"]["latest"]["added"] == 2
+
+
+@pytest.mark.parametrize("extra", [
+    [(1, 9, 29305)], [(1, 4, 29305)] * 2, [(2, 4, 29305)],
+    [(1, 4, 29305), (150, 4, 29305)], [(1, 4, 29305), (8, 4, 29305)],
+    [(1, 4, 29305), (34, 4, 29305)], [(85, 4, 29305)],
+])
+def test_incomplete_or_unsupported_biflow_does_not_bill_just_forward(tmp_path, extra):
+    path = tmp_path / "bad"
+    raw = FORWARD_DATA + bytes(sum(size for _, size, _ in extra))
+    with pytest.raises(ValueError):
+        write(path, V5, ipfix(ipfix_sets(FORWARD + extra, raw)))
+    assert not path.exists()
+
+
+def test_unrelated_enterprise_number_is_not_a_reverse_delta(tmp_path):
+    path = tmp_path / "vendor"
+    packet = ipfix(ipfix_sets(FORWARD + [(1, 4, 32473)], FORWARD_DATA + struct.pack("!I", 50000)))
+    assert write(path, packet)["added"] == 1
+    assert read(path)["items"] == [dict(src="S1", dst="S2", bytes="125000", samples=1)]
+
+
+def test_ipfix_boot_and_export_in_same_second():
+    fields = [(8, 4), (12, 4), (1, 2), (160, 8), (22, 4), (21, 4)]
+
+    def decode(init):
+        data = IPV4_PAIR + struct.pack("!HQII", 1000, init, 10, 20)
+        return list(Decoder().packet(ipfix(ipfix_sets(fields, data))))
+
+    flow, = decode(1850000000123)
+    assert (flow.start, flow.end) == (1850000000133, 1850000000143)
+    with pytest.raises(ValueError):
+        decode(1850000001000)
+    with pytest.raises(ValueError):
+        decode(1850000000990)
+
+
+def test_biflow_cli_to_http_replay(tmp_path, capsys):
+    archive = tmp_path / "bidirectional.sqlite"
+    packet = tmp_path / "record.ipfix"
+    fields = FORWARD + [(1, 4, 29305), (2, 2, 29305)]
+    packet.write_bytes(ipfix(ipfix_sets(fields, FORWARD_DATA + struct.pack("!IH", 75_000, 120))))
+    args = ["--archive", str(archive), "--replay", "--boundary", "demo", "--packet", str(packet)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["added"] == 2
+    # Inconsistent packet and byte counts must not replace the successful import.
+    packet.write_bytes(ipfix(ipfix_sets(fields, FORWARD_DATA + struct.pack("!IH", 0, 120)), sequence=11))
+    assert main(args) == 2
+    assert "反向包数" in capsys.readouterr().err
+
+    async def run():
+        app = create_app(Settings(db_path=tmp_path / "store", flow_replay=archive))
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.get("/api/v1/traffic/matrix", params={
+                    "from": START, "to": END, "kind": "replay", "source": "sample"})
+                assert response.status_code == 200
+                return response.json()["data"]
+
+    result = asyncio.run(run())
+    assert not result["archive"]["in_memory"]
+    assert result["archive"]["latest"]["packets"] == 1
+    assert result["items"] == [
+        dict(src="S1", dst="S2", bytes="125000", samples=1),
+        dict(src="S2", dst="S1", bytes="75000", samples=1)]
+    assert "192.0.2." not in json.dumps(result)
