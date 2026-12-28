@@ -119,6 +119,31 @@ def byte_count(value) -> int | None:
     return None
 
 
+class OverlappingIntervals(ValueError):
+    """Two usable deltas on one interface claim the same time."""
+
+
+def check_interval(row, start: str, end: str, previous_end: str) -> tuple[int, int, float] | str:
+    """Common admission rules for whole intervals, independent of pricing or direction."""
+    begin, finish = row["interval_start"], row["sampled_at"]
+    if row["invalid_reason"]:
+        return row["invalid_reason"]
+    if finish > end or (begin and begin < start):
+        return "crosses_window_boundary"
+    if row["valid"] != 1 or not begin or begin >= finish:
+        return "invalid_interval"
+    inbound, outbound = byte_count(row["in_delta_bytes"]), byte_count(row["out_delta_bytes"])
+    if inbound is None or outbound is None:
+        return "invalid_delta"
+    duration = _seconds(begin, finish)
+    if not 0 < duration <= MAX_GAP_S:
+        return "sample_gap"
+    if begin < previous_end:
+        # Summing overlapping durations could mask an unrelated gap.
+        raise OverlappingIntervals("计数区间重叠，请核对接口原始样本。")
+    return inbound, outbound, duration
+
+
 def traffic_report(database: Database, interface_id: str, start: str, end: str, *, snapshot=None) -> dict:
     window_s = _seconds(start, end)
     if window_s <= 0:
@@ -133,27 +158,11 @@ def traffic_report(database: Database, interface_id: str, start: str, end: str, 
     with (nullcontext(snapshot) if snapshot is not None else database.transaction(read_only=True)) as db:
         for row in _window_metrics(db, interface_id, start, end):
             begin, finish = row["interval_start"], row["sampled_at"]
-            reason = row["invalid_reason"]
-            if finish > end or (begin and begin < start):
-                reason = reason or "crosses_window_boundary"
-            elif row["valid"] != 1 or not begin or begin >= finish:
-                reason = reason or "invalid_interval"
-            if not reason:
-                inbound = byte_count(row["in_delta_bytes"])
-                outbound = byte_count(row["out_delta_bytes"])
-                if inbound is None or outbound is None:
-                    reason = "invalid_delta"
-            if reason:
-                invalid.append({"metric_id": row["metric_id"], "reason": reason})
+            checked = check_interval(row, start, end, previous_end)
+            if isinstance(checked, str):
+                invalid.append({"metric_id": row["metric_id"], "reason": checked})
                 continue
-            duration = _seconds(begin, finish)
-            if not 0 < duration <= MAX_GAP_S:
-                invalid.append({"metric_id": row["metric_id"], "reason": "sample_gap"})
-                continue
-            if begin < previous_end:
-                # Summing overlapping durations could conceal an unrelated
-                # gap and even make a partial report look 100% complete.
-                raise ValueError("计数区间重叠，请核对接口原始样本。")
+            inbound, outbound, duration = checked
             continuous &= begin == previous_end
             previous_end = finish
             covered += duration

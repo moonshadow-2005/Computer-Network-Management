@@ -384,6 +384,12 @@ async def smoke(extracted: pathlib.Path) -> None:
         require(report["coverage_pct"] == 90.91 and not report["complete"],
                 "流量 JSON 未显示窗口不完整和覆盖率。")
 
+        monthly = (await asgi_get(application, "/api/v1/traffic/monthly-profile", params)).json()["data"]
+        require(monthly["sample_bytes"] == "375" and monthly["sample_covered_s"] == 10
+                and len(monthly["days"]) == 31 and monthly["month_bytes"] == "375"
+                and monthly["peak_bps"] == 300 and monthly["p95_bps"] is None,
+                "月费样本、月内实测流量或带宽核对失败。")
+
         center = (await asgi_get(application, "/api/v1/remediation")).json()["data"]
         require("#operations/remediation" in page.text and not any(center[k] for k in ("lab", "auto", "enabled")),
                 "处置入口缺失或发布包默认启用了写入。")

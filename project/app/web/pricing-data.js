@@ -74,21 +74,57 @@
     return sum === null ? null : Number(sum);
   }
 
+  // The traffic report and monthly profile are separate read-only snapshots.
+  // Join only if scope, sample totals and the sum of the daily buckets agree.
+  async function monthly(report, sample, direction, total) {
+    if (total === null || !['live','sample'].includes(report.data_source)) return null;
+    const {interface_id, from, to} = sample;
+    const month = window.NmsPricing.monthBounds(to);
+    const query = new URLSearchParams({interface_id, from, to, direction});
+    const p = await api('/traffic/monthly-profile?' + query);
+    const nonnegative = x => Number.isFinite(x) && x >= 0;
+    if (!p || p.interface_id !== interface_id || p.direction !== direction ||
+        p.data_source !== report.data_source ||
+        Date.parse(p.from) !== Date.parse(from) || Date.parse(p.to) !== Date.parse(to) ||
+        p.sample_covered_s !== sample.covered_s || count(p.sample_bytes) !== total ||
+        p.sample_intervals !== report.metric_sample_ids?.length ||
+        Date.parse(p.month_from) !== month.start || Date.parse(p.month_to) !== month.stop ||
+        !Number.isSafeInteger(p.month_intervals) || p.month_intervals < 0 ||
+        !nonnegative(p.month_covered_s) || p.month_covered_s > month.seconds ||
+        (p.month_intervals === 0) !== (p.month_covered_s === 0) ||
+        !Array.isArray(p.days) || p.days.length !== month.days ||
+        !nonnegative(p.peak_bps) || !(p.p95_bps === null && p.excess_bytes === null ||
+          nonnegative(p.p95_bps) && p.p95_bps <= p.peak_bps && nonnegative(p.excess_bytes))) return null;
+    let bytes = 0n, seconds = 0;
+    for (const day of p.days) {
+      const amount = count(day.bytes);
+      if (amount === null || !nonnegative(day.covered_s) || day.covered_s > 86400 ||
+          (day.covered_s === 0 && amount !== 0n)) return null;
+      bytes += amount;
+      seconds += day.covered_s;
+    }
+    if (Date.parse(from) >= month.start && (seconds < sample.covered_s || bytes < total ||
+        p.month_intervals < p.sample_intervals)) return null;
+    return bytes === count(p.month_bytes) && Math.abs(seconds-p.month_covered_s) < 1e-6 ? p : null;
+  }
+
   async function load(report, params) {
     const from = report.from || params.get('from'), to = report.to || params.get('to');
     const direction = params.get('direction') || report.direction || 'both';
     const duration = (Date.parse(to) - Date.parse(from)) / 1000;
     const covered = report.covered_s;
-    const usable = Number.isFinite(covered) && covered > 0 && covered <= duration;
+    const usable = Number.isFinite(covered) && covered > 0 && covered <= duration &&
+      ['live','sample'].includes(report.data_source);
     const total = usable ? volume(report.in_bytes, report.out_bytes, direction) : null;
-    const window = {interface_id: report.interface_id || params.get('interface_id'), from, to,
-      duration_s: duration > 0 ? duration : 0, covered_s: usable ? covered : 0,
-      bytes: total === null ? null : Number(total)};
-    const [intervals, inventory] = await Promise.all([
-      samples(report, window, direction, total).catch(() => []),
-      report.data_source === 'live' && duration > 0 ? overhead(window).catch(() => null) : null,
+    const sample = {interface_id:report.interface_id || params.get('interface_id'), from, to,
+      direction, data_source:report.data_source, duration_s:duration > 0 ? duration : 0,
+      covered_s:usable ? covered : 0, bytes:total === null ? null : Number(total)};
+    const [rates, inventory] = await Promise.all([
+      monthly(report,sample,direction,total).catch(() => null).then(async profile =>
+        profile ? {profile} : {profile:null, samples:await samples(report,sample,direction,total).catch(() => [])}),
+      report.data_source === 'live' && duration > 0 ? overhead(sample).catch(() => null) : null,
     ]);
-    return {...window, samples: intervals, overhead_bytes: inventory};
+    return {...sample, ...rates, overhead_bytes: inventory};
   }
   window.NmsPricingData = {load};
 })();

@@ -1588,14 +1588,20 @@ function clearPricing() {
 }
 async function showPricing(report,params,current) {
   const box=$('pricing-dashboard');
-  if(!box || !globalThis.NmsPricingData || !report.covered_s)return;
+  if(!box || !globalThis.NmsPricingData)return;
+  if(!report.covered_s || !['sample','live'].includes(report.data_source)){
+    box.hidden=false;
+    box.textContent=report.covered_s ? '样本包含不同来源，无法比较月费。请缩短样本时段。'
+      : '样本时段缺少完整有效的计数区间，暂时无法估算月费。请换用有观测数据的时段。';
+    return;
+  }
   box.hidden=false;
-  box.textContent='正在核对速率区间与套餐费用…';
+  box.textContent='正在核对当月实测流量与样本，计算五种套餐月费…';
   try {
     const data=await globalThis.NmsPricingData.load(report,params);
     if(!current())return;
     box.replaceChildren();
-    if(data.bytes==null){box.hidden=true;return;}
+    if(data.bytes==null){box.textContent='样本数据无法核对，暂时无法估算月费。';return;}
     globalThis.NmsPricingUI.render(box,data);
   } catch {
     if(current())box.textContent='暂时无法比较套餐，请核对流量和有效区间。原始报表仍可查看。';

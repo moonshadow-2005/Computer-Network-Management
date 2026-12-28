@@ -30,7 +30,8 @@ from app.modules.reliability import report as reliability_report
 from app.modules.assistant_routes import register_assistant
 from app.modules.fault_config import acknowledge_event, diff_snapshots
 from app.modules.iperf_tasks import IperfTaskManager, TaskConflict, TaskUnavailable
-from app.modules.perf_accounting import pair_traffic_report, traffic_report
+from app.modules.monthly_profile import UnknownInterface, monthly_profile
+from app.modules.perf_accounting import OverlappingIntervals, pair_traffic_report, traffic_report
 from app.modules.discovery import topology as discovered_topology
 from app.core.network_inventory import registered_nodes
 from app.modules.diagnostics import diagnose
@@ -43,7 +44,7 @@ from app.service import CollectorService
 
 
 WEB = Path(__file__).parent / "web"
-APP_VERSION = "0.13.2"
+APP_VERSION = "0.13.3"
 
 # The application pages load only same-origin CSS/JS and no inline scripts.
 # Swagger UI and ReDoc are served from a CDN by FastAPI, so those two paths
@@ -729,6 +730,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 to_time: str = Query(alias="to"), direction: str = "both"):
         report = interface_report(interface_id, from_time, to_time, direction)
         return reply(report, data_source=report["data_source"])
+
+    @app.get("/api/v1/traffic/monthly-profile")
+    def traffic_monthly_profile(interface_id: str, from_time: str = Query(alias="from"),
+                                to_time: str = Query(alias="to"), direction: str = "both"):
+        try:
+            start, end = _window(from_time, to_time)
+            profile = monthly_profile(database, interface_id, start, end, direction)
+        except UnknownInterface as exc:
+            raise HTTPException(404, "interface not found") from exc
+        except OverlappingIntervals as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except OverflowError as exc:
+            raise HTTPException(422, "月份超出支持范围。") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return reply(profile, data_source=profile["data_source"])
 
     @app.get("/api/v1/traffic/export.csv")
     def traffic_csv(interface_id: str, from_time: str = Query(alias="from"),
